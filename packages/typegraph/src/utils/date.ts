@@ -177,9 +177,35 @@ export function canonicalizeDatabaseTimestamp(
   // canonical UTC text. Keep the full parser for driver-specific formats
   // and dates that the engine normalizes into a different instant.
   if (isCanonicalIsoDate(value)) return value;
+  const utcText = utcDatabaseTimestampText(value);
+  if (utcText !== undefined) return utcText;
   const milliseconds = databaseTimestampMilliseconds(value);
   if (Number.isNaN(milliseconds)) return undefined;
   return new Date(milliseconds).toISOString();
+}
+
+/** Length of `YYYY-MM-DD HH:mm:ss`. */
+const SECONDS_LENGTH = 19;
+const UTC_OFFSET_SUFFIX = "+00";
+
+/**
+ * The canonical text of an instant as PostgreSQL writes it in a UTC session,
+ * `YYYY-MM-DD HH:mm:ss[.f]+00` with at most three fraction digits, or
+ * `undefined` for any other text. It only moves characters, so it is exact
+ * and costs a fraction of building a `Date`; the full parser stays the oracle
+ * it is proven equal to (`tests/property/canonical-iso-date.test.ts`).
+ */
+export function utcDatabaseTimestampText(text: string): string | undefined {
+  if (text[10] !== " " || !text.endsWith(UTC_OFFSET_SUFFIX)) return undefined;
+  const end = text.length - UTC_OFFSET_SUFFIX.length;
+  const fractionLength = end - SECONDS_LENGTH - 1;
+  if (end !== SECONDS_LENGTH) {
+    if (text[SECONDS_LENGTH] !== ".") return undefined;
+    if (fractionLength < 1 || fractionLength > 3) return undefined;
+  }
+  const fraction = text.slice(SECONDS_LENGTH + 1, end).padEnd(3, "0");
+  const canonical = `${text.slice(0, 10)}T${text.slice(11, SECONDS_LENGTH)}.${fraction}Z`;
+  return isCanonicalIsoDate(canonical) ? canonical : undefined;
 }
 
 /** Length of `YYYY-MM-DDTHH:mm:ss.sssZ`. */
