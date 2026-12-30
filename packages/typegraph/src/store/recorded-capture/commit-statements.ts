@@ -641,7 +641,9 @@ function intervalSteps(
  *
  * The images arrive as one parameter, so the statement's text, and with it the
  * plan an engine keeps, is the same however many rows a commit has. The
- * relation's own row type names and types the columns.
+ * relation's own row type names and types the columns. It is taken from a query
+ * that reads no row, not from a cast, so that a relation that is missing is
+ * reported as one, and not as an unknown type.
  */
 function relationSteps(
   schema: SqlSchema,
@@ -657,7 +659,7 @@ function relationSteps(
     sql`
       ${sql.raw(image)} (${columnList(columns)}) AS (
         SELECT ${columnList(columns)}
-        FROM json_populate_recordset(NULL::${relation.table(schema)}, ${slot((input) => input.rows[partIndex])}::json)
+        FROM json_populate_recordset((SELECT stored FROM ${relation.table(schema)} AS stored WHERE FALSE), ${slot((input) => input.rows[partIndex])}::json)
       )
     `,
     ...intervalSteps(
