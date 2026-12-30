@@ -1,6 +1,6 @@
 // Mechanical checks on a post's cover art. These are deliberately only the
-// rules a machine can decide: canvas size, label legibility at display
-// width, and text parked in the kicker/footer bands the design system bans.
+// rules a machine can decide: canvas size, flat ink, label count, label
+// legibility at display width, and text parked in the kicker/footer bands.
 //
 // Everything about *composition* — whether the cover has a subject acting
 // on a field, or is four labelled boxes at rest — is a review question, not
@@ -18,11 +18,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
 
+import { CANVAS_HEIGHT, CANVAS_WIDTH } from "./blog-art.mjs";
+
 const PNG_SIGNATURE = "89504e470d0a1a0a";
 const IHDR_OFFSET = 16;
-
-export const CANVAS_WIDTH = 1200;
-export const CANVAS_HEIGHT = 630;
 
 /**
  * Labels smaller than this are unreadable once the 1200px canvas is drawn
@@ -30,8 +29,9 @@ export const CANVAS_HEIGHT = 630;
  */
 export const MIN_FONT_SIZE = 15;
 
-/** The logo's own wordmark sits at y=94 and is exempt from the band rules. */
-const LOGO_TEXT_MAX_Y = 120;
+/** A cover that needs more words than this is a diagram for the post body. */
+export const MAX_LABELS = 2;
+
 const KICKER_BAND = { top: 120, bottom: 190 };
 const FOOTER_BAND_TOP = 555;
 
@@ -115,7 +115,17 @@ export function lintCover({ slug, coverPng, generator }) {
     return violations;
   }
 
+  if (/<(?:linear|radial)Gradient\b/.test(svg)) {
+    violations.push("uses a gradient; print-style covers are flat ink");
+  }
+
   const texts = textElements(svg);
+
+  if (texts.length > MAX_LABELS) {
+    violations.push(
+      `${texts.length} text elements; a cover carries at most ${MAX_LABELS}`,
+    );
+  }
 
   const tooSmall = texts
     .map((text) => text.size)
@@ -129,9 +139,7 @@ export function lintCover({ slug, coverPng, generator }) {
   }
 
   const kickers = texts.filter(
-    (text) =>
-      text.y > Math.max(KICKER_BAND.top, LOGO_TEXT_MAX_Y) &&
-      text.y < KICKER_BAND.bottom,
+    (text) => text.y > KICKER_BAND.top && text.y < KICKER_BAND.bottom,
   );
   if (kickers.length > 0) {
     violations.push(

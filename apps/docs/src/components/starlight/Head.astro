@@ -40,7 +40,7 @@ const { starlightRoute } = Astro.locals as unknown as {
 
 // Blog posts carry a `social` frontmatter image (title baked in, generated
 // alongside the on-page `cover` illustration — see
-// scripts/generate-blog-images.mjs) — prefer it for the share-card image so
+// scripts/rasterize-blog-images.mjs) — prefer it for the share-card image so
 // each post gets a distinct link preview instead of the sitewide default.
 // `cover` is a plain fallback should a post only set that.
 const { data } = starlightRoute.entry;
