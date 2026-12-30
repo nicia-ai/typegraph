@@ -10,6 +10,7 @@ import {
 
 import { getDialect } from "../../../query/dialect";
 import type { SqlFragment } from "../../../query/sql-fragment";
+import { postgresTextArray } from "../../../utils/postgres-text-array";
 import type { PrimaryKeyRelation } from "../../../utils/sql-errors";
 import type { NodeRowLock, SqlDialect } from "../../types";
 import { toDrizzleSql } from "../execution/types";
@@ -40,6 +41,49 @@ export function configuredRelationNames(tables: Tables): readonly string[] {
  * renders an empty clause.
  */
 export type RowLockClause = (of?: readonly string[]) => SQL;
+
+/**
+ * The ids an id-set statement names: each bound as a parameter of its own, or
+ * all of them in the text of one PostgreSQL array (`postgresTextArray`).
+ */
+export type BoundIds<Value = string | Placeholder> =
+  Readonly<{ separate: readonly Value[] }> | Readonly<{ textArray: Value }>;
+
+const BINDS_TEXT_ARRAYS = {
+  sqlite: false,
+  postgres: true,
+} as const satisfies Record<SqlDialect, boolean>;
+
+/**
+ * How `dialect` binds `ids`. PostgreSQL takes one array, so that a statement
+ * has one text for any number of ids; it plans the same index scan for either
+ * form. One id is bound apart: PostgreSQL plans `IN` of one value as an
+ * equality, which finds the id index even on a table without statistics, where
+ * an array of one reads the whole kind. An untyped caller's nested statement
+ * is not text and cannot go into an array.
+ */
+export function bindIds(
+  ids: readonly string[],
+  dialect: SqlDialect,
+): BoundIds<string> {
+  return (
+      BINDS_TEXT_ARRAYS[dialect] &&
+        ids.length > 1 &&
+        ids.every((id) => typeof id === "string")
+    ) ?
+      { textArray: postgresTextArray(ids) }
+    : { separate: ids };
+}
+
+/** Whether `column` is one of `ids`. */
+export function isOneOfIds(column: AnyColumn, ids: BoundIds): SQL {
+  return "textArray" in ids ?
+      sql`${column} = ANY(${ids.textArray}::text[])`
+    : sql`${column} IN (${sql.join(
+        ids.separate.map((id) => sql`${id}`),
+        sql`, `,
+      )})`;
+}
 
 /** One {@link RowLockClause} per node-row lock purpose (see `NodeRowLock`). */
 export type NodeRowLockClauses = Readonly<Record<NodeRowLock, RowLockClause>>;
