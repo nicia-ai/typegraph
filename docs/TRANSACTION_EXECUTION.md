@@ -208,17 +208,17 @@ Both fall when a fact is produced by the statement that already runs, never by s
   does not hold it. Only a create with a generated id writes them here: an id that was used before can have left
   a search row behind, which the transaction removes. Storage that is not ready, or refuses a value, declines.
   `RecordedAutocommit.tla` specifies it.
-- **A plain node or edge update on a history store** reads its row outside any transaction and then sends one
-  such statement, which replaces the row only if it is still what was read. PostgreSQL applies that condition to
-  the latest version of the row once it has the row's lock. A node states its version and props. An edge has no
-  version and states the instant of its last change, so an edge that was rewritten with equal props in the same
-  millisecond passes for the one that was read. The statement therefore closes the interval its snapshot has
-  open, and opens the next only if it closed that one; otherwise it fails as a whole, as a create does. A row
-  that no history store has written has no interval, and its first update declines. A node update carries the
-  search and embedding rows its props project to. An update that moves a uniqueness claim, leaves an embedding
-  to remove, states a validity bound or changes a composition edge runs in a transaction, and so does one whose
-  row changed or is not there. On one row that many clients update at once most statements decline, and the rate is
-  that of the transactions. `RecordedUpdate.tla` specifies it.
+- **A plain node or edge update on a history store**, and the soft delete of an edge, reads its row outside any
+  transaction and then sends one such statement, which replaces the row only if it is still what was read. PostgreSQL
+  applies that condition to the latest version of the row once it has the row's lock. A node states its version and
+  props. An edge has no version and states the instant of its last change, so an edge that was rewritten with equal
+  props in the same millisecond passes for the one that was read. The statement therefore closes the interval its
+  snapshot has open, and opens the next only if it closed that one; otherwise it fails as a whole, as a create does. A
+  row that no history store has written has no interval, and its first update declines. A node update carries the
+  search and embedding rows its props project to. An update that moves a uniqueness claim, leaves an embedding to
+  remove, states a validity bound or changes a composition edge runs in a transaction, and so do an edge delete that
+  can separate a required part from its whole and a write whose row changed. On one row that many clients update at
+  once most statements decline, and the rate is that of the transactions. `RecordedUpdate.tla` specifies it.
 - **An atomic program** sends its write, its postimage assertion and its read of the rows as one statement
   where the engine can place a write inside a `WITH` (`operations/fused-program-statements.ts`). A program of
   one statement needs no `BEGIN` and `COMMIT`: the engine already applies it completely or not at all. A write

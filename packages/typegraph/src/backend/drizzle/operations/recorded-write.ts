@@ -33,7 +33,7 @@ import { revisionChangeTriggerName } from "../revision-change-trigger-name";
 import type { StatementCompiler } from "./bound-statement";
 import {
   buildInsertEdgeIfAbsentFromRelation,
-  buildReplaceEdgeProps,
+  buildReviseEdge,
   edgeInsertStoredValues,
   liveEndpointLockOrder,
   plannedEdgeRow,
@@ -446,22 +446,25 @@ export function createRecordedWriteStatements(
       );
     },
     edgeUpdate(input, timestamp) {
-      const { program, update } = input;
+      const { program, revision } = input;
       return bindFields(
         program.key,
         {
           ...program.constants,
-          ...plannedEdgeRow(update.existing),
-          ...recordedFields(input, update.existing, timestamp),
-          graphId: update.existing.graph_id,
-          props: JSON.stringify(update.props),
+          ...plannedEdgeRow(revision.existing),
+          ...recordedFields(input, revision.existing, timestamp),
+          graphId: revision.existing.graph_id,
+          props:
+            revision.action === "update" ?
+              JSON.stringify(revision.props)
+            : undefined,
         },
         (values) =>
           buildRecordedWrite(
             tables,
             "edge",
             program,
-            buildReplaceEdgeProps(tables, values, program.admission),
+            buildReviseEdge(tables, values, program.admission),
             values,
           ),
       );

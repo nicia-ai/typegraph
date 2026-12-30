@@ -148,6 +148,7 @@ type Subject = Readonly<{
   create: (target: Target, id: string) => Promise<unknown>;
   update: (target: Target, props: RowPropsUpdate) => Promise<unknown>;
   hardDelete: (target: Target) => Promise<unknown>;
+  delete: (target: Target) => Promise<unknown>;
 }>;
 const SUBJECTS: Readonly<Record<Entity, Subject>> = {
   node: {
@@ -156,6 +157,7 @@ const SUBJECTS: Readonly<Record<Entity, Subject>> = {
     update: ({ nodes }, props) =>
       nodes.Item.update(asNodeId<typeof Item>(ID), props),
     hardDelete: ({ nodes }) => nodes.Item.hardDelete(asNodeId<typeof Item>(ID)),
+    delete: ({ nodes }) => nodes.Item.delete(asNodeId<typeof Item>(ID)),
   },
   edge: {
     create: ({ edges }, id) =>
@@ -163,6 +165,7 @@ const SUBJECTS: Readonly<Record<Entity, Subject>> = {
     update: ({ edges }, props) =>
       edges.link.update(asEdgeId<typeof link>(ID), props),
     hardDelete: ({ edges }) => edges.link.hardDelete(asEdgeId<typeof link>(ID)),
+    delete: ({ edges }) => edges.link.delete(asEdgeId<typeof link>(ID)),
   },
 };
 
@@ -189,6 +192,8 @@ type Schedule = Readonly<{
    * recorded something else; or one without, in a graph that has no clock.
    */
   start: "recorded" | "unrecorded" | "no-clock";
+  /** Update b is a soft delete, of an edge. */
+  deletes?: boolean;
   /** The writers kept open until the next "commit", or the next writer. */
   kept: readonly HolderName[];
   moves: readonly Move[];
@@ -385,6 +390,10 @@ function sameImage(entity: Entity, left: RowImage, right: RowImage): boolean {
   );
 }
 
+/** The model puts a delete among the updates that are in the row. */
+const DELETED_BY_B = `CASE WHEN deleted_at IS NULL THEN props
+  ELSE props || '{"b": true}' END AS props`;
+
 /** The row under test and its intervals, as both entities store them. */
 const ROWS: Readonly<
   Record<Entity, Readonly<{ live: string; recorded: string }>>
@@ -395,9 +404,8 @@ const ROWS: Readonly<
       "SELECT id, version, props, recorded_from, recorded_to FROM typegraph_recorded_nodes WHERE kind = 'Item'",
   },
   edge: {
-    live: "SELECT id, 1 AS version, props FROM typegraph_edges",
-    recorded:
-      "SELECT id, 1 AS version, props, recorded_from, recorded_to FROM typegraph_recorded_edges",
+    live: `SELECT id, 1 AS version, ${DELETED_BY_B} FROM typegraph_edges`,
+    recorded: `SELECT id, 1 AS version, ${DELETED_BY_B}, recorded_from, recorded_to FROM typegraph_recorded_edges`,
   },
 };
 
@@ -434,6 +442,9 @@ async function exercise(
   let lastId = 1;
   const used = new Set<Move>();
   const missing = new Set<Writer>();
+  const deletes = schedule.deletes === true;
+  const isLive = ({ id, has }: Committed["row"]): boolean =>
+    id > 0 && !(deletes && has.includes("b"));
 
   /** What is committed now, in the model's terms, where a list is a set. */
   async function committed(): Promise<Committed> {
@@ -569,14 +580,16 @@ async function exercise(
     clients[name] = { running: { stopped, go }, began: false };
     const before = await committed();
     const settled = isMissing(
-      subject.update(live(stores.get(name)), { [name]: true }),
+      deletes && name === "b" ?
+        subject.delete(live(stores.get(name)))
+      : subject.update(live(stores.get(name)), { [name]: true }),
     ).then((gone) => {
       if (gone) missing.add(name);
     });
     running.set(name, { stopped, go, settled });
     await Promise.race([stopped.opened, settled]);
     record("OneReads", [name]);
-    if (before.row.id > 0) {
+    if (isLive(before.row)) {
       read.set(name, before.row);
       return;
     }
@@ -674,6 +687,7 @@ async function exercise(
     // The model's other writers find a row, and a removal a clock.
     if (row.id === 0 && name !== "transaction" && name !== "removal") return;
     if (clock.revision === 0 && name === "removal") return;
+    if (!isLive(row) && (name === "rewrite" || name === "foreign")) return;
     const worked = createGate();
     const commit = createGate();
     const settled = writeAs(name, worked, commit);
@@ -761,6 +775,11 @@ async function exercise(
       b: stageOf("b", "new"),
       t: stageOf("t", "transaction"),
     },
+  };
+  // Which update is a delete is the model's to choose at the start.
+  live(trace.at(-1)).state = {
+    ...live(trace.at(-1)).state,
+    deletes: deletes ? ["b"] : [],
   };
   return { trace, began: ONES.filter((name) => clients[name].began) };
 }
@@ -886,6 +905,47 @@ const REWRITTEN: typeof NAMED = [
   },
 ];
 
+/** Update b deletes the edge. */
+const DELETED: typeof NAMED = [
+  {
+    name: "deletes in one statement, after which nothing finds the row",
+    schedule: {
+      ...schedule(["readB", "writeB", "readA", "transaction"]),
+      deletes: true,
+    },
+    declined: [],
+  },
+  {
+    name: "deletes what another update left when that came first",
+    schedule: {
+      ...schedule(["readB", "readA", "writeA", "writeB"]),
+      deletes: true,
+    },
+    declined: ["b"],
+  },
+  {
+    name: "records nothing when a clear removed the edge before the delete",
+    schedule: { ...schedule(["readB", "clear", "writeB"]), deletes: true },
+    declined: ["b"],
+  },
+  {
+    name: "deletes the edge that replaced the one it waited for",
+    schedule: {
+      ...schedule(["readB", "replace", "writeB"], { kept: ["replace"] }),
+      deletes: true,
+    },
+    declined: ["b"],
+  },
+  {
+    name: "does not update an edge that was deleted after it was read",
+    schedule: {
+      ...schedule(["readA", "readB", "writeB", "writeA"]),
+      deletes: true,
+    },
+    declined: ["a"],
+  },
+];
+
 /**
  * A schedule the code is known to get wrong, with the defect. Remove an entry
  * together with its fix.
@@ -956,7 +1016,7 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       ...ENTITIES.flatMap((entity) =>
         NAMED.map((scenario) => ({ entity, ...scenario })),
       ),
-      ...REWRITTEN.map((scenario) => ({
+      ...[...REWRITTEN, ...DELETED].map((scenario) => ({
         entity: "edge" as const,
         ...scenario,
       })),
@@ -1027,6 +1087,7 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
                 "unrecorded",
                 "no-clock",
               ),
+              deletes: entity === "edge" ? fc.boolean() : fc.constant(false),
               kept: fc.subarray(
                 Object.keys(
                   HOLDER_COMMITS,

@@ -2008,22 +2008,33 @@ function isPlannedEdgeRow(
 }
 
 /**
- * Replaces the props of one live edge if it is still the planned one and the
- * relation `admission` of the statement around it has a row.
+ * Replaces the props of one live edge, or deletes it softly when given none, if
+ * it is still the planned one and the relation `admission` of the statement
+ * around it has a row.
  */
-export function buildReplaceEdgeProps(
+export function buildReviseEdge(
   tables: Tables,
   values: Bindable<
     PlannedEdgeRow &
-      Readonly<{ graphId: string; props: string; timestamp: string }>
+      Readonly<{
+        graphId: string;
+        props: string | undefined;
+        timestamp: string;
+      }>
   >,
   admission: string,
 ): SQL {
   const { edges } = tables;
+  const change =
+    values.props === undefined ?
+      sql`${quotedColumn(edges.deletedAt)} = ${values.timestamp}`
+    : sql`
+      ${quotedColumn(edges.props)} = ${values.props},
+      ${quotedColumn(edges.updatedAt)} = ${values.timestamp}
+    `;
   return sql`
     UPDATE ${edges}
-    SET ${quotedColumn(edges.props)} = ${values.props},
-        ${quotedColumn(edges.updatedAt)} = ${values.timestamp}
+    SET ${change}
     WHERE ${edges.graphId} = ${values.graphId}
       AND ${edges.deletedAt} IS NULL
       AND ${isPlannedEdgeRow(tables, values)}

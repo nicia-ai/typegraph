@@ -292,6 +292,27 @@ export function recordedAutocommitForEdgeUpdate(
 }
 
 /**
+ * {@link recordedAutocommitForNodeUpdate} for the soft delete of an edge, which
+ * keeps its cardinality claims. `detaches` says that it can separate a required
+ * part from its whole, which only a transaction may decide.
+ */
+export function recordedAutocommitForEdgeDelete(
+  candidate: Pick<
+    NodeUpdateAutocommitCandidate,
+    "backend" | "schemaVersion" | "historyEnabled"
+  > &
+    Readonly<{ detaches: boolean }>,
+): RecordedAutocommit | undefined {
+  const mayBeOneStatement =
+    candidate.historyEnabled &&
+    candidate.schemaVersion !== undefined &&
+    !candidate.detaches;
+  return mayBeOneStatement ?
+      recordedAutocommitOf(candidate.backend)
+    : undefined;
+}
+
+/**
  * Returns true only for a bundled root's fully fused, one-statement write.
  *
  * This deliberately does not infer an opt-in from capability names or from a

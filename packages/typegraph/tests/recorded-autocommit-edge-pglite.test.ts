@@ -1,6 +1,6 @@
 /**
  * A history store's edge create commits its row and its history in one
- * statement, and so does an edge update. The oracle is the same store over a
+ * statement, and so do an edge update and a soft delete. The oracle is the same store over a
  * decorated backend, whose writes open a transaction. Both run the same steps on one database, each on a
  * graph of its own, and their outcomes and everything they store are compared.
  */
@@ -300,6 +300,15 @@ describe("recorded autocommit writes of an edge", () => {
           "$1'{}'::jsonb",
         ),
     ],
+    [
+      "records a deleted edge as a live one",
+      [CREATE, { ...CREATE, action: "delete" }],
+      (text: string) =>
+        text.replace(
+          /("edges_image" \([^)]*\) AS \([^)]*?)"written_edge"\.deleted_at/,
+          "$1NULL::timestamptz",
+        ),
+    ],
   ] as const)(
     "the comparison reports a statement that %s",
     async (_name, steps, mutate) => {
@@ -350,6 +359,15 @@ describe("recorded autocommit writes of an edge", () => {
     await apply(fused, { ...UPDATE, action: "forgetHistory" }, []);
     expect(await sent(UPDATE)).toEqual({ ...updated, transactions: 1 });
     expect(await sent(UPDATE)).toEqual(updated);
+
+    const remove: Step = { ...CREATE, action: "delete" };
+    expect(await sent(remove)).toEqual(updated);
+    // The edge is read, and is gone.
+    expect(await sent(remove)).toEqual({
+      statements: 1,
+      fused: 0,
+      transactions: 0,
+    });
 
     const constrained = await traffic(() =>
       fused.edges.heads.create(page("p0"), page("p1"), {}),
