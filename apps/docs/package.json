@@ -4,8 +4,7 @@
   "private": true,
   "type": "module",
   "imports": {
-    "#blog-art": "./scripts/lib/blog-art.mjs",
-    "#generic-blog-image": "./scripts/generate-blog-images.mjs"
+    "#blog-art": "./scripts/lib/blog-art.mjs"
   },
   "scripts": {
     "predev": "node scripts/sync-changelog.mjs",
