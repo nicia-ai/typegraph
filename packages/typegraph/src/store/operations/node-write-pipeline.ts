@@ -23,6 +23,7 @@ import {
   nodeSetUpdateBindParameterCount,
 } from "../../backend/node-set-update-bindings";
 import {
+  type CompareAndSetNodeParams,
   type EdgeRow,
   type LiveNodeRow,
   type NodeInsertProjection,
@@ -1097,14 +1098,38 @@ type NodeSetUpdateCommonWork = Readonly<{
   candidateIdColumn: string;
 }>;
 
-export type NodeSetUpdateWork = NodeSetUpdateCommonWork &
-  (
-    | Readonly<{ operation: "updateWhere" }>
-    | Readonly<{
-        operation: "compareAndSet";
-        expected: Readonly<Record<string, NodePropertyExpectation>>;
-      }>
-  );
+export type NodeCompareAndSetWork = NodeSetUpdateCommonWork &
+  Readonly<{
+    operation: "compareAndSet";
+    expected: Readonly<Record<string, NodePropertyExpectation>>;
+  }>;
+
+export type NodeSetUpdateWork =
+  | (NodeSetUpdateCommonWork & Readonly<{ operation: "updateWhere" }>)
+  | NodeCompareAndSetWork;
+
+/** The part of a set update's work that reaches its statement, for every form. */
+function nodeSetUpdateParams(graphId: string, work: NodeSetUpdateWork) {
+  return {
+    graphId,
+    kind: work.kind,
+    patch: work.patch,
+    unsetProperties: work.unsetProperties,
+    candidateIds: work.candidateIds,
+    candidateIdColumn: work.candidateIdColumn,
+  } as const;
+}
+
+export function compareAndSetParams(
+  graphId: string,
+  work: NodeCompareAndSetWork,
+): CompareAndSetNodeParams {
+  return {
+    ...nodeSetUpdateParams(graphId, work),
+    operation: "compareAndSet",
+    expected: work.expected,
+  };
+}
 
 /** What a set update reports: how many live rows it rewrote. */
 export type NodeSetUpdateResult = Readonly<{ affectedCount: number }>;
@@ -1243,14 +1268,6 @@ export function refuseNodeSetUpdateTarget(
   backend: Backend,
 ): () => Promise<UpdateNodeSetResult> {
   const { kind, schema, uniqueConstraints } = args;
-  const commonParams = {
-    graphId: ctx.graphId,
-    kind,
-    patch: args.patch,
-    unsetProperties: args.unsetProperties,
-    candidateIds: args.candidateIds,
-    candidateIdColumn: args.candidateIdColumn,
-  } as const;
   let executeStatement: () => Promise<UpdateNodeSetResult>;
   let bundledMember: object;
   if (args.operation === "compareAndSet") {
@@ -1263,11 +1280,7 @@ export function refuseNodeSetUpdateTarget(
     }
     bundledMember = compareAndSetNode;
     executeStatement = () =>
-      compareAndSetNode({
-        ...commonParams,
-        operation: "compareAndSet",
-        expected: args.expected,
-      });
+      compareAndSetNode(compareAndSetParams(ctx.graphId, args));
   } else {
     const updateNodeSet = backend.updateNodeSet;
     if (updateNodeSet === undefined) {
@@ -1278,7 +1291,10 @@ export function refuseNodeSetUpdateTarget(
     }
     bundledMember = updateNodeSet;
     executeStatement = () =>
-      updateNodeSet({ ...commonParams, operation: "updateWhere" });
+      updateNodeSet({
+        ...nodeSetUpdateParams(ctx.graphId, args),
+        operation: "updateWhere",
+      });
   }
   // The probe, the purge and the re-claim each bind their member off this
   // same target and verdict, so checking all three here leaves none of them
@@ -1431,16 +1447,16 @@ export async function applyNodeSetUpdate(
 
 /**
  * Validates the rows a set update's statement returned, exactly as they were
- * stored: each must parse under the kind's schema, and parse to itself — a
+ * stored, or the one a compare-and-set is about to store: each must parse under the kind's schema, and parse to itself — a
  * row the schema would normalize (a default it lacks, a coerced value) is
  * refused, since the Store would otherwise claim and index values the row
  * does not hold. Returns the sidecar inputs, built from those same rows.
  */
-function validateReturnedSetRows(
+export function validateReturnedSetRows(
   kind: string,
   schema: z.ZodType<Record<string, unknown>>,
   uniqueConstraints: readonly UniqueConstraint[],
-  rows: UpdateNodeSetResult["rows"],
+  rows: readonly Pick<NodeRow, "id" | "props">[],
 ): readonly NodeInsertSyncItem[] {
   return rows.map((row) => {
     const props = rowPropsToObject(row.props);

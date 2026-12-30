@@ -6,13 +6,20 @@ import {
 } from "../../utils/sql-errors";
 import { createAtomicSqlProgramExecutor } from "../capabilities/atomic-sql-program";
 import type {
+  CompareAndSetRead,
   RecordedNodeCreateInput,
   RecordedNodeDeleteInput,
   RecordedNodeUpdateInput,
   RecordedWriteExecutor,
 } from "../capabilities/recorded-write";
 import { nowIso } from "../row-mappers";
-import type { EdgeRow, NodeRow } from "../types";
+import type {
+  CompareAndSetNodeParams,
+  EdgeRow,
+  NodeRow,
+  RowProps,
+  SchemaWriteFenceParams,
+} from "../types";
 import type { ContributionMaterializer } from "./contribution-materializations";
 import type { SqlExecutionAdapter } from "./execution/types";
 import type { StatementCompiler } from "./operations/bound-statement";
@@ -20,6 +27,11 @@ import {
   nodeProjectionRequirements,
   type NodeProjectionWriters,
 } from "./operations/node-projections";
+import {
+  COMPARE_AND_SET_FENCE_MATCHED,
+  COMPARE_AND_SET_PATCHED_PROPS,
+} from "./operations/nodes";
+import { createPrecompiledCompareAndSetRead } from "./operations/precompiled-node-set-update";
 import {
   buildRecordedNodeDelete,
   createRecordedWriteStatements,
@@ -67,6 +79,11 @@ export function createPostgresRecordedWrites(
     compile,
     endpointLock,
     deps.projections,
+  );
+  const compareAndSetRead = createPrecompiledCompareAndSetRead(
+    tables,
+    "postgres",
+    compile,
   );
   // Learned from a decline alone: a trigger installed later declines the next
   // statement, and one removed later only leaves the portable path in use.
@@ -116,6 +133,25 @@ export function createPostgresRecordedWrites(
       if (isRefusedStatementError(error)) return;
       throw error;
     }
+  }
+
+  async function readCompareAndSet(
+    params: CompareAndSetNodeParams,
+    schemaFence: SchemaWriteFenceParams,
+  ): Promise<CompareAndSetRead> {
+    const query = compareAndSetRead(params, schemaFence);
+    if (execution.compile(query).params.length > deps.maxBindParameters)
+      return { kind: "undecided" };
+    const rows = await execution.execute<Record<string, unknown>>(query);
+    const row = requireDefined(rows[0]);
+    if (row[COMPARE_AND_SET_FENCE_MATCHED] !== true)
+      return { kind: "undecided" };
+    if (row["id"] === null) return { kind: "unmatched" };
+    return {
+      kind: "found",
+      existing: toNodeRow(row),
+      props: row[COMPARE_AND_SET_PATCHED_PROPS] as RowProps,
+    };
   }
 
   const programs = createAtomicSqlProgramExecutor(execution);
@@ -171,6 +207,7 @@ export function createPostgresRecordedWrites(
   return {
     isAvailable: () => !journaled,
     deleteNodes,
+    readCompareAndSet,
     createNode: (input) =>
       writeProjectedNode(input, () => statements.node(input, nowIso())),
     async createNodes(input) {

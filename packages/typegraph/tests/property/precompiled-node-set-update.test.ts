@@ -12,8 +12,15 @@ import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { buildUpdateNodeSet } from "../../src/backend/drizzle/operations/nodes";
-import { createPrecompiledNodeSetUpdate } from "../../src/backend/drizzle/operations/precompiled-node-set-update";
+import {
+  buildCompareAndSetRead,
+  buildUpdateNodeSet,
+  nodeSetUpdateFragmentsFor,
+} from "../../src/backend/drizzle/operations/nodes";
+import {
+  createPrecompiledCompareAndSetRead,
+  createPrecompiledNodeSetUpdate,
+} from "../../src/backend/drizzle/operations/precompiled-node-set-update";
 import { createPrecompiledUniques } from "../../src/backend/drizzle/operations/precompiled-unique";
 import type { Tables } from "../../src/backend/drizzle/operations/shared";
 import {
@@ -139,6 +146,17 @@ type Inputs =
   typeof inputsArb extends fc.Arbitrary<infer Value> ? Value : never;
 type Builders = (inputs: Inputs) => readonly SQL[];
 
+/** The read of the generated set update, as a compare-and-set. */
+function readOf({ setUpdate }: Inputs): CompareAndSetNodeParams {
+  return setUpdate.operation === "compareAndSet" ?
+      setUpdate
+    : { ...setUpdate, operation: "compareAndSet", expected: {} };
+}
+
+function fenceOf({ claim, timestamp }: Inputs) {
+  return { graphId: claim.graphId, expectedVersion: timestamp.length };
+}
+
 function probeOf({ claim, includeDeleted }: Inputs) {
   const { graphId, nodeKind, constraintName, key } = claim;
   return {
@@ -153,10 +171,12 @@ function probeOf({ claim, includeDeleted }: Inputs) {
 function precompiled({ tables, dialect }: Setup, compile: Compile): Builders {
   const uniques = createPrecompiledUniques(tables, dialect, compile);
   const setUpdate = createPrecompiledNodeSetUpdate(tables, dialect, compile);
+  const read = createPrecompiledCompareAndSetRead(tables, dialect, compile);
   return (inputs) => [
     uniques.buildInsertUnique(inputs.claim),
     uniques.buildCheckUnique(probeOf(inputs)),
     setUpdate(inputs.setUpdate, inputs.timestamp),
+    read(readOf(inputs), fenceOf(inputs)),
   ];
 }
 
@@ -165,6 +185,13 @@ function portable({ tables, dialect }: Setup): Builders {
     buildInsertUnique(tables, dialect, inputs.claim),
     buildCheckUnique(tables, probeOf(inputs)),
     buildUpdateNodeSet(tables, dialect, inputs.setUpdate, inputs.timestamp),
+    buildCompareAndSetRead(
+      tables,
+      dialect,
+      readOf(inputs),
+      nodeSetUpdateFragmentsFor(tables, dialect, readOf(inputs)),
+      fenceOf(inputs),
+    ),
   ];
 }
 
@@ -249,7 +276,7 @@ describe.each(SETUPS)(
         },
       };
       function disagreements(mutant: Compile): readonly boolean[] {
-        const disagreed = [false, false, false];
+        const disagreed = [false, false, false, false];
         const cached = precompiled(setup, mutant);
         for (const inputs of fc.sample(inputsArb, { numRuns: 100, seed: 1 })) {
           const expected = portable(setup)(inputs);
@@ -262,9 +289,9 @@ describe.each(SETUPS)(
         }
         return disagreed;
       }
-      expect(disagreements(compile)).toEqual([false, false, false]);
+      expect(disagreements(compile)).toEqual([false, false, false, false]);
       for (const mutant of Object.values(mutants))
-        expect(disagreements(mutant)).toEqual([true, true, true]);
+        expect(disagreements(mutant)).toEqual([true, true, true, true]);
     });
   },
 );

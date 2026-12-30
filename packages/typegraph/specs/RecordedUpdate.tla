@@ -34,6 +34,14 @@
    states the row it read, and its interval is closed and replaced in the same
    way. Whoever finds the edge deleted leaves it so.
 
+   A compare-and-set of a node is an update with a condition (claims): here, that
+   no other compare-and-set is in the row. Its read finds the row only if the
+   condition holds, and a row it does not find is its answer: it changes nothing
+   and takes no lock. Its statement needs no condition, because the row it
+   replaces is the one that was read. When the statement declines, the condition
+   may hold still, so it is read again before the answer is no, and one that
+   holds is left to the transaction, which decides it under the row's lock.
+
    The statement takes the graph's lock because every recorded writer holds the
    others off with it. No rule below needs it.
 
@@ -79,9 +87,12 @@ VARIABLE deletes \* the one-statement updates that are deletes
 Live == Exists /\ row.has \cap deletes = {}
 \* What a writer that finds no live row has done: nothing, as a delete should.
 NotLive(w) == IF w \in deletes THEN "done" ELSE "missing"
+VARIABLE claims  \* the updates that are compare-and-sets
+VARIABLE refused \* a compare-and-set answered no while its condition held
+Holds(w) == Live /\ (w \in claims => row.has \cap claims = {})
 \* The last id a row was given stays taken, so that the next one is another.
 VARIABLE lastId
-all == <<vars, lastId, deletes>>
+all == <<vars, lastId, deletes, claims, refused>>
 
 RowType == [id: 0..3, version: 0..5, has: SUBSET Writers]
 TypeOK == /\ row \in RowType
@@ -102,10 +113,13 @@ TypeOK == /\ row \in RowType
           /\ landed \in [Writers -> 0..3]
           /\ removal \in {"new", "row", "clock", "done"} /\ revision \in 0..7
           /\ others \subseteq Others /\ lastId \in 1..3
-          /\ deletes \subseteq Ones
+          /\ deletes \subseteq Ones /\ claims \subseteq Updates
+          /\ refused \in BOOLEAN
 
 Init == /\ row = [id |-> 1, version |-> 1, has |-> {}] /\ lastId = 1
         /\ deletes \in IF Entity = "node" THEN {{}} ELSE {{}, {"b"}}
+        /\ claims \in IF Entity = "node" THEN {{}, {"a", "b"}} ELSE {{}}
+        /\ refused = FALSE
         /\ \/ /\ clock = [incarnation |-> 1, revision |-> 1]
               /\ issued = {<<1, 1>>}
               /\ \/ open = [from |-> 1, version |-> 1, has |-> {}] /\ drift = FALSE
@@ -138,13 +152,14 @@ Updated(image, w) ==
 
 OneReads(w) ==
   /\ stage[w] = "new"
-  /\ stage' = [stage EXCEPT ![w] = IF Live THEN "read"
+  /\ stage' = [stage EXCEPT ![w] = IF Holds(w) THEN "read"
+                                   ELSE IF w \in claims THEN "missing"
                                    ELSE IF Entity = "node" THEN "transaction"
                                    ELSE NotLive(w)]
   /\ read' = [read EXCEPT ![w] = row]
   /\ UNCHANGED <<row, open, clock, issued, reissued, empty, twice, drift, graphLock,
                  rowLock, clockLock, saw, landed, removal, revision, others,
-                 lastId, deletes>>
+                 lastId, deletes, claims, refused>>
 
 Same(w) == /\ Versioned => row.version = read[w].version
            /\ row.has = read[w].has
@@ -156,7 +171,7 @@ OneStart(w) ==
         incarnation |-> IF clock.revision = 0 THEN 0 ELSE clock.incarnation]]
   /\ UNCHANGED <<row, open, clock, issued, reissued, empty, twice, drift, graphLock,
                  rowLock, clockLock, read, landed, removal, revision, others,
-                 lastId, deletes>>
+                 lastId, deletes, claims, refused>>
 
 \* What the snapshot alone decides, before any wait.
 Attempts(w) == /\ saw[w].matched
@@ -172,7 +187,7 @@ OneLocksGraph(w) ==
                                    ELSE "transaction"]
   /\ UNCHANGED <<row, open, clock, issued, reissued, empty, twice, drift, rowLock,
                  clockLock, read, saw, landed, removal, revision, others,
-                 lastId, deletes>>
+                 lastId, deletes, claims, refused>>
 
 \* The row's lock, and the row as it is then.
 Matches(w) == /\ Live
@@ -189,7 +204,7 @@ OneLocksRow(w) ==
                           ELSE IF graphLock = w THEN "free" ELSE graphLock
           /\ UNCHANGED rowLock
   /\ UNCHANGED <<row, open, clock, issued, reissued, empty, twice, drift, clockLock,
-                 read, saw, landed, removal, revision, others, lastId, deletes>>
+                 read, saw, landed, removal, revision, others, lastId, deletes, claims, refused>>
 
 \* Everything after the last wait, and the commit.
 Advances(w) == clock.revision > 0 /\ saw[w].incarnation = clock.incarnation
@@ -221,7 +236,7 @@ OneFinishes(w) ==
            ELSE /\ stage' = [stage EXCEPT ![w] = "transaction"]
                 /\ UNCHANGED <<row, landed, drift, open, twice>>
   /\ read' = [read EXCEPT ![w] = Gone] /\ saw' = [saw EXCEPT ![w] = Nothing]
-  /\ UNCHANGED <<clockLock, removal, revision, others, lastId, deletes>>
+  /\ UNCHANGED <<clockLock, removal, revision, others, lastId, deletes, claims, refused>>
 
 ----------------------------------------------------------------------------
 \* The update in a transaction, which reads the row under the graph's lock.
@@ -231,13 +246,13 @@ TransactionLocksGraph(w) ==
   /\ graphLock' = w /\ stage' = [stage EXCEPT ![w] = "locked"]
   /\ UNCHANGED <<row, open, clock, issued, reissued, empty, twice, drift, rowLock,
                  clockLock, read, saw, landed, removal, revision, others,
-                 lastId, deletes>>
+                 lastId, deletes, claims, refused>>
 
 TransactionCommits(w) ==
   /\ stage[w] = "locked" /\ rowLock = "free"
-  /\ clockLock = "free" \/ ~Live
+  /\ clockLock = "free" \/ ~Holds(w)
   /\ graphLock' = "free"
-  /\ IF Live
+  /\ IF Holds(w) \/ (Live /\ Mutant = "transaction-ignores-the-condition")
      THEN /\ Commit(clock.revision)
           /\ row' = Updated(row, w) /\ drift' = FALSE
           /\ open' = Interval(clock.revision + 1, Updated(row, w))
@@ -246,7 +261,17 @@ TransactionCommits(w) ==
      ELSE /\ stage' = [stage EXCEPT ![w] = NotLive(w)]
           /\ UNCHANGED <<clock, issued, reissued, row, drift, open, landed>>
   /\ UNCHANGED <<empty, twice, rowLock, clockLock, read, saw, removal, revision,
-                 others, lastId, deletes>>
+                 others, lastId, deletes, claims, refused>>
+
+\* A compare-and-set whose statement declined reads its condition again.
+ReadsAgain(w) ==
+  /\ stage[w] = "transaction" /\ w \in claims
+  /\ ~Holds(w) \/ Mutant = "takes-a-decline-for-no"
+  /\ stage' = [stage EXCEPT ![w] = "missing"]
+  /\ refused' = (refused \/ Holds(w))
+  /\ UNCHANGED <<row, open, clock, issued, reissued, empty, twice, drift, graphLock,
+                 rowLock, clockLock, read, saw, landed, removal, revision,
+                 others, lastId, deletes, claims>>
 
 ----------------------------------------------------------------------------
 \* The others, each one step after its last wait.
@@ -261,7 +286,7 @@ Recreate ==
   /\ Commit(clock.revision) /\ row' = Fresh /\ lastId' = lastId + 1
   /\ open' = Interval(clock.revision + 1, Fresh) /\ drift' = FALSE
   /\ UNCHANGED <<empty, twice, graphLock, rowLock, clockLock, stage, read, saw, landed,
-                 removal, revision, deletes>>
+                 removal, revision, deletes, claims, refused>>
 
 \* A transaction updates the row with the props it has.
 Rewrite ==
@@ -270,7 +295,7 @@ Rewrite ==
   /\ Commit(clock.revision)
   /\ open' = Interval(clock.revision + 1, row) /\ drift' = FALSE
   /\ UNCHANGED <<row, empty, twice, graphLock, rowLock, clockLock, stage, read, saw, landed,
-                 removal, revision, lastId, deletes>>
+                 removal, revision, lastId, deletes, claims, refused>>
 
 \* A store without history updates the row, or replaces it with an equal one.
 Foreign ==
@@ -279,13 +304,13 @@ Foreign ==
   /\ row' = Updated(row, "foreign") /\ drift' = TRUE
   /\ landed' = [landed EXCEPT !["foreign"] = row.id]
   /\ UNCHANGED <<open, clock, issued, reissued, empty, twice, graphLock, rowLock,
-                 clockLock, stage, read, saw, removal, revision, lastId, deletes>>
+                 clockLock, stage, read, saw, removal, revision, lastId, deletes, claims, refused>>
 Replace ==
   /\ "replace" \in others /\ rowLock = "free" /\ Exists
   /\ others' = others \ {"replace"}
   /\ row' = Fresh /\ lastId' = lastId + 1 /\ drift' = TRUE
   /\ UNCHANGED <<open, clock, issued, reissued, empty, twice, graphLock, rowLock,
-                 clockLock, stage, read, saw, landed, removal, revision, deletes>>
+                 clockLock, stage, read, saw, landed, removal, revision, deletes, claims, refused>>
 
 Clear ==
   /\ "clear" \in others /\ Unlocked /\ removal \in {"new", "done"}
@@ -293,7 +318,7 @@ Clear ==
   /\ row' = Gone /\ open' = NoInterval /\ drift' = FALSE
   /\ clock' = [clock EXCEPT !.revision = 0]
   /\ UNCHANGED <<issued, reissued, empty, twice, graphLock, rowLock, clockLock, stage,
-                 read, saw, landed, removal, revision, lastId, deletes>>
+                 read, saw, landed, removal, revision, lastId, deletes, claims, refused>>
 
 \* A removal of another kind takes no lock on the row.
 RemovalStarts ==
@@ -302,12 +327,12 @@ RemovalStarts ==
   /\ rowLock' \in {rowLock} \union (IF rowLock = "free" THEN {"removal"} ELSE {})
   /\ UNCHANGED <<row, open, clock, issued, reissued, empty, twice, drift,
                  graphLock, clockLock, stage, read, saw, landed, revision,
-                 others, lastId, deletes>>
+                 others, lastId, deletes, claims, refused>>
 RemovalReads ==
   /\ removal = "row" /\ clockLock = "free"
   /\ removal' = "clock" /\ clockLock' = "removal" /\ revision' = clock.revision
   /\ UNCHANGED <<row, open, clock, issued, reissued, empty, twice, drift,
-                 graphLock, rowLock, stage, read, saw, landed, others, lastId, deletes>>
+                 graphLock, rowLock, stage, read, saw, landed, others, lastId, deletes, claims, refused>>
 RemovalCommits ==
   /\ removal = "clock"
   /\ removal' = "done" /\ clockLock' = "free"
@@ -316,7 +341,7 @@ RemovalCommits ==
      THEN rowLock' = "free" /\ row' = Gone /\ open' = NoInterval /\ drift' = FALSE
      ELSE UNCHANGED <<rowLock, row, open, drift>>
   /\ UNCHANGED <<empty, twice, graphLock, stage, read, saw, landed, revision,
-                 others, lastId, deletes>>
+                 others, lastId, deletes, claims, refused>>
 
 Done == /\ \A w \in Updates : stage[w] \in {"done", "missing"}
         /\ UNCHANGED all
@@ -324,6 +349,7 @@ Done == /\ \A w \in Updates : stage[w] \in {"done", "missing"}
 Next == \/ \E w \in Ones : OneReads(w) \/ OneStart(w) \/ OneLocksGraph(w)
                            \/ OneLocksRow(w) \/ OneFinishes(w)
         \/ \E w \in Updates : TransactionLocksGraph(w) \/ TransactionCommits(w)
+        \/ \E w \in Ones : ReadsAgain(w)
         \/ Rewrite \/ Recreate \/ Foreign \/ Replace \/ Clear
         \/ RemovalStarts \/ RemovalReads \/ RemovalCommits \/ Done
 Spec == Init /\ [][Next]_all
@@ -343,4 +369,8 @@ OneOpenInterval == ~twice
 NoUpdateIsLost == \A w \in Writers : landed[w] = row.id /\ Exists => w \in row.has
 \* A revision an update took names the row it changed.
 RevisionsHaveRows == ~empty
+\* Of the compare-and-sets that expect one state, one changes the row.
+OneClaimWins == Cardinality(row.has \cap claims) <= 1
+\* The answer no was true when it was given.
+RefusalsAreTrue == ~refused
 ===============================================================================

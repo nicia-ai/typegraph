@@ -18,12 +18,14 @@
 import type { SqlFragment } from "../../query/sql-fragment";
 import { nativeTransactionRegistry } from "../native-transaction-registry";
 import type {
+  CompareAndSetNodeParams,
   EdgeRow,
   InsertEdgeParams,
   InsertNodeParams,
   NodeInsertClaim,
   NodeInsertProjection,
   NodeRow,
+  RowProps,
   SchemaWriteFenceParams,
   UpdateNodeParams,
 } from "../types";
@@ -193,6 +195,17 @@ export type RecordedNodeDeleteInput = Readonly<{
   program: RecordedNodeDeleteProgram;
 }>;
 
+/**
+ * What a compare-and-set finds before it writes: the row that meets its
+ * expectations with the props its patch gives it, or no such row. It is
+ * undecided under a schema version that is no longer the active one, and when
+ * the read needs more bind parameters than the backend allows.
+ */
+export type CompareAndSetRead =
+  | Readonly<{ kind: "found"; existing: NodeRow; props: RowProps }>
+  | Readonly<{ kind: "unmatched" }>
+  | Readonly<{ kind: "undecided" }>;
+
 export type RecordedWriteExecutor = Readonly<{
   /**
    * Whether a statement can succeed on this database, as far as earlier ones
@@ -212,6 +225,11 @@ export type RecordedWriteExecutor = Readonly<{
    */
   deleteNodes: (input: RecordedNodeDeleteInput) => Promise<number | undefined>;
   createEdge: (input: RecordedEdgeCreateInput) => Promise<EdgeRow | undefined>;
+  /** Reads for a compare-and-set, by the predicates and the patch of its write. */
+  readCompareAndSet: (
+    params: CompareAndSetNodeParams,
+    schemaFence: SchemaWriteFenceParams,
+  ) => Promise<CompareAndSetRead>;
   reviseNode: (input: RecordedNodeUpdateInput) => Promise<NodeRow | undefined>;
   reviseEdge: (input: RecordedEdgeUpdateInput) => Promise<EdgeRow | undefined>;
 }>;
