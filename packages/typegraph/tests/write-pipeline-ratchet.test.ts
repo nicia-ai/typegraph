@@ -127,8 +127,10 @@ const UNFENCED_TARGET_ESCAPE_INVENTORY = [
  * `releaseUniquesByOwner` (143→144) is the sidecar write every lifecycle
  * release of a node's uniqueness claims goes through: by owner, never by a
  * recomputed key.
+ * `updateEdgePropsBatch` (146→147) is `updateEdge` for a set of edges that only
+ * get new props.
  */
-const MEMBER_COUNT = 146;
+const MEMBER_COUNT = 147;
 
 type Violation = Readonly<{ file: string; member: string; line: number }>;
 

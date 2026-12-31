@@ -429,10 +429,10 @@ function deriveOptionalGraphBackendMembers(
     .map((property) => property.name);
   // 108 -> 110: node bulkHardDelete's `hardDeleteNodesBatch` and
   // `findEdgesConnectedToNodes` (#460). 110 -> 111: `lockEdges`.
-  // 111 -> 112: `findUniqueHolders`.
-  if (optionalNames.length !== 112) {
+  // 111 -> 113: `findUniqueHolders`.
+  if (optionalNames.length !== 113) {
     throw new Error(
-      `Expected exactly 112 optional GraphBackend members (the scan's own precondition); found ${optionalNames.length}. GraphBackend's optional surface has changed — re-derive every partition constant before trusting this scan.`,
+      `Expected exactly 113 optional GraphBackend members (the scan's own precondition); found ${optionalNames.length}. GraphBackend's optional surface has changed — re-derive every partition constant before trusting this scan.`,
     );
   }
   return new Set(optionalNames);

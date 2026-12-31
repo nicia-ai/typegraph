@@ -28,7 +28,9 @@ import {
   type ClaimEdgeCardinalityParams,
   type EdgeRow,
   type UpdateEdgeParams,
+  type UpdateEdgePropsBatchParams,
 } from "../../backend/types";
+import { DatabaseOperationError } from "../../errors";
 import { claimEdgeCardinalities, purgeEdgeClaims } from "../claims/edge-claims";
 import type { StatementBackend } from "../operation-scope";
 import { type GraphWriteLock } from "../recorded-capture/clock";
@@ -212,6 +214,41 @@ export async function applyEdgeHardDelete(
   if (removed && work.holdsCardinalityClaim) {
     await purgeEdgeClaims(backend, ctx.claimsVerdict(), ctx.graphId, [work.id]);
   }
+}
+
+/**
+ * Replaces the props of a set of edges through the backend's optional
+ * `updateEdgePropsBatch`, and returns the rows by id. Returns `undefined`
+ * without having written anything when the backend has no such member.
+ *
+ * The caller holds the rows it planned from, so no other session can have
+ * moved one of them: a missing or unexpected row is a backend that broke the
+ * member's contract, and the throw rolls the partial write back.
+ */
+export async function applyHeldEdgePropsUpdate(
+  ctx: EdgeWriteContext,
+  kind: string,
+  entries: UpdateEdgePropsBatchParams["entries"],
+  backend: Backend,
+): Promise<ReadonlyMap<string, EdgeRow> | undefined> {
+  const updateEdgePropsBatch = backend.updateEdgePropsBatch;
+  if (updateEdgePropsBatch === undefined) return undefined;
+  const rows = await updateEdgePropsBatch({
+    graphId: ctx.graphId,
+    kind,
+    entries,
+  });
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  if (
+    rows.length !== entries.length ||
+    entries.some(({ id }) => byId.get(id)?.kind !== kind)
+  ) {
+    throw new DatabaseOperationError(
+      "The backend's updateEdgePropsBatch did not return each edge it was asked to update.",
+      { operation: "update", entity: "edge" },
+    );
+  }
+  return byId;
 }
 
 /**

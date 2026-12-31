@@ -50,6 +50,8 @@ import { requireDefined } from "../src/utils/presence";
 type CallCounts = Record<string, number>;
 
 const COUNTED_METHODS = [
+  "updateEdge",
+  "updateEdgePropsBatch",
   "deleteEdge",
   "deleteEdgesBatch",
   "getEdge",
@@ -191,6 +193,34 @@ describe("cascade edge deletion batches", () => {
       expect(counts["deleteEdgesBatch"]).toBe(1);
       expect(counts["deleteEdge"]).toBe(0);
       expect(await store.edges.links.findFrom(hub)).toHaveLength(0);
+    } finally {
+      await rawBackend.close();
+    }
+  });
+
+  it("bulkUpsertById of N stored edges writes their props with one batch call", async () => {
+    const { backend: rawBackend } = createLocalSqliteBackend();
+    try {
+      const { backend, counts } = withCallCounts(rawBackend);
+      const [store] = await createStoreWithSchema(
+        buildCascadeGraph("direct_edge_batch_update"),
+        backend,
+      );
+      const hub = await seedHubAndSpokes(store);
+      const edges = await store.edges.links.findFrom(hub);
+
+      for (const name of COUNTED_METHODS) counts[name] = 0;
+      await store.edges.links.bulkUpsertById(
+        edges.map((edge) => ({
+          id: edge.id,
+          from: { kind: edge.fromKind, id: edge.fromId },
+          to: { kind: edge.toKind, id: edge.toId },
+          props: {},
+        })),
+      );
+
+      expect(counts["updateEdgePropsBatch"]).toBe(1);
+      expect(counts["updateEdge"]).toBe(0);
     } finally {
       await rawBackend.close();
     }

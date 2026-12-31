@@ -3966,6 +3966,28 @@ async function performProtectedEdgeUpdateSetAttempt<G extends GraphDef>(
 }
 
 /**
+ * Whether a prepared set is several edges of one kind that only get new props,
+ * so that one statement can write all of it. An entry that repeats an id was
+ * planned from an earlier entry's result and needs that entry written first.
+ */
+function replacesHeldPropsOnly(
+  entries: readonly EdgeUpsertUpdateBatchEntry[],
+  prepared: readonly EdgeUpdateSetEntry[],
+): boolean {
+  const kind = entries[0]?.input.identity.kind;
+  return (
+    entries.length > 1 &&
+    entries.every(
+      (entry) => replacesPropsOnly(entry) && entry.input.identity.kind === kind,
+    ) &&
+    prepared.every(
+      ({ prepared: { work }, preparedAgainstStoredRow }) =>
+        preparedAgainstStoredRow && work.claims.length === 0,
+    )
+  );
+}
+
+/**
  * Writes a set of edge updates, every one of them prepared before the first
  * is written ({@link prepareEdgeUpdateSet}), and CONVERGES as
  * {@link performEdgeUpdateConverging} does for one: when a row's asserted
@@ -4004,6 +4026,21 @@ async function writeEdgeUpdateSet<G extends GraphDef>(
       lock,
       { revisions: edgeUpdateTransitions(prepared) },
     );
+    if (rows?.held === true && replacesHeldPropsOnly(remaining, prepared)) {
+      const { identity } = requireDefined(remaining[0]).input;
+      const updated = await session.reviseHeldEdgeProps(
+        identity.kind,
+        prepared.map(({ prepared: { work } }) => ({
+          id: work.id,
+          props: work.props,
+        })),
+      );
+      if (updated !== undefined) {
+        for (const { input } of remaining)
+          edges.push(rowToEdge(requireDefined(updated.get(input.id))));
+        return edges;
+      }
+    }
     try {
       for (const [offset, entry] of remaining.entries()) {
         const { prepared: update, preparedAgainstStoredRow } = requireDefined(

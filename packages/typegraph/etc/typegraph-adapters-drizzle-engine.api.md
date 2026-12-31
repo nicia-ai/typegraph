@@ -487,18 +487,19 @@ type CommonOperationStrategy = Readonly<{
     buildGetEdges: (graphId: string, ids: readonly string[]) => SQL;
     buildLockEdges?: (graphId: string, ids: readonly string[]) => SQL;
     buildUpdateEdge: (params: UpdateEdgeParams, timestamp: string) => SQL;
-    buildVerifiedEdgeResolvedUpdate?: (entries: readonly AtomicEdgeResolvedUpdateEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL | undefined;
-    buildFencedEdgeDelete?: (input: AtomicEdgeDeleteBatchInput, timestamp: string, schemaLockClause: SQL) => SQL | undefined;
-    buildAtomicEdgeResolvedUpdateBatch: (entries: readonly AtomicEdgeResolvedUpdateEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
+    buildVerifiedEdgeResolvedUpdate?: (entries: readonly AtomicEdgeResolvedUpdateEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL, rowLock?: RowLockClause) => SQL | undefined;
+    buildFencedEdgeDelete?: (input: AtomicEdgeDeleteBatchInput, timestamp: string, schemaLockClause: SQL, rowLock?: RowLockClause) => SQL | undefined;
+    buildAtomicEdgeResolvedUpdateBatch: (entries: readonly AtomicEdgeResolvedUpdateEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL, rowLock?: RowLockClause) => SQL;
     buildAssertAtomicEdgeMutationPostimages: (creates: readonly InsertEdgeParams[], updates: readonly AtomicEdgeResolvedUpdateEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams) => SQL;
     buildReadAtomicEdgeMutationPostimages: (graphId: string, ids: readonly string[], schemaFence: SchemaWriteFenceParams) => SQL;
     buildDeleteEdge: (params: DeleteEdgeParams, timestamp: string) => SQL;
-    buildDeleteEdgesBatch: (params: DeleteEdgesBatchParams, timestamp: string) => SQL;
-    buildAtomicEdgeDeleteBatchWithSchemaFence: (input: AtomicEdgeDeleteBatchInput, timestamp: string, schemaLockClause: SQL) => SQL;
+    buildUpdateEdgePropsBatch?: (params: UpdateEdgePropsBatchParams, timestamp: string) => SQL;
+    buildDeleteEdgesBatch: (params: DeleteEdgesBatchParams, timestamp: string, rowLock?: RowLockClause) => SQL;
+    buildAtomicEdgeDeleteBatchWithSchemaFence: (input: AtomicEdgeDeleteBatchInput, timestamp: string, schemaLockClause: SQL, rowLock?: RowLockClause) => SQL;
     buildHardDeleteEdge: (params: HardDeleteEdgeParams) => SQL;
-    buildHardDeleteEdgesBatch: (params: DeleteEdgesBatchParams) => SQL;
-    buildHardDeleteEdgesByNode: (graphId: string, nodeKind: string, nodeId: string) => SQL;
-    buildHardDeleteEdgesByNodes?: (graphId: string, nodeKind: string, nodeIds: readonly string[]) => SQL;
+    buildHardDeleteEdgesBatch: (params: DeleteEdgesBatchParams, rowLock?: RowLockClause) => SQL;
+    buildHardDeleteEdgesByNode: (graphId: string, nodeKind: string, nodeId: string, rowLock?: RowLockClause) => SQL;
+    buildHardDeleteEdgesByNodes?: (graphId: string, nodeKind: string, nodeIds: readonly string[], rowLock?: RowLockClause) => SQL;
     buildCountEdgesAtEndpoint: (params: CountEdgesAtEndpointParams) => SQL;
     buildEdgeExistsBetween: (params: EdgeExistsBetweenParams) => SQL;
     buildFindEdgesConnectedTo: (params: FindEdgesConnectedToParams) => SQL;
@@ -8822,7 +8823,7 @@ type EdgeEndpointSide = "from" | "to";
 type EdgeEntityReadBackend = Pick<GraphBackend, "getEdge" | "getEdges" | "countEdgesAtEndpoint" | "edgeExistsBetween" | "findEdgesConnectedTo" | "findEdgesConnectedToNodes" | "findEdgesByKind" | "findActiveEdgesBySourceV1" | "findEdgesByMatchIdentity" | "findEdgesAcrossKinds" | "findEdgesByEndpointSet" | "findEdgesByHeterogeneousEndpointSet" | "countEdgesByKind">;
 
 // @public (undocumented)
-type EdgeEntityWriteBackend = Pick<GraphBackend, "insertEdge" | "commands" | "insertEdgeNoReturn" | "insertEdgesBatch" | "insertEdgesBatchReturning" | "insertEdgesDurableBatchReturning" | "lockEdges" | "updateEdge" | "deleteEdge" | "deleteEdgesBatch" | "hardDeleteEdge" | "hardDeleteEdgesBatch">;
+type EdgeEntityWriteBackend = Pick<GraphBackend, "insertEdge" | "commands" | "insertEdgeNoReturn" | "insertEdgesBatch" | "insertEdgesBatchReturning" | "insertEdgesDurableBatchReturning" | "lockEdges" | "updateEdge" | "updateEdgePropsBatch" | "deleteEdge" | "deleteEdgesBatch" | "hardDeleteEdge" | "hardDeleteEdgesBatch">;
 
 // @public
 type EdgeExistsBetweenParams = Readonly<{
@@ -9298,6 +9299,7 @@ type GraphBackend = Readonly<{
     updateEdge: (this: void, params: UpdateEdgeParams) => Promise<EdgeRow>;
     deleteEdge: (this: void, params: DeleteEdgeParams) => Promise<void>;
     hardDeleteEdge: (this: void, params: HardDeleteEdgeParams) => Promise<boolean>;
+    updateEdgePropsBatch?: (this: void, params: UpdateEdgePropsBatchParams) => Promise<readonly EdgeRow[]>;
     deleteEdgesBatch?: (this: void, params: DeleteEdgesBatchParams) => Promise<void>;
     hardDeleteEdgesBatch?: (this: void, params: DeleteEdgesBatchParams) => Promise<readonly string[]>;
     getEdge: (this: void, graphId: string, id: string) => Promise<EdgeRow | undefined>;
@@ -10859,6 +10861,16 @@ type UpdateEdgeParams = Readonly<{
     expectedProps?: string;
     clearDeleted?: boolean;
 }> & BackendValidityEndMutation;
+
+// @public
+type UpdateEdgePropsBatchParams = Readonly<{
+    graphId: string;
+    kind: string;
+    entries: readonly Readonly<{
+        id: string;
+        props: Readonly<Record<string, unknown>>;
+    }>[];
+}>;
 
 // @public
 type UpdateNodeParams = Readonly<{

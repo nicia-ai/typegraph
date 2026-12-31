@@ -212,6 +212,7 @@ export type RecordedWriteMembersOverlay = Pick<
       | "insertEdgesBatch"
       | "insertEdgesBatchReturning"
       | "insertEdgesDurableBatchReturning"
+      | "updateEdgePropsBatch"
       | "deleteEdgesBatch"
       | "hardDeleteEdgesBatch"
       | "hardDeleteNodesBatch"
@@ -501,6 +502,16 @@ export const RECORDED_WRITE_MEMBER_FUNCTIONS: RecordedWriteMemberFunctions =
       return removed;
     },
 
+    async updateEdgePropsBatch({ target, sink, hooks }, params) {
+      if (params.entries.length === 0) return [];
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
+      const rows = await requireDefined(target.updateEdgePropsBatch)(params);
+      for (const row of rows) {
+        sink.touchEdge(row.graph_id, row.id, row);
+      }
+      return rows;
+    },
+
     async deleteEdgesBatch({ target, sink, hooks }, params) {
       if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       await requireDefined(target.deleteEdgesBatch)(params);
@@ -563,6 +574,7 @@ const OPTIONAL_WRITE_MEMBER_PRESENCE = [
   ["insertEdgesBatch", "defined"],
   ["insertEdgesBatchReturning", "defined"],
   ["insertEdgesDurableBatchReturning", "defined"],
+  ["updateEdgePropsBatch", "defined"],
   ["deleteEdgesBatch", "defined"],
   ["hardDeleteEdgesBatch", "defined"],
 ] as const satisfies readonly (readonly [

@@ -12,6 +12,7 @@ import {
   type InsertNodeParams,
   type ResolvedNodeUpdateBatchParams,
   type UpdateEdgeParams,
+  type UpdateEdgePropsBatchParams,
   type UpdateNodeParams,
   type UpdateNodeSetParams,
 } from "../../backend/types";
@@ -60,6 +61,7 @@ export const RECORDED_OPTIONAL_WRITE_METHODS = [
   "insertEdgesBatch",
   "insertEdgesBatchReturning",
   "insertEdgesDurableBatchReturning",
+  "updateEdgePropsBatch",
   "deleteEdgesBatch",
   "hardDeleteEdgesBatch",
   "hardDeleteNodesBatch",
@@ -98,6 +100,7 @@ type GraphEntityWriteParam =
   | HardDeleteNodesBatchParams
   | InsertEdgeParams
   | UpdateEdgeParams
+  | UpdateEdgePropsBatchParams
   | DeleteEdgeParams
   | HardDeleteEdgeParams
   | readonly InsertNodeParams[]

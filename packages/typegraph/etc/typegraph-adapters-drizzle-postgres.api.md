@@ -4455,7 +4455,7 @@ type EdgeEndpointSide = "from" | "to";
 type EdgeEntityReadBackend = Pick<GraphBackend, "getEdge" | "getEdges" | "countEdgesAtEndpoint" | "edgeExistsBetween" | "findEdgesConnectedTo" | "findEdgesConnectedToNodes" | "findEdgesByKind" | "findActiveEdgesBySourceV1" | "findEdgesByMatchIdentity" | "findEdgesAcrossKinds" | "findEdgesByEndpointSet" | "findEdgesByHeterogeneousEndpointSet" | "countEdgesByKind">;
 
 // @public (undocumented)
-type EdgeEntityWriteBackend = Pick<GraphBackend, "insertEdge" | "commands" | "insertEdgeNoReturn" | "insertEdgesBatch" | "insertEdgesBatchReturning" | "insertEdgesDurableBatchReturning" | "lockEdges" | "updateEdge" | "deleteEdge" | "deleteEdgesBatch" | "hardDeleteEdge" | "hardDeleteEdgesBatch">;
+type EdgeEntityWriteBackend = Pick<GraphBackend, "insertEdge" | "commands" | "insertEdgeNoReturn" | "insertEdgesBatch" | "insertEdgesBatchReturning" | "insertEdgesDurableBatchReturning" | "lockEdges" | "updateEdge" | "updateEdgePropsBatch" | "deleteEdge" | "deleteEdgesBatch" | "hardDeleteEdge" | "hardDeleteEdgesBatch">;
 
 // @public
 type EdgeExistsBetweenParams = Readonly<{
@@ -5304,6 +5304,7 @@ type GraphBackend = Readonly<{
     updateEdge: (this: void, params: UpdateEdgeParams) => Promise<EdgeRow>;
     deleteEdge: (this: void, params: DeleteEdgeParams) => Promise<void>;
     hardDeleteEdge: (this: void, params: HardDeleteEdgeParams) => Promise<boolean>;
+    updateEdgePropsBatch?: (this: void, params: UpdateEdgePropsBatchParams) => Promise<readonly EdgeRow[]>;
     deleteEdgesBatch?: (this: void, params: DeleteEdgesBatchParams) => Promise<void>;
     hardDeleteEdgesBatch?: (this: void, params: DeleteEdgesBatchParams) => Promise<readonly string[]>;
     getEdge: (this: void, graphId: string, id: string) => Promise<EdgeRow | undefined>;
@@ -11487,6 +11488,16 @@ type UpdateEdgeParams = Readonly<{
     expectedProps?: string;
     clearDeleted?: boolean;
 }> & BackendValidityEndMutation;
+
+// @public
+type UpdateEdgePropsBatchParams = Readonly<{
+    graphId: string;
+    kind: string;
+    entries: readonly Readonly<{
+        id: string;
+        props: Readonly<Record<string, unknown>>;
+    }>[];
+}>;
 
 // @public
 type UpdateNodeParams = Readonly<{

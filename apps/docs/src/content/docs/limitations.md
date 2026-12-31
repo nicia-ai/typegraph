@@ -1012,7 +1012,9 @@ The row locks that pair node deletes with edge writes (see
 make the two wait for each other, and two writers that wait for each other can
 deadlock. Both sides take their locks in `(kind, id)` code-point order, so a
 single-edge write and a `bulkDelete` of one kind that covers both of its
-endpoints queue behind each other rather than deadlock. These shapes can still
+endpoints queue behind each other rather than deadlock. Writes that change or
+remove several stored edges, including the deletes of the nodes they connect,
+lock those edges in id order for the same reason. These shapes can still
 deadlock:
 
 - **A delete that is several statements.** A transaction deletes both
@@ -1026,6 +1028,9 @@ deadlock:
 - **An edge write that locks many endpoints.** A transaction that creates
   several edges, or one closed batch edge program, locks endpoints row by row
   in its own order.
+- **A delete of more nodes than one statement can name.** `bulkHardDelete` of
+  tens of thousands of nodes removes their edges in several statements, each in
+  id order, so an edge of the first can come after one of the second.
 - **`store.clear()`.** It deletes the graph's nodes while an edge write holds
   one endpoint and waits on the other.
 
