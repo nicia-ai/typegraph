@@ -47,6 +47,7 @@ import {
   type PredicateCompilerContext,
 } from "./predicates";
 import { assertRecordedQueryAstDoesNotUseCurrentIndexes } from "./recorded-current-index-guard";
+import { withOriginColumn } from "./recorded-origin";
 import {
   type RecursivePathTokenShape,
   recursivePathTokenShape,
@@ -294,18 +295,20 @@ function runRecursiveQueryPassPipeline(
  * @param ast - The query AST
  * @param graphId - The graph ID
  * @param ctx - Predicate compiler context
+ * @param originColumn - The recorded origin the result carries, if it does
  * @returns `SqlFragment` for the recursive query
  */
 export function compileVariableLengthQuery(
   ast: QueryAst,
   graphId: string,
   ctx: PredicateCompilerContext,
+  originColumn?: SqlFragment,
 ): SqlFragment {
   assertRecursiveOutputSupported(ast);
   assertRecursiveTraversalSupported(ctx, "variable-length traversal");
   const strategy = ctx.dialect.capabilities.recursiveQueryStrategy;
   const handler = RECURSIVE_QUERY_STRATEGY_HANDLERS[strategy];
-  return handler(ast, graphId, ctx);
+  return handler(ast, graphId, ctx, originColumn);
 }
 
 /** Applies the shared output contract to single and composed recursion. */
@@ -370,6 +373,7 @@ type RecursiveQueryStrategyHandler = (
   ast: QueryAst,
   graphId: string,
   ctx: PredicateCompilerContext,
+  originColumn: SqlFragment | undefined,
 ) => SqlFragment;
 
 const RECURSIVE_QUERY_STRATEGY_HANDLERS: Record<
@@ -391,6 +395,7 @@ export function compileRecursiveStage(
     ast,
     graphId,
     ctx,
+    undefined,
     seedQuery,
   );
 }
@@ -399,6 +404,7 @@ function compileVariableLengthQueryWithRecursiveCteStrategy(
   ast: QueryAst,
   graphId: string,
   ctx: PredicateCompilerContext,
+  originColumn: SqlFragment | undefined,
   seedQuery?: SqlFragment,
 ): SqlFragment {
   const passState = runRecursiveQueryPassPipeline(ast, ctx);
@@ -479,7 +485,7 @@ function compileVariableLengthQueryWithRecursiveCteStrategy(
     ...(limitOffset === undefined ? {} : { limitOffset }),
     ...(orderBy === undefined ? {} : { orderBy }),
     ...(precedingCtes.length === 0 ? {} : { precedingCtes }),
-    projection,
+    projection: withOriginColumn(projection, originColumn),
     recursiveCte,
     ...(ctx.recursiveResultAlias === undefined ?
       {}

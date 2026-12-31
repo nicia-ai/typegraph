@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { createStore, createStoreWithSchema } from "../../../src";
+import { asNodeId, createStore, createStoreWithSchema } from "../../../src";
 import { deriveBackend } from "../../../src/backend/derive-backend";
 import { countGraphStorage } from "../../../src/backend/graph-storage";
 import type {
@@ -107,32 +107,36 @@ export function registerRecordedOwnershipStatementIntegrationTests(
         { history: true },
       );
       const view = store.asOfRecorded(anchor);
+      // A row carries the origin it was read under; a miss has to ask for it.
       await view.nodes.Person.getById(alice.id);
-      expect(reads).toHaveLength(3);
-      expect(ownerReads(reads)).toHaveLength(2);
+      expect(reads).toHaveLength(1);
+      expect(ownerReads(reads)).toHaveLength(1);
+      reads.length = 0;
+      await view.nodes.Person.getById(asNodeId("missing"));
+      expect(reads).toHaveLength(2);
       reads.length = 0;
       await view
         .query()
         .from("Person", "person")
         .select((fields) => fields.person.name)
         .execute();
-      expect(reads).toHaveLength(3);
-      expect(ownerReads(reads)).toHaveLength(2);
+      expect(reads).toHaveLength(1);
+      expect(ownerReads(reads)).toHaveLength(1);
       reads.length = 0;
       await view.adjacency(alice, {
         direction: "out",
         edgeKinds: ["knows"],
         candidateLimit: 1,
       });
-      expect(reads).toHaveLength(4);
-      expect(ownerReads(reads)).toHaveLength(2);
+      expect(reads).toHaveLength(3);
+      expect(ownerReads(reads)).toHaveLength(1);
       reads.length = 0;
       expect(
         await view.algorithms.weaklyConnectedComponents({ edges: ["knows"] }),
       ).toMatchObject([{ size: 2 }, { size: 2 }]);
       const sessionOwners = ownerReads(reads).filter((read) => read.session);
       expect(sessionOwners).toHaveLength(1);
-      expect(ownerReads(reads)).toHaveLength(3);
+      expect(ownerReads(reads)).toHaveLength(2);
       reads.length = 0;
       await view.algorithms.weaklyConnectedComponents({ edges: ["knows"] });
       expect(ownerReads(reads).filter((read) => read.session)).toHaveLength(
@@ -244,11 +248,12 @@ export function registerRecordedOwnershipStatementIntegrationTests(
             .algorithms.weaklyConnectedComponents({ edges: ["knows"] }),
         ).rejects.toMatchObject({ code: "GRAPH_ALLOCATION_OWNER_MISMATCH" });
         expect(retired).toBe(true);
+        // The first statement after the retirement is also the last.
         expect(
           reads.filter(
             (read) => read.session && !read.sql.includes("revision_origins"),
           ),
-        ).toHaveLength(0);
+        ).toHaveLength(1);
       } finally {
         await handle.close();
       }

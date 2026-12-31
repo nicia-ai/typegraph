@@ -126,7 +126,13 @@ export function rowsStatement(
     query,
     statement: "rows",
     compile: (ast, options) =>
-      compileNameCheckedQuery(ast, config.graphId, options, "decoded"),
+      compileNameCheckedQuery(
+        ast,
+        config.graphId,
+        options,
+        "decoded",
+        "executed",
+      ),
   };
 }
 

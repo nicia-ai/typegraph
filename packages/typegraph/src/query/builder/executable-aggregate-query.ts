@@ -519,6 +519,7 @@ export class ExecutableAggregateQuery<
                 this.#config.graphId,
                 this.#compileOptions(),
                 "decoded",
+                "executed",
               ),
             );
 

@@ -1,13 +1,6 @@
+import { recordedAnchorOrigin } from "../query/compiler/recorded-origin";
 import { recordedAnchorsTable, type SqlSchema } from "../query/compiler/schema";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-
-/** One owner for the active allocation origin in every read and deletion. */
-export function recordedAnchorOrigin(
-  schema: SqlSchema,
-  graphId: string,
-): SqlFragment {
-  return sql`(SELECT origin FROM ${schema.revisionOriginsTable} WHERE graph_id=${graphId})`;
-}
 
 export function recordedAnchorScope(
   schema: SqlSchema,

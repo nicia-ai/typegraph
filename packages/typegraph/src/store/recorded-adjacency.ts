@@ -17,6 +17,7 @@ import { withRecordedRelationsPrecondition } from "../utils/sql-errors";
 import {
   assertRecordedAnchorOrigin,
   type RecordedAnchorOwner,
+  requireRecordedAnchorOwner,
 } from "./recorded-anchor-origin";
 import {
   type Edge,
@@ -152,8 +153,10 @@ export async function readRecordedAdjacency(
   const kinds = [...new Set(params.edgeKinds)].toSorted((left, right) =>
     compareCodePoints(left, right),
   );
-  const origin = await params.origin();
-  assertRecordedAnchorOrigin(revision, origin, graphId);
+  // The anchor names its owner; that it still owns the graph is checked after
+  // the last read below, which covers every read before it
+  // (`specs/RecordedRead.tla`).
+  const origin = requireRecordedAnchorOwner(revision, graphId);
   const scope = await sha256Hex(
     JSON.stringify([
       "recorded-adjacency-v2",
@@ -288,7 +291,7 @@ export async function readRecordedAdjacency(
       if (candidates.length > candidateLimit) break windows;
     }
   }
-  // Detect origin rotation during the read as well as between pages.
+  // Detect a rotated origin, whether before, during or between page reads.
   await finishOriginCheck();
   const hasNextPage = candidates.length > candidateLimit;
   const window = candidates.slice(0, candidateLimit);
