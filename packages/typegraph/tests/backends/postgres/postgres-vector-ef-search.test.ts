@@ -200,8 +200,6 @@ describe("Postgres efSearch — SET LOCAL transaction scoping", () => {
     // A's SELECT under B's ef_search. The whole snapshot/set/select/restore
     // group has to hold the connection.
     const pinned = new Pool({ connectionString: TEST_DATABASE_URL, max: 1 });
-    // The driver fills a query config's `values` after we see it, so keep the
-    // reference and read it back once the transaction has committed.
     type QueryConfig = Readonly<{ text?: string; values?: readonly unknown[] }>;
     const issued: QueryConfig[] = [];
     pinned.on("connect", (client) => {
@@ -210,11 +208,14 @@ describe("Postgres efSearch — SET LOCAL transaction scoping", () => {
         configurable: true,
         value: (...args: readonly unknown[]): unknown => {
           const [config, values] = args;
-          issued.push(
-            typeof config === "string" ?
-              { text: config, values: values as readonly unknown[] }
-            : (config as QueryConfig),
-          );
+          // Drizzle passes the values beside the config, not in it.
+          issued.push({
+            text:
+              typeof config === "string" ? config : (
+                (config as QueryConfig).text
+              ),
+            values: values as readonly unknown[],
+          });
           return (original as (...a: readonly unknown[]) => unknown)(...args);
         },
       });

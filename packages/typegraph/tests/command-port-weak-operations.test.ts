@@ -73,8 +73,10 @@ const BASELINE_COUNTS: Readonly<
     },
     autocommit: {
       mapGets: 1513,
-      mapHas: 1849,
-      mapSets: 344,
+      // PGlite 0.6.4 itself makes two more `has` calls and one more `set`
+      // call for each query than 0.6.0 did.
+      mapHas: 1851,
+      mapSets: 345,
       setAdds: 0,
       setHas: 117,
     },
