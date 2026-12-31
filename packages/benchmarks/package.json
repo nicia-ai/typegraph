@@ -84,21 +84,21 @@
     "typecheck": "tsc --noEmit --skipLibCheck"
   },
   "dependencies": {
-    "@ladybugdb/core": "^0.20.4",
+    "@ladybugdb/core": "^0.24.1",
     "@nicia-ai/typegraph": "workspace:*",
-    "better-sqlite3": "^13.0.3",
-    "drizzle-orm": "^0.45.3",
-    "neo4j-driver": "^6.2.0",
-    "pg": "^8.23.0",
-    "postgres": "^3.4.9",
+    "better-sqlite3": "^13.2.0",
+    "drizzle-orm": "^0.45.4",
+    "neo4j-driver": "^6.3.2",
+    "pg": "^8.23.1",
+    "postgres": "^4.4.0",
     "sqlite-vec": "^0.1.9",
-    "zod": "^4.6.5"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^24.13.6",
     "@types/pg": "^8.23.1",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.18",
     "typescript": "^5.9.3"
   }
 }

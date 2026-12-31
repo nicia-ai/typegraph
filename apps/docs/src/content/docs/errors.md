@@ -2679,7 +2679,7 @@ so. Nothing the transaction wrote was saved.
 `details.detectedBy` says how TypeGraph learned of the rollback:
 
 - `"commit-reply"`: the `COMMIT` was answered with `ROLLBACK` (node-postgres,
-  neon-serverless, PGlite);
+  neon-serverless, PGlite, and postgres-js 4, which reads the reply itself);
 - `"refused-statement"`: a statement sent before the `COMMIT` (work of
   TypeGraph's own after the callback returned, such as a history store's capture
   flush, or the callback's) was refused because the transaction was already
