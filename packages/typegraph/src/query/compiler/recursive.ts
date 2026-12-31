@@ -47,6 +47,7 @@ import {
   type PredicateCompilerContext,
 } from "./predicates";
 import { assertRecordedQueryAstDoesNotUseCurrentIndexes } from "./recorded-current-index-guard";
+import { withOriginColumn } from "./recorded-origin";
 import {
   type RecursivePathTokenShape,
   recursivePathTokenShape,
@@ -180,26 +181,11 @@ function compilePathToken(
  * The composite `kind || SEP || id` path token for a node table alias, which
  * keeps same-id nodes of different kinds distinct on a recursive walk's path.
  */
-export function compileKindQualifiedPathToken(tableAlias: string): SqlFragment {
-  return compileKindQualifiedToken(
-    sql.raw(`${tableAlias}.kind`),
-    sql.raw(`${tableAlias}.id`),
-  );
-}
-
-/**
- * The composite `kind || SEP || id` token over explicit kind and id columns:
- * the SQL spelling of `kindQualifiedToken` (`utils/path.ts`), so a row's
- * token compares equal to the one JavaScript builds for the same (kind, id).
- */
-export function compileKindQualifiedToken(
-  kindColumn: SqlFragment,
-  idColumn: SqlFragment,
-): SqlFragment {
+function compileKindQualifiedPathToken(tableAlias: string): SqlFragment {
   // Parenthesized so dialect path builders that splice this fragment into a
   // larger `||` chain keep it one text operand — PostgreSQL's `text[] || x`
   // would otherwise re-associate and coerce the separator as an array literal.
-  return sql`(${kindColumn} || ${KIND_QUALIFIED_PATH_TOKEN_SEPARATOR} || ${idColumn})`;
+  return sql`(${sql.raw(`${tableAlias}.kind`)} || ${KIND_QUALIFIED_PATH_TOKEN_SEPARATOR} || ${sql.raw(`${tableAlias}.id`)})`;
 }
 
 type RecursiveQueryPassState = Readonly<{
@@ -294,18 +280,20 @@ function runRecursiveQueryPassPipeline(
  * @param ast - The query AST
  * @param graphId - The graph ID
  * @param ctx - Predicate compiler context
+ * @param originColumn - The recorded origin the result carries, if it does
  * @returns `SqlFragment` for the recursive query
  */
 export function compileVariableLengthQuery(
   ast: QueryAst,
   graphId: string,
   ctx: PredicateCompilerContext,
+  originColumn?: SqlFragment,
 ): SqlFragment {
   assertRecursiveOutputSupported(ast);
   assertRecursiveTraversalSupported(ctx, "variable-length traversal");
   const strategy = ctx.dialect.capabilities.recursiveQueryStrategy;
   const handler = RECURSIVE_QUERY_STRATEGY_HANDLERS[strategy];
-  return handler(ast, graphId, ctx);
+  return handler(ast, graphId, ctx, originColumn);
 }
 
 /** Applies the shared output contract to single and composed recursion. */
@@ -370,6 +358,7 @@ type RecursiveQueryStrategyHandler = (
   ast: QueryAst,
   graphId: string,
   ctx: PredicateCompilerContext,
+  originColumn: SqlFragment | undefined,
 ) => SqlFragment;
 
 const RECURSIVE_QUERY_STRATEGY_HANDLERS: Record<
@@ -391,6 +380,7 @@ export function compileRecursiveStage(
     ast,
     graphId,
     ctx,
+    undefined,
     seedQuery,
   );
 }
@@ -399,6 +389,7 @@ function compileVariableLengthQueryWithRecursiveCteStrategy(
   ast: QueryAst,
   graphId: string,
   ctx: PredicateCompilerContext,
+  originColumn: SqlFragment | undefined,
   seedQuery?: SqlFragment,
 ): SqlFragment {
   const passState = runRecursiveQueryPassPipeline(ast, ctx);
@@ -479,7 +470,7 @@ function compileVariableLengthQueryWithRecursiveCteStrategy(
     ...(limitOffset === undefined ? {} : { limitOffset }),
     ...(orderBy === undefined ? {} : { orderBy }),
     ...(precedingCtes.length === 0 ? {} : { precedingCtes }),
-    projection,
+    projection: withOriginColumn(projection, originColumn),
     recursiveCte,
     ...(ctx.recursiveResultAlias === undefined ?
       {}

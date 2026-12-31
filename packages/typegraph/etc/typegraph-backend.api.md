@@ -788,6 +788,13 @@ export const CAPABILITY_BUNDLES: readonly [{
             readonly fallback: "per-key checkUnique loop";
         };
     }, {
+        readonly id: "findUniqueHolders";
+        readonly members: readonly ["findUniqueHolders"];
+        readonly disposition: {
+            readonly kind: "fallback";
+            readonly fallback: "unique batch probe, then a node read per kind";
+        };
+    }, {
         readonly id: "hardDeleteUniquesByNodeIds";
         readonly members: readonly ["hardDeleteUniquesByNodeIds"];
         readonly disposition: {
@@ -810,6 +817,17 @@ export const CAPABILITY_BUNDLES: readonly [{
             readonly file: "store/operations/node-operations.ts";
             readonly member: "checkUniqueBatch";
             readonly lines: readonly [1575, 1593];
+        }];
+    }, {
+        readonly operation: "unique holder read";
+        readonly disposition: {
+            readonly kind: "fallback";
+            readonly fallback: "unique batch probe, then a node read per kind";
+        };
+        readonly requires: readonly ["findUniqueHolders"];
+        readonly sites: readonly [{
+            readonly file: "store/operations/node-operations.ts";
+            readonly member: "findUniqueHolders";
         }];
     }, {
         readonly operation: "unique claim issue";
@@ -2013,7 +2031,6 @@ export type DialectCapabilities = Readonly<{
     vectorPredicateStrategy: DialectVectorPredicateStrategy;
     vectorMetrics: readonly VectorMetric[];
     supportsFulltext: boolean;
-    subgraphMembershipStrategy: DialectSubgraphMembershipStrategy;
     maxRecursiveBatchPlans?: number;
     textIndexOrderIsBinary: boolean;
     textAdmitsNul: boolean;
@@ -2026,9 +2043,6 @@ export type DialectRecursiveQueryStrategy = "recursive_cte";
 
 // @public
 export type DialectStandardQueryStrategy = "cte_project";
-
-// @public
-export type DialectSubgraphMembershipStrategy = "materialized-ids" | "inline-cte";
 
 // @public
 export type DialectTransactionSetting = Readonly<{
@@ -2622,6 +2636,15 @@ export type FindRowsAcrossKindsParams = Readonly<{
     excludeDeleted?: boolean;
 }>;
 
+// @public
+export type FindUniqueHoldersParams = Readonly<{
+    graphId: string;
+    nodeKinds: readonly string[];
+    constraintName: string;
+    keys: readonly string[];
+    includeDeleted?: boolean;
+}>;
+
 // @public (undocumented)
 export const fts5Strategy: FulltextStrategy;
 
@@ -2813,6 +2836,7 @@ export type GraphBackend = Readonly<{
     hardDeleteUniquesByConcreteKind?: (this: void, params: HardDeleteUniquesByConcreteKindParams) => Promise<void>;
     checkUnique: (this: void, params: CheckUniqueParams) => Promise<UniqueRow | undefined>;
     checkUniqueBatch?: (this: void, params: CheckUniqueBatchParams) => Promise<readonly UniqueRow[]>;
+    findUniqueHolders?: (this: void, params: FindUniqueHoldersParams) => Promise<readonly UniqueHolder[]>;
     claimEdgeCardinality?: (this: void, params: ClaimEdgeCardinalityParams) => Promise<EdgeClaimOutcome>;
     claimEdgeCardinalityGuarded?: (this: void, params: ClaimEdgeCardinalityParams) => Promise<EdgeClaimOutcome>;
     claimEdgeCardinalityBatch?: (this: void, entries: readonly ClaimEdgeCardinalityParams[]) => Promise<readonly EdgeClaimOutcome[]>;
@@ -5066,6 +5090,13 @@ export const UNIQUE_SIDECAR_BATCH: {
             readonly fallback: "per-key checkUnique loop";
         };
     }, {
+        readonly id: "findUniqueHolders";
+        readonly members: readonly ["findUniqueHolders"];
+        readonly disposition: {
+            readonly kind: "fallback";
+            readonly fallback: "unique batch probe, then a node read per kind";
+        };
+    }, {
         readonly id: "hardDeleteUniquesByNodeIds";
         readonly members: readonly ["hardDeleteUniquesByNodeIds"];
         readonly disposition: {
@@ -5088,6 +5119,17 @@ export const UNIQUE_SIDECAR_BATCH: {
             readonly file: "store/operations/node-operations.ts";
             readonly member: "checkUniqueBatch";
             readonly lines: readonly [1575, 1593];
+        }];
+    }, {
+        readonly operation: "unique holder read";
+        readonly disposition: {
+            readonly kind: "fallback";
+            readonly fallback: "unique batch probe, then a node read per kind";
+        };
+        readonly requires: readonly ["findUniqueHolders"];
+        readonly sites: readonly [{
+            readonly file: "store/operations/node-operations.ts";
+            readonly member: "findUniqueHolders";
         }];
     }, {
         readonly operation: "unique claim issue";
@@ -5164,7 +5206,13 @@ export const UNIQUE_SIDECAR_BATCH: {
 };
 
 // @public (undocumented)
-export type UniqueConstraintBackend = Pick<GraphBackend, "insertUnique" | "insertUniqueBatch" | "deleteUnique" | "releaseUniquesByOwner" | "hardDeleteUniquesByNodeIds" | "hardDeleteUniquesByConcreteKind" | "checkUnique" | "checkUniqueBatch">;
+export type UniqueConstraintBackend = Pick<GraphBackend, "insertUnique" | "insertUniqueBatch" | "deleteUnique" | "releaseUniquesByOwner" | "hardDeleteUniquesByNodeIds" | "hardDeleteUniquesByConcreteKind" | "checkUnique" | "checkUniqueBatch" | "findUniqueHolders">;
+
+// @public
+export type UniqueHolder = Readonly<{
+    claim: UniqueRow;
+    node: NodeRow | undefined;
+}>;
 
 // @public
 export type UniquenessScope = "kind" | "kindWithSubClasses";

@@ -128,7 +128,7 @@ const UNFENCED_TARGET_ESCAPE_INVENTORY = [
  * release of a node's uniqueness claims goes through: by owner, never by a
  * recomputed key.
  */
-const MEMBER_COUNT = 145;
+const MEMBER_COUNT = 146;
 
 type Violation = Readonly<{ file: string; member: string; line: number }>;
 

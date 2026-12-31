@@ -233,6 +233,7 @@ const ROOT_MEMBERS: Readonly<Record<string, Disposition>> = {
   findEdgesByHeterogeneousEndpointSet: READ,
   checkUnique: READ,
   checkUniqueBatch: READ,
+  findUniqueHolders: READ,
   vectorSearch: READ,
   fulltextSearch: READ,
   hybridSearch: READ,

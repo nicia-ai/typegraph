@@ -687,6 +687,7 @@ export class ExecutableQuery<
             this.#config.graphId,
             this.#compileOptions(),
             "decoded",
+            "executed",
           ),
         ),
       surface,
@@ -2303,7 +2304,7 @@ export class ExecutableQuery<
       this.#config.graphId,
       this.#compileOptions(),
       "decoded",
-      this.#searchCursorBinding() === undefined ? "rows" : "cursor-keyed",
+      this.#searchCursorBinding() === undefined ? "executed" : "cursor-keyed",
       this.#pagedStatement(),
     );
     const rawRows = await backend.execute<Record<string, unknown>>(compiled);

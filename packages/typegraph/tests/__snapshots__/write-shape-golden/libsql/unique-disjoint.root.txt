@@ -711,14 +711,12 @@ libsql rollback
 => RestrictedDeleteError[RESTRICTED_DELETE]
 
 ### node.getOrCreateByConstraint found
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" = ?
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" IN (?) AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?)
     ["<graph1>","Item","item_name","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-a"]
 => ok found
 
 ### node.getOrCreateByConstraint created
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" = ?
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" IN (?) AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?)
     ["<graph1>","Item","item_name","fresh"]
 hook start create node:Item <id1>
 libsql transaction default
@@ -738,10 +736,8 @@ hook end create node:Item <id1> written
 
 ### node.bulkGetOrCreateByConstraint
 libsql transaction default
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?, ?)
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" IN (?) AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?, ?)
     ["<graph1>","Item","item_name","item-a","fresh"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-a"]
 sql UPDATE "typegraph_nodes" SET graph_id = graph_id WHERE 0
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
@@ -758,18 +754,14 @@ libsql commit
 
 ### node.bulkGetOrCreateByConstraint found only
 libsql transaction default
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?)
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" IN (?) AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?)
     ["<graph1>","Item","item_name","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-a"]
 libsql commit
 => ok found
 
 ### node.getOrCreateByConstraint ifExists update found
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" = ?
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" IN (?) AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?)
     ["<graph1>","Item","item_name","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-a"]
 libsql transaction default
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
@@ -781,10 +773,8 @@ libsql commit
 => ok updated
 
 ### node.getOrCreateByConstraint ifExists update found coalescing
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" = ?
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" IN (?) AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?)
     ["<graph1>","Item","item_name","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-a"]
 libsql transaction default
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
@@ -797,12 +787,8 @@ libsql commit
 
 ### node.bulkGetOrCreateByConstraint ifExists update live, retired and fresh
 libsql transaction default
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?, ?, ?)
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" IN (?) AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?, ?, ?)
     ["<graph1>","Item","item_name","item-a","item-dead","fresh"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-dead"]
 sql UPDATE "typegraph_nodes" SET graph_id = graph_id WHERE 0
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
@@ -854,12 +840,8 @@ libsql commit
 
 ### node.bulkGetOrCreateByConstraint ifExists update live, retired and fresh coalescing
 libsql transaction default
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?, ?, ?)
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" IN (?) AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?, ?, ?)
     ["<graph1>","Item","item_name","item-a","item-dead","fresh"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-dead"]
 sql UPDATE "typegraph_nodes" SET graph_id = graph_id WHERE 0
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]

@@ -849,8 +849,6 @@
     "tests/structural-subsumption-public-verdict.test.ts": 50,
     "tests/structural-subtype-zod-projection.test.ts": 143,
     "tests/structural-subtype.test.ts": 237,
-    "tests/subgraph-membership-dialect.test.ts": 68,
-    "tests/subgraph-membership-postgres.test.ts": 3285,
     "tests/subgraph.test.ts": 1323,
     "tests/subquery-utils.test.ts": 10,
     "tests/system-indexes.test.ts": 248,

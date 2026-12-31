@@ -272,6 +272,14 @@ export const UNIQUE_SIDECAR_BATCH = {
       },
     },
     {
+      id: "findUniqueHolders",
+      members: ["findUniqueHolders"],
+      disposition: {
+        kind: "fallback",
+        fallback: "unique batch probe, then a node read per kind",
+      },
+    },
+    {
       id: "hardDeleteUniquesByNodeIds",
       members: ["hardDeleteUniquesByNodeIds"],
       disposition: {
@@ -297,6 +305,20 @@ export const UNIQUE_SIDECAR_BATCH = {
           file: "store/operations/node-operations.ts",
           member: "checkUniqueBatch",
           lines: [1575, 1593],
+        },
+      ],
+    },
+    {
+      operation: "unique holder read",
+      disposition: {
+        kind: "fallback",
+        fallback: "unique batch probe, then a node read per kind",
+      },
+      requires: ["findUniqueHolders"],
+      sites: [
+        {
+          file: "store/operations/node-operations.ts",
+          member: "findUniqueHolders",
         },
       ],
     },

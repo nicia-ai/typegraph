@@ -211,7 +211,10 @@ export type WriteTarget = Readonly<
       | "lockNodes"
       | "lockEdges"
     > &
-    Pick<UniqueConstraintBackend, "checkUnique" | "checkUniqueBatch"> &
+    Pick<
+      UniqueConstraintBackend,
+      "checkUnique" | "checkUniqueBatch" | "findUniqueHolders"
+    > &
     Pick<
       GraphBackend,
       | "claimEdgeCardinality"

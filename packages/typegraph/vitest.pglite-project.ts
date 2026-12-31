@@ -115,7 +115,6 @@ export const PGLITE_TEST_FILES = [
   "tests/sql-identifier-differential.test.ts",
   "tests/store-clear-pglite.test.ts",
   "tests/store-runtime-version.test.ts",
-  "tests/subgraph-membership-postgres.test.ts",
   "tests/transaction-body-handle-admission-pglite.test.ts",
   "tests/transaction-dispatch-allocation-counts.test.ts",
   "tests/transaction-retry.test.ts",

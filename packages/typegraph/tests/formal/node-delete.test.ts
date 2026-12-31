@@ -378,7 +378,9 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   }
 
   // Each round lets a move that had nothing to act on earlier run now, so
-  // every schedule ends with all three sessions settled.
+  // every schedule ends with all three sessions settled. One round may not do:
+  // PostgreSQL can still report a session as waiting just after its lock was
+  // granted, and a finish of that delete then has nothing to act on yet.
   const closing: readonly Move[] = [
     "deleteStart",
     "edgeInsert",
@@ -386,7 +388,14 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
     "deleteFinish",
     "edgeCommit",
   ];
-  for (const move of [...schedule.moves, ...closing]) await run(move);
+  const settled = () =>
+    deleteFinished() && (edgeState === "live" || edgeState === "refused");
+  for (const move of schedule.moves) await run(move);
+  while (!settled()) {
+    await finishParked();
+    for (const move of closing) await run(move);
+  }
+  await finishParked();
   await Promise.all([deletion, edgeCommitted]);
   return trace;
 }

@@ -3430,8 +3430,8 @@ with interactive transaction support; a history-enabled store on PostgreSQL addi
 
 **Will not fix an N+1.** Serializing N queries does not reduce their number. The alternatives are
 set-oriented or chunked rather than fixed-cost: `.traverse()` compiles a whole chain to one
-statement; [`store.subgraph()`](#subgraph-extraction) costs 2 statements on SQLite and 3 on
-PostgreSQL however large the result; `getByIds()` issues one statement per bind-limit chunk,
+statement; [`store.subgraph()`](#subgraph-extraction) costs one statement however large
+the result; `getByIds()` issues one statement per bind-limit chunk,
 falling back to one per distinct id where the backend exposes no batch read; `bulkFindByIndex()`
 costs one probe plus that same chunked hydration.
 
@@ -3659,20 +3659,15 @@ global direction. Ranking is partitioned by the oriented source endpoint, so bid
 have an unambiguous top N for each endpoint.
 
 Inside `batchOnce()`, the callback's batch-scoped `read.subgraph()` method accepts the same options,
-except `composition`, and produces the same result as `store.subgraph()`, but compiles hydration and
-traversal into one embeddable statement. A composition closure is a second walk read in its own
-statement, so `read.subgraph()` refuses `composition` with `ConfigurationError`
-(`SUBGRAPH_COMPOSITION_ONE_STATEMENT_UNSUPPORTED`) before the batch runs any statement. Both forms
-share the same validation, traversal, projection plan, and result assembly; only their physical
-execution strategy differs.
+except `composition`, and produces the same result as `store.subgraph()`. A batch shares one walk
+between compatible subgraph reads, and a composition closure is a second walk, so
+`read.subgraph()` refuses `composition` with `ConfigurationError`
+(`SUBGRAPH_COMPOSITION_ONE_STATEMENT_UNSUPPORTED`) before the batch runs any statement.
 
-Under the hood the traversal is a `WITH RECURSIVE` CTE and all filtering and hydration happen in
-the database. Direct `subgraph()` calls use a backend-tuned fixed cost: 2 statements on SQLite
-(nodes and edges, each embedding the CTE) and 3 on PostgreSQL (the closure's (kind, id) pairs once,
-then nodes and edges). Batch-scoped `read.subgraph()` uses 1 statement on both backends. Prefer direct
-`store.subgraph()` unless the read must compose with other independent reads in `batchOnce()`;
-PostgreSQL can execute the split hydration plan substantially faster for larger closures even
-though it uses more round trips.
+Every subgraph read is one statement: a `WITH RECURSIVE` walk, then the rows of the nodes it reached
+and of the edges among them, all read from one snapshot. The walk keeps each node once per depth
+rather than once per path, so its cost follows the size of the neighborhood and not the number of
+routes through it.
 
 ```typescript
 store.subgraph<EK, NK>(
@@ -3690,7 +3685,7 @@ store.subgraph<EK, NK>(
 | `includeKinds` | `readonly NK[]` | all kinds | Node kinds to include in the result. Other kinds are traversed through but omitted from output. Kinds are exact: a subclass or `equivalentTo` kind is included only when listed |
 | `excludeRoot` | `boolean` | `false` | Exclude the root node from the result |
 | `direction` | `"out" \| "both"` | `"out"` | `"out"` follows edges in their defined direction; `"both"` treats edges as undirected |
-| `cyclePolicy` | `"prevent" \| "allow"` | `"prevent"` | Whether to detect and skip cycles during the `edges` walk. The `composition` closure needs no policy: it stops at the nodes it has already visited |
+| `cyclePolicy` | `"prevent" \| "allow"` | `"prevent"` | Compatibility option; both values return the same subgraph, because going round a cycle reaches no node a shorter walk did not |
 | `temporalMode` | `TemporalMode` | `graph.defaults.temporalMode` | Filter applied to nodes, and to the edges of the `edges` walk — same semantics as `store.query()` and collection reads. Composition edges follow ownership at the read's instant instead — see [Composition export](#composition-export) |
 | `asOf` | `string` (ISO-8601) | *(none)* | Snapshot timestamp, required when `temporalMode: "asOf"` |
 | `project` | `{ nodes?, edges? }` | *(none)* | Per-kind field projection — see [Projection](#subgraph-projection) below |

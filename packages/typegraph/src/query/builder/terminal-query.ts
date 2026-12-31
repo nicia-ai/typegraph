@@ -3,6 +3,10 @@ import { ConfigurationError } from "../../errors";
 import { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
 import type { QueryAst } from "../ast";
 import { compileNameCheckedQuery, type CompileQueryOptions } from "../compiler";
+import {
+  recordedOriginColumn,
+  withOriginColumn,
+} from "../compiler/recorded-origin";
 import { executeSchemaCheckedRead } from "../execution/schema-checked-read";
 import { sql } from "../sql-fragment";
 import { asCompiledSelectSql, type CompiledSelectSql } from "../sql-intent";
@@ -55,10 +59,14 @@ function compileTerminal(
 ): CompiledSelectSql {
   // The terminal wrapper reads no result column of the relation by name.
   const relation = compileNameCheckedQuery(ast, graphId, options, "embedded");
+  const originColumn =
+    ast.recordedAsOf === undefined ?
+      undefined
+    : recordedOriginColumn(options.recordedReadBinding, graphId);
   return asCompiledSelectSql(
     operation === "count" ?
-      sql`SELECT COUNT(*) AS ${sql.identifier(TERMINAL_COLUMN)} FROM (${relation}) AS typegraph_terminal_rows`
-    : sql`SELECT CASE WHEN EXISTS (${relation}) THEN 1 ELSE 0 END AS ${sql.identifier(TERMINAL_COLUMN)}`,
+      sql`SELECT ${withOriginColumn(sql`COUNT(*) AS ${sql.identifier(TERMINAL_COLUMN)}`, originColumn)} FROM (${relation}) AS typegraph_terminal_rows`
+    : sql`SELECT ${withOriginColumn(sql`CASE WHEN EXISTS (${relation}) THEN 1 ELSE 0 END AS ${sql.identifier(TERMINAL_COLUMN)}`, originColumn)}`,
   );
 }
 

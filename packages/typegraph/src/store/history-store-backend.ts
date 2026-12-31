@@ -22,6 +22,7 @@ const HISTORY_STORE_BACKEND_KEYS = [
   "recordedTime",
   "checkUnique",
   "checkUniqueBatch",
+  "findUniqueHolders",
   // The edge cardinality fence. Both members write only the claim relation —
   // a reservation whose holder is a graph row, never a graph row itself — so
   // neither can bypass a capture flush, and a history-enabled store that could

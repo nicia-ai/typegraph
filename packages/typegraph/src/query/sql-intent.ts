@@ -41,14 +41,13 @@ export function asCompiledTemporaryStatementSql(
 
 /**
  * Statements that require a freshly parsed plan, including schema-sensitive
- * result projections and plans that depend on bound parameter values —
- * e.g. an id-array membership filter where the array cardinality varies
- * per call. PostgreSQL's prepared-statement machinery switches to a
- * generic (parameter-blind) plan after five executions, which for these
- * statements is catastrophically wrong (measured 21ms -> 310ms on the
- * subgraph edge fetch). Marked statements are executed unnamed so every
- * call is planned against the actual parameters; the re-parse cost is
- * ~1ms, the generic-plan cliff it avoids is 10-300ms.
+ * result projections (the recorded-anchor lookup) and plans that depend on
+ * bound parameter values — e.g. an id-array membership filter where the array
+ * cardinality varies per call. PostgreSQL's prepared-statement machinery
+ * switches to a generic (parameter-blind) plan after five executions, which
+ * for such a filter can be catastrophically wrong (measured 21ms -> 310ms on
+ * an edge fetch by id array). Marked statements are executed unnamed so every
+ * call is planned against the actual parameters; the re-parse cost is ~1ms.
  */
 type SqlIntentRegistry = Readonly<{
   recursivePlanCounts?: WeakMap<SqlFragment, number>;

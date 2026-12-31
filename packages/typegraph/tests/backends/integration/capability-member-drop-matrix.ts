@@ -71,6 +71,7 @@ const PILOT_MEMBERS: readonly OptionalGraphBackendMember[] = [
   "hardDeleteUniquesByConcreteKind",
   "insertUniqueBatch",
   "checkUniqueBatch",
+  "findUniqueHolders",
   "hardDeleteUniquesByNodeIds",
   "getNodes",
   "getEdges",

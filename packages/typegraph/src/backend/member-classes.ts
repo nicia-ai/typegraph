@@ -49,10 +49,10 @@ const IDENTITY_MEMBERS = [
 ] as const satisfies readonly (keyof GraphBackend)[];
 
 /**
- * Reads. `checkUnique` / `checkUniqueBatch` are here on purpose: they PROBE a
- * uniqueness key and write nothing, which is what makes `WriteTarget`'s
- * `Pick<UniqueConstraintBackend, "checkUnique" | "checkUniqueBatch">` coherent
- * with the ban instead of contradicting it.
+ * Reads. `checkUnique` / `checkUniqueBatch` / `findUniqueHolders` are here on
+ * purpose: they PROBE a uniqueness key and write nothing, which is what makes
+ * `WriteTarget`'s `Pick` of them from `UniqueConstraintBackend` coherent with
+ * the ban instead of contradicting it.
  */
 const READ_MEMBERS = [
   "getNode",
@@ -80,6 +80,7 @@ const READ_MEMBERS = [
   "findEdgesByHeterogeneousEndpointSet",
   "checkUnique",
   "checkUniqueBatch",
+  "findUniqueHolders",
   "vectorSearch",
   "fulltextSearch",
   "hybridSearch",

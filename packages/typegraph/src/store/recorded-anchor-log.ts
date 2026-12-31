@@ -17,6 +17,7 @@ import {
   UnsupportedBackendCapabilityError,
   ValidationError,
 } from "../errors";
+import { recordedAnchorOrigin } from "../query/compiler/recorded-origin";
 import { recordedAnchorsTable, type SqlSchema } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
 import {
@@ -34,7 +35,6 @@ import {
 } from "./operation-scope";
 import {
   recordedAnchorCandidate,
-  recordedAnchorOrigin,
   recordedAnchorScope,
 } from "./recorded-anchor-log-sql";
 import { recordedAnchorOwner } from "./recorded-anchor-origin";

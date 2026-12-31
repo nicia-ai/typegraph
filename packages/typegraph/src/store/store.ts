@@ -593,7 +593,6 @@ import {
 } from "./store-view";
 import {
   createSubgraphRead,
-  executeSessionSubgraph,
   executeSubgraph,
   type InternalSubgraphOptions,
   type SubgraphCompositionSelection,
@@ -4079,11 +4078,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * **Will not fix an N+1.** Serializing N queries does not reduce their
    * number. The alternatives are set-oriented or chunked rather than
    * fixed-cost: `.traverse()` compiles a whole chain to one statement;
-   * `store.subgraph()` costs 2 statements on SQLite and 3 on PostgreSQL
-   * however large the result; `getByIds()` issues one statement per
-   * bind-limit chunk, falling back to one per distinct id where the backend
-   * exposes no batch read; `bulkFindByIndex()` costs one probe plus that same
-   * chunked hydration.
+   * `store.subgraph()` costs one statement however large the result;
+   * `getByIds()` issues one statement per bind-limit chunk, falling back to
+   * one per distinct id where the backend exposes no batch read;
+   * `bulkFindByIndex()` costs one probe plus that same chunked hydration.
    *
    * **Versus `Promise.all`.** Workload- and adapter-dependent in both
    * directions. `Promise.all` overlaps its queries against a pool with idle
@@ -4550,7 +4548,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     session: TransactionSession,
   ): Promise<SubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>> {
     this.#assertPublicSubgraphOptions(options);
-    return executeSessionSubgraph(
+    return executeSubgraph(
       this.#sessionSubgraphParams(root, options, txBackend, attempt, session),
     );
   }

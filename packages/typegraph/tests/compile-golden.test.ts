@@ -618,15 +618,7 @@ function capturedAlgorithmStatements(
   }));
 }
 
-/**
- * `subgraphMembershipStrategy` ("inline-cte" on SQLite, "materialized-ids"
- * on PostgreSQL — `dialect/{sqlite,postgres}.ts`) picks which statements
- * `executeSubgraph` sends: SQLite embeds the traversal CTE in the node and
- * edge fetches directly, PostgreSQL fetches the closure ids once and
- * semi-joins against them. Both are captured here; the composable
- * one-statement form (`createSubgraphRead`) always takes the inline shape
- * regardless of dialect and is out of scope for this block.
- */
+/** A backend that records the statement `executeSubgraph` sends. */
 function subgraphFetchCapture(
   dialect: Dialect,
 ): Readonly<{ backend: GraphBackend; captured: SqlFragment[] }> {
@@ -635,13 +627,6 @@ function subgraphFetchCapture(
     dialect,
     execute: <T>(query: unknown): Promise<readonly T[]> => {
       captured.push(query as SqlFragment);
-      if (dialect === "postgres" && captured.length === 1) {
-        // The materialized-ids strategy's closure-id fetch, consulted
-        // before the node/edge fetches below.
-        return Promise.resolve([
-          { id: "person-1", kind: "Person" },
-        ] as unknown as readonly T[]);
-      }
       return Promise.resolve([]);
     },
   });
@@ -1584,8 +1569,6 @@ describe("compile-golden: store statement builders", () => {
             edgeKinds: ["knows"],
             maxHops: 3,
             direction: "out",
-            cyclePolicy: "prevent",
-            includePath: false,
             temporalMode: variant.mode,
             ...(variant.asOf === undefined ? {} : { asOf: variant.asOf }),
             ...(variant.recorded ? { recordedAsOf: RECORDED_AS_OF } : {}),
@@ -1611,8 +1594,6 @@ describe("compile-golden: store statement builders", () => {
             edgeKinds: ["knows"],
             maxHops: 3,
             direction: "out",
-            cyclePolicy: "prevent",
-            includePath: false,
             temporalMode: variant.mode,
             ...(variant.asOf === undefined ? {} : { asOf: variant.asOf }),
             ...(variant.recorded ? { recordedAsOf: RECORDED_AS_OF } : {}),

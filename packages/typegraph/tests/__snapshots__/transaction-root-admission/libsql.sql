@@ -50,6 +50,8 @@ WITH requested_endpoints(endpoint_kind, endpoint_id, opposite_kind, opposite_id)
 SELECT * FROM "tra_uniques" WHERE "tra_uniques"."graph_id" = ? AND "tra_uniques"."node_kind" = ? AND "tra_uniques"."constraint_name" = ? AND "tra_uniques"."key" = ? AND "tra_uniques"."deleted_at" IS NULL
 ### checkUniqueBatch: fulfilled
 SELECT * FROM "tra_uniques" WHERE "tra_uniques"."graph_id" = ? AND "tra_uniques"."node_kind" = ? AND "tra_uniques"."constraint_name" = ? AND "tra_uniques"."key" IN (?) AND "tra_uniques"."deleted_at" IS NULL
+### findUniqueHolders: fulfilled
+SELECT "tra_uniques"."node_kind" AS "claim_node_kind", "tra_uniques"."key" AS "claim_key", "tra_uniques"."node_id" AS "claim_node_id", "tra_uniques"."concrete_kind" AS "claim_concrete_kind", "tra_uniques"."deleted_at" AS "claim_deleted_at", "tra_nodes".* FROM "tra_uniques" LEFT JOIN "tra_nodes" ON "tra_nodes"."graph_id" = "tra_uniques"."graph_id" AND "tra_nodes"."kind" = "tra_uniques"."concrete_kind" AND "tra_nodes"."id" = "tra_uniques"."node_id" WHERE "tra_uniques"."graph_id" = ? AND "tra_uniques"."node_kind" IN (?) AND "tra_uniques"."constraint_name" = ? AND "tra_uniques"."key" IN (?) AND "tra_uniques"."deleted_at" IS NULL
 ### fulltextSearch: fulfilled
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = ?
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = ?

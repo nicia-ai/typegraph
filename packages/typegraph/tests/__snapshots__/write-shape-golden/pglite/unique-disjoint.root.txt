@@ -713,14 +713,12 @@ sql ROLLBACK
 => RestrictedDeleteError[RESTRICTED_DELETE]
 
 ### node.getOrCreateByConstraint found
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" IN ($2) AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4)
     ["<graph1>","Item","item_name","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
-    ["<graph1>","Item","item-a"]
 => ok found
 
 ### node.getOrCreateByConstraint created
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" IN ($2) AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4)
     ["<graph1>","Item","item_name","fresh"]
 hook start create node:Item <id1>
 sql BEGIN
@@ -734,10 +732,8 @@ hook end create node:Item <id1> written
 
 ### node.bulkGetOrCreateByConstraint
 sql BEGIN
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4, $5)
-    ["<graph1>","Item","item_name","item-a","fresh"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
-    ["<graph1>","Item","item-a"]
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" IN ($2) AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = ANY($4::text[])
+    ["<graph1>","Item","item_name","{\"item-a\",\"fresh\"}"]
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4) AND "typegraph_node_uniques"."deleted_at" IS NULL
@@ -753,18 +749,14 @@ sql COMMIT
 
 ### node.bulkGetOrCreateByConstraint found only
 sql BEGIN
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4)
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" IN ($2) AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4)
     ["<graph1>","Item","item_name","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
-    ["<graph1>","Item","item-a"]
 sql COMMIT
 => ok found
 
 ### node.getOrCreateByConstraint ifExists update found
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" IN ($2) AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4)
     ["<graph1>","Item","item_name","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
-    ["<graph1>","Item","item-a"]
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
@@ -776,10 +768,8 @@ sql COMMIT
 => ok updated
 
 ### node.getOrCreateByConstraint ifExists update found coalescing
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" IN ($2) AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4)
     ["<graph1>","Item","item_name","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
-    ["<graph1>","Item","item-a"]
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
@@ -792,12 +782,8 @@ sql COMMIT
 
 ### node.bulkGetOrCreateByConstraint ifExists update live, retired and fresh
 sql BEGIN
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4, $5, $6)
-    ["<graph1>","Item","item_name","item-a","item-dead","fresh"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
-    ["<graph1>","Item","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
-    ["<graph1>","Item","item-dead"]
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" IN ($2) AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = ANY($4::text[])
+    ["<graph1>","Item","item_name","{\"item-a\",\"item-dead\",\"fresh\"}"]
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
@@ -849,12 +835,8 @@ sql COMMIT
 
 ### node.bulkGetOrCreateByConstraint ifExists update live, retired and fresh coalescing
 sql BEGIN
-sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4, $5, $6)
-    ["<graph1>","Item","item_name","item-a","item-dead","fresh"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
-    ["<graph1>","Item","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
-    ["<graph1>","Item","item-dead"]
+sql SELECT "typegraph_node_uniques"."node_kind" AS "claim_node_kind", "typegraph_node_uniques"."key" AS "claim_key", "typegraph_node_uniques"."node_id" AS "claim_node_id", "typegraph_node_uniques"."concrete_kind" AS "claim_concrete_kind", "typegraph_node_uniques"."deleted_at" AS "claim_deleted_at", "typegraph_nodes".* FROM "typegraph_node_uniques" LEFT JOIN "typegraph_nodes" ON "typegraph_nodes"."graph_id" = "typegraph_node_uniques"."graph_id" AND "typegraph_nodes"."kind" = "typegraph_node_uniques"."concrete_kind" AND "typegraph_nodes"."id" = "typegraph_node_uniques"."node_id" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" IN ($2) AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = ANY($4::text[])
+    ["<graph1>","Item","item_name","{\"item-a\",\"item-dead\",\"fresh\"}"]
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE

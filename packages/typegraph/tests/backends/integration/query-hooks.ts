@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { defineEdge, defineGraph, defineNode, partOf } from "../../../src";
-import { getDialect } from "../../../src/query/dialect";
 import { indexSubgraph, type QueryHookContext } from "../../../src/store-entry";
 import { integrationTestGraph } from "./fixtures";
 import { type IntegrationTestContext } from "./test-context";
@@ -32,38 +31,6 @@ const hookCompositionGraph = defineGraph({
   ontology: [partOf(HookPart, HookWhole, { via: hookPartOf })],
 });
 
-/**
- * Statements a direct `store.subgraph()` submits: nodes and edges each embed
- * the traversal on an inline-CTE engine; a materialized-ids engine fetches the
- * closure ids once first.
- */
-function directSubgraphStatementCount(context: IntegrationTestContext): number {
-  const strategy = getDialect(context.getBackend().dialect).capabilities
-    .subgraphMembershipStrategy;
-  return strategy === "materialized-ids" ? 3 : 2;
-}
-
-/**
- * A composition subgraph reads the `edges` closure members, reads the
- * composition closure members, then hydrates nodes and edges: four statements
- * on every engine. The root reference names its kind, so no statement looks
- * it up.
- */
-const COMPOSITION_SUBGRAPH_STATEMENT_COUNT = 4;
-
-/**
- * A subgraph's node and edge fetches run concurrently on some backends, so
- * statements finish in no fixed order; pairing ends with starts compares the
- * two as multisets keyed by the statement's own operation id.
- */
-function inOperationIdOrder(
-  contexts: readonly QueryHookContext[],
-): readonly QueryHookContext[] {
-  return contexts.toSorted((left, right) =>
-    left.operationId.localeCompare(right.operationId),
-  );
-}
-
 export function registerQueryHookIntegrationTests(
   context: IntegrationTestContext,
 ): void {
@@ -87,7 +54,6 @@ export function registerQueryHookIntegrationTests(
       await store.edges.knows.create(root, peer, {});
       const pin = await store.recordedNow();
       if (pin === undefined) throw new Error("recorded clock was not written");
-      const expected = directSubgraphStatementCount(context);
 
       starts.length = 0;
       ends.length = 0;
@@ -96,8 +62,8 @@ export function registerQueryHookIntegrationTests(
         maxDepth: 1,
       });
       expect(indexSubgraph(current).node(peer)).toBeDefined();
-      expect(starts).toHaveLength(expected);
-      expect(inOperationIdOrder(ends)).toEqual(inOperationIdOrder(starts));
+      expect(starts).toHaveLength(1);
+      expect(ends).toEqual(starts);
 
       starts.length = 0;
       ends.length = 0;
@@ -106,8 +72,8 @@ export function registerQueryHookIntegrationTests(
         maxDepth: 1,
       });
       expect(indexSubgraph(recorded).node(peer)).toBeDefined();
-      expect(starts).toHaveLength(expected);
-      expect(inOperationIdOrder(ends)).toEqual(inOperationIdOrder(starts));
+      expect(starts).toHaveLength(1);
+      expect(ends).toEqual(starts);
 
       starts.length = 0;
       ends.length = 0;
@@ -119,7 +85,7 @@ export function registerQueryHookIntegrationTests(
         .execute();
       expect(recordedPeople).toHaveLength(2);
       expect(starts).toHaveLength(1);
-      expect(inOperationIdOrder(ends)).toEqual(inOperationIdOrder(starts));
+      expect(ends).toEqual(starts);
     });
 
     it("fires once per statement a composition subgraph submits", async () => {
@@ -144,7 +110,7 @@ export function registerQueryHookIntegrationTests(
       expect(unit.nodes.map((node) => node.id).toSorted()).toEqual(
         [whole.id, part.id].toSorted(),
       );
-      expect(starts).toHaveLength(COMPOSITION_SUBGRAPH_STATEMENT_COUNT);
+      expect(starts).toHaveLength(1);
     });
 
     it("reports SQL, parameters, row count, and duration per submitted statement", async () => {

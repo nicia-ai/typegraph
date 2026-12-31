@@ -108,6 +108,11 @@ export const SPEC_SOURCES = {
     "src/backend/capabilities/node-row-lock-plan.ts",
     "src/backend/drizzle/operations/node-delete-program.ts",
   ],
+  RecordedRead: [
+    "src/query/compiler/recorded-origin.ts",
+    "src/store/recorded-adjacency.ts",
+    "src/store/recorded-read-service.ts",
+  ],
   SurfaceLifetime: [
     "src/utils/identity-slot.ts",
     "src/store/operation-scope.ts",

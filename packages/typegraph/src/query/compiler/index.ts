@@ -138,6 +138,7 @@ import {
   type PredicateIndex,
 } from "./predicate-utils";
 import { compileFieldValue, type PredicateCompilerContext } from "./predicates";
+import { recordedOriginColumn, withOriginColumn } from "./recorded-origin";
 import {
   compileVariableLengthQuery,
   hasVariableLengthTraversal,
@@ -588,6 +589,11 @@ function compileQueryInExpressionContext(
       { phase: "relevance-cursor-key" },
     );
 
+  const originColumn =
+    shape === "executed" && ast.recordedAsOf !== undefined ?
+      recordedOriginColumn(options_.recordedReadBinding, graphId)
+    : undefined;
+
   // Check for variable-length traversals
   if (standardAst === undefined) {
     const recursive =
@@ -596,7 +602,7 @@ function compileQueryInExpressionContext(
         ast.traversals[0]?.optional === true
       ) ?
         compileMultiStageRecursiveQuery(ast, graphId, ctx)
-      : compileVariableLengthQuery(ast, graphId, ctx);
+      : compileVariableLengthQuery(ast, graphId, ctx, originColumn);
     // A recursive statement registers no names; its own reads are dropped
     // so an enclosing statement never counts them as its own.
     return {
@@ -611,7 +617,7 @@ function compileQueryInExpressionContext(
   const names = createSqlStatementNames();
   const statement = recordStatementColumnReads(
     names,
-    compileStandardQuery(standardAst, graphId, ctx, names, shape),
+    compileStandardQuery(standardAst, graphId, ctx, names, shape, originColumn),
     ast.expressionScope,
   );
   return { compiled: finish(statement), names };
@@ -635,8 +641,12 @@ function standardStatementAst(ast: QueryAst): QueryAst | undefined {
  * for a relevance-ordered statement, the value of each relevance sort key as
  * a keyset cursor carries it (`relevanceCursorKeyColumn`): the shape cursor
  * pagination reads a page of a full-text, vector or hybrid query in.
+ * `executed` is `rows` for a statement whose result its sender reads itself:
+ * over TypeGraph's recorded relations it also carries the origin of the graph
+ * (`recordedOriginColumn`), which spares the read a statement of its own.
  */
-export type StatementShape = "rows" | "selection-ordered" | "cursor-keyed";
+export type StatementShape =
+  "rows" | "executed" | "selection-ordered" | "cursor-keyed";
 
 /**
  * The column a statement compiled for `ast` in the `selection-ordered` shape
@@ -1010,6 +1020,7 @@ function compileCountAggregateFastPath(
   requiredColumnsByAlias: RequiredColumnsByAlias | undefined,
   predicateIndex: PredicateIndex,
   temporalFilterPass: TemporalFilterPass,
+  originColumn: SqlFragment | undefined,
 ): SqlFragment | undefined {
   if (
     ast.traversals.some(
@@ -1324,7 +1335,7 @@ function compileCountAggregateFastPath(
     fromClause: { sql: fromClause, relations: [startCteName, countCteAlias] },
     ...(orderBy === undefined ? {} : { orderBy }),
     ...(limitOffset === undefined ? {} : { limitOffset }),
-    projection,
+    projection: withOriginColumn(projection, originColumn),
   });
 }
 
@@ -1562,6 +1573,7 @@ function compileLateMaterializedQuery(
   temporalFilterPass: TemporalFilterPass,
   collapsedTraversalCteAlias: string | undefined,
   shouldCollapseLinearTraversalRowset: boolean,
+  originColumn: SqlFragment | undefined,
 ): SqlFragment | undefined {
   const plan = resolveLateMaterializationPlan(ast);
   if (plan === undefined) {
@@ -1611,7 +1623,10 @@ function compileLateMaterializedQuery(
     ctes,
     fromClause: buildLateMaterializedOuterFromClause(ast, graphId, ctx),
     ...(orderBy === undefined ? {} : { orderBy }),
-    projection: buildLateMaterializedOuterProjection(ast, dialect, names),
+    projection: withOriginColumn(
+      buildLateMaterializedOuterProjection(ast, dialect, names),
+      originColumn,
+    ),
   });
 }
 
@@ -1624,6 +1639,7 @@ type StandardQueryStrategyHandler = (
   ctx: PredicateCompilerContext,
   names: SqlStatementNames,
   shape: StatementShape,
+  originColumn: SqlFragment | undefined,
 ) => SqlFragment;
 
 const STANDARD_QUERY_STRATEGY_HANDLERS: Record<
@@ -1639,10 +1655,11 @@ function compileStandardQuery(
   ctx: PredicateCompilerContext,
   names: SqlStatementNames,
   shape: StatementShape,
+  originColumn: SqlFragment | undefined,
 ): SqlFragment {
   const strategy = ctx.dialect.capabilities.standardQueryStrategy;
   const handler = STANDARD_QUERY_STRATEGY_HANDLERS[strategy];
-  return handler(ast, graphId, ctx, names, shape);
+  return handler(ast, graphId, ctx, names, shape, originColumn);
 }
 
 type SelectStandardOrderByInput = Readonly<{
@@ -1719,6 +1736,7 @@ function compileStandardQueryWithCteStrategy(
   callerContext: PredicateCompilerContext,
   names: SqlStatementNames,
   shape: StatementShape,
+  originColumn: SqlFragment | undefined,
 ): SqlFragment {
   const { dialect } = callerContext;
   const {
@@ -1758,6 +1776,7 @@ function compileStandardQueryWithCteStrategy(
       requiredColumnsByAlias,
       predicateIndex,
       temporalFilterPass,
+      originColumn,
     );
     if (fastPathSql) {
       return fastPathSql;
@@ -1772,6 +1791,7 @@ function compileStandardQueryWithCteStrategy(
       temporalFilterPass,
       collapsedTraversalCteAlias,
       shouldCollapseLinearTraversalRowset,
+      originColumn,
     );
     if (lateMaterializedSql) {
       return lateMaterializedSql;
@@ -1844,7 +1864,8 @@ function compileStandardQueryWithCteStrategy(
   });
   const relevanceSortValueInput = { aggregated, ast, dialect, fusion };
   const selectionOrdered =
-    shape !== "rows" && selectionOrderColumn(ast) !== undefined;
+    (shape === "selection-ordered" || shape === "cursor-keyed") &&
+    selectionOrderColumn(ast) !== undefined;
   const selectionOrder =
     selectionOrdered ?
       buildStandardSelectionOrderColumn({
@@ -1911,6 +1932,7 @@ function compileStandardQueryWithCteStrategy(
         projection,
         ...(selectionOrder === undefined ? [] : [selectionOrder]),
         ...relevanceCursorKeys,
+        ...(originColumn === undefined ? [] : [originColumn]),
       ],
       sql`, `,
     ),

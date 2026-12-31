@@ -20,9 +20,9 @@
  * a backend without raw execution (custom/async), and a statement that is not
  * raw-executable because its execution semantics ride on the compiled SQL
  * OBJECT rather than its text (approximate vector search's iterative-scan
- * wrapper, `subgraph()`'s force-custom-plan fetches). The second applies even
- * on PostgreSQL with `executeRaw` available; `isRawExecutable` in
- * `sql-intent.ts` is the predicate that decides it.
+ * wrapper, a force-custom-plan mark). The second applies even on PostgreSQL
+ * with `executeRaw` available; `isRawExecutable` in `sql-intent.ts` is the
+ * predicate that decides it.
  */
 import { type GraphBackend } from "../../backend/types";
 import { ConfigurationError, UnsupportedPredicateError } from "../../errors";
@@ -721,6 +721,7 @@ export class PreparedQuery<R> {
       this.#graphId,
       this.#compileOptions,
       "decoded",
+      "executed",
     );
     const rawRows = await backend.execute<Record<string, unknown>>(compiled);
     return transformPathColumns(rawRows, this.#state, this.#dialect);

@@ -95,6 +95,7 @@ import {
   type NodeRow as BackendNodeRow,
   rowPropsToObject,
   type TombstonedNodeRow,
+  type UniqueHolder,
   type UniqueRow,
 } from "../../backend/types";
 import {
@@ -3928,7 +3929,12 @@ interface UniqueMatchRow {
 }
 
 /** One claim row a lookup found for a key, and the axis it sits at. */
-type ClaimCandidate = Readonly<{ axis: string; claim: UniqueMatchRow }>;
+type ClaimCandidate = Readonly<{
+  axis: string;
+  claim: UniqueMatchRow;
+  /** The node the claim names, if the read that found the claim returned it. */
+  owner: Readonly<{ node: BackendNodeRow | undefined }> | undefined;
+}>;
 
 /**
  * THE preference rule when a key has claim rows at more than one kind — which a
@@ -3963,73 +3969,89 @@ function orderClaimCandidates(
   ];
 }
 
-async function findClaimCandidatesAcrossKinds(
-  backend: WriteTarget,
-  graphId: string,
-  constraintName: string,
-  key: string,
-  kindsToCheck: readonly string[],
-  includeDeleted: boolean,
-): Promise<readonly ClaimCandidate[]> {
-  const candidates: ClaimCandidate[] = [];
-  for (const kindToCheck of kindsToCheck) {
-    const row = await backend.checkUnique({
-      graphId,
-      nodeKind: kindToCheck,
-      constraintName,
-      key,
-      includeDeleted,
-    });
-    // Every axis is read, never only up to the first live row: that row may
-    // name a node that no longer exists, and the next live row then answers.
-    if (row !== undefined) candidates.push({ axis: kindToCheck, claim: row });
-  }
-  return orderClaimCandidates(candidates);
-}
+/** Which keys of a constraint to look up, and where. */
+type ConstraintLookup = Readonly<{
+  constraintName: string;
+  /** Distinct. */
+  keys: readonly string[];
+  /** In {@link uniquenessProbeKinds} order. */
+  kindsToCheck: readonly string[];
+  /** Whether released claims may answer. */
+  includeDeleted: boolean;
+}>;
 
-async function batchFindClaimCandidatesAcrossKinds(
+/**
+ * Every claim row each key has at the kinds, in preference order; a key without
+ * one is absent. The bundled backends read the owners' nodes in the same
+ * statement, and the candidates then carry them.
+ */
+async function findClaimCandidates<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
   backend: WriteTarget,
-  uniqueSidecarBatch: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>,
-  graphId: string,
-  constraintName: string,
-  uniqueKeys: readonly string[],
-  kindsToCheck: readonly string[],
-  includeDeleted: boolean,
+  lookup: ConstraintLookup,
 ): Promise<ReadonlyMap<string, readonly ClaimCandidate[]>> {
+  const { graphId, uniqueSidecarBatch } = ctx;
+  const { constraintName, keys, kindsToCheck, includeDeleted } = lookup;
   const candidatesByKey = new Map<string, ClaimCandidate[]>();
-  const addCandidate = (axis: string, row: UniqueRow): void => {
-    const candidate = { axis, claim: row };
-    const existing = candidatesByKey.get(row.key);
-    if (existing === undefined) candidatesByKey.set(row.key, [candidate]);
+  function addCandidate(
+    axis: string,
+    claim: UniqueRow,
+    owner?: ClaimCandidate["owner"],
+  ): void {
+    const candidate = { axis, claim, owner };
+    const existing = candidatesByKey.get(claim.key);
+    if (existing === undefined) candidatesByKey.set(claim.key, [candidate]);
     else existing.push(candidate);
-  };
+  }
+  const boundFindUniqueHolders = bindExtraIfReachable(
+    backend,
+    uniqueSidecarBatch.extras.findUniqueHolders,
+    UNIQUE_SIDECAR_BATCH.id,
+  );
   const boundCheckUniqueBatch = bindExtraIfReachable(
     backend,
     uniqueSidecarBatch.extras.checkUniqueBatch,
     UNIQUE_SIDECAR_BATCH.id,
   );
 
-  for (const kindToCheck of kindsToCheck) {
-    if (boundCheckUniqueBatch === undefined) {
-      for (const key of uniqueKeys) {
+  if (boundFindUniqueHolders !== undefined) {
+    const holders = await boundFindUniqueHolders.findUniqueHolders({
+      graphId,
+      nodeKinds: kindsToCheck,
+      constraintName,
+      keys,
+      includeDeleted,
+    });
+    const position = new Map(kindsToCheck.map((kind, index) => [kind, index]));
+    const visitedAt = ({ claim }: UniqueHolder): number =>
+      requireDefined(position.get(claim.node_kind));
+    for (const { claim, node } of holders.toSorted(
+      (left, right) => visitedAt(left) - visitedAt(right),
+    ))
+      addCandidate(claim.node_kind, claim, { node });
+  } else if (boundCheckUniqueBatch === undefined) {
+    for (const nodeKind of kindsToCheck) {
+      for (const key of keys) {
         const row = await backend.checkUnique({
           graphId,
-          nodeKind: kindToCheck,
+          nodeKind,
           constraintName,
           key,
           includeDeleted,
         });
-        if (row !== undefined) addCandidate(kindToCheck, row);
+        if (row !== undefined) addCandidate(nodeKind, row);
       }
-    } else {
+    }
+  } else {
+    for (const nodeKind of kindsToCheck) {
       const rows = await boundCheckUniqueBatch.checkUniqueBatch({
         graphId,
-        nodeKind: kindToCheck,
+        nodeKind,
         constraintName,
-        keys: uniqueKeys,
+        keys,
         includeDeleted,
       });
-      for (const row of rows) addCandidate(kindToCheck, row);
+      for (const row of rows) addCandidate(nodeKind, row);
     }
   }
 
@@ -4073,7 +4095,8 @@ function ownerClaimConstraint<G extends GraphDef>(
 /**
  * THE decision whether a claim candidate a constraint lookup found still
  * names the node it should act on — the row it returns — or is inert. Every
- * find and getOrCreate lookup reads it, through {@link resolveClaimedNode}.
+ * find and getOrCreate lookup reads it, through
+ * {@link findNodesByConstraintKeys}.
  *
  * A LIVE claim names its holder. A RELEASED claim is a soft-deleted
  * reservation, and a delete is not the only thing that releases one: an update
@@ -4117,46 +4140,77 @@ function claimedNodeRow<G extends GraphDef>(
 }
 
 /**
- * The node a key resolves to — for getOrCreate, and for the find lookups,
- * whose live-only reads hand it live candidates alone: the first candidate, in
- * preference order, that {@link claimedNodeRow} does not find inert. An inert
- * released candidate never hides an eligible one behind it; no eligible
- * candidate means the key is absent.
- *
- * Live candidates never fall through to released ones. A live claim is a
- * reservation in force, so while any exists only a live claim may answer —
- * even when none of them names a node that still exists. Reviving a tombstone
- * over a live reservation would hand back a node the key is not reserved
- * for; the key instead reads as absent, and the create that follows meets
- * the live reservation exactly as it did before released claims were
- * resolved at all.
+ * The candidates that may answer for a key, in preference order. Live ones
+ * never fall through to released ones: a live claim is a reservation in force,
+ * so while any exists only a live claim may answer — even when none of them
+ * names a node that still exists. Reviving a tombstone over a live reservation
+ * would hand back a node the key is not reserved for; the key instead reads as
+ * absent, and the create that follows meets the live reservation.
  */
-async function resolveClaimedNode<G extends GraphDef>(
-  ctx: NodeOperationContext<G>,
-  backend: WriteTarget,
+function answeringCandidates(
   candidates: readonly ClaimCandidate[],
-  constraintName: string,
-  key: string,
-): Promise<BackendNodeRow | undefined> {
+): readonly ClaimCandidate[] {
   const liveCandidates = candidates.filter(
     (candidate) => candidate.claim.deleted_at === undefined,
   );
-  const answering = liveCandidates.length > 0 ? liveCandidates : candidates;
-  for (const candidate of answering) {
-    const node = claimedNodeRow(
-      ctx,
-      candidate,
-      await backend.getNode(
-        ctx.graphId,
-        candidate.claim.concrete_kind,
-        candidate.claim.node_id,
-      ),
-      constraintName,
-      key,
-    );
-    if (node !== undefined) return node;
+  return liveCandidates.length > 0 ? liveCandidates : candidates;
+}
+
+/**
+ * The node each key resolves to — for getOrCreate, and for the find lookups,
+ * whose live-only reads see live claims alone: the first of the
+ * {@link answeringCandidates} that {@link claimedNodeRow} does not find inert.
+ * An inert released candidate never hides an eligible one behind it; a key
+ * with no eligible candidate is absent.
+ */
+async function findNodesByConstraintKeys<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  backend: WriteTarget,
+  lookup: ConstraintLookup,
+): Promise<ReadonlyMap<string, BackendNodeRow>> {
+  if (lookup.keys.length === 0) return new Map();
+  const candidatesByKey = await findClaimCandidates(ctx, backend, lookup);
+
+  const idsByKind = new Map<string, Set<string>>();
+  for (const candidates of candidatesByKey.values()) {
+    for (const { claim, owner } of answeringCandidates(candidates)) {
+      if (owner !== undefined) continue;
+      const ids = idsByKind.get(claim.concrete_kind);
+      if (ids === undefined)
+        idsByKind.set(claim.concrete_kind, new Set([claim.node_id]));
+      else ids.add(claim.node_id);
+    }
   }
-  return undefined;
+
+  const rowsByKind = new Map<string, ReadonlyMap<string, BackendNodeRow>>();
+  for (const [kind, ids] of idsByKind) {
+    rowsByKind.set(
+      kind,
+      await getNodeRowsByIds(backend, ctx.batchPointRead, ctx.graphId, kind, [
+        ...ids,
+      ]),
+    );
+  }
+
+  const nodesByKey = new Map<string, BackendNodeRow>();
+  for (const [key, candidates] of candidatesByKey) {
+    for (const candidate of answeringCandidates(candidates)) {
+      const { claim, owner } = candidate;
+      const node = claimedNodeRow(
+        ctx,
+        candidate,
+        owner === undefined ?
+          rowsByKind.get(claim.concrete_kind)?.get(claim.node_id)
+        : owner.node,
+        lookup.constraintName,
+        key,
+      );
+      if (node === undefined) continue;
+      nodesByKey.set(key, node);
+      break;
+    }
+  }
+  return nodesByKey;
 }
 
 // ============================================================
@@ -9514,23 +9568,15 @@ export async function executeNodeGetOrCreateByConstraint<G extends GraphDef>(
   const attempt = async (): Promise<
     Readonly<{ node: Node; action: GetOrCreateAction }>
   > => {
-    const candidates = await findClaimCandidatesAcrossKinds(
-      backend,
-      ctx.graphId,
-      constraint.name,
-      key,
+    const existingByKey = await findNodesByConstraintKeys(ctx, backend, {
+      constraintName: constraint.name,
+      keys: [key],
       kindsToCheck,
-      true,
-    );
+      includeDeleted: true,
+    });
     // The row's own kind may differ from the requested kind when the scope
     // is "kindWithSubClasses" and the match is on a sibling/parent kind.
-    const existingRow = await resolveClaimedNode(
-      ctx,
-      backend,
-      candidates,
-      constraint.name,
-      key,
-    );
+    const existingRow = existingByKey.get(key);
 
     if (existingRow === undefined) {
       const node = await executeNodeCreate(
@@ -9588,22 +9634,13 @@ export async function executeNodeFindByConstraint<G extends GraphDef>(
     ctx.registry,
   );
 
-  const liveCandidates = await findClaimCandidatesAcrossKinds(
-    backend,
-    ctx.graphId,
-    constraint.name,
-    key,
+  const existingByKey = await findNodesByConstraintKeys(ctx, backend, {
+    constraintName: constraint.name,
+    keys: [key],
     kindsToCheck,
-    false,
-  );
-  const existingRow = await resolveClaimedNode(
-    ctx,
-    backend,
-    liveCandidates,
-    constraint.name,
-    key,
-  );
-
+    includeDeleted: false,
+  });
+  const existingRow = existingByKey.get(key);
   if (existingRow === undefined || existingRow.deleted_at !== undefined)
     return undefined;
 
@@ -9685,18 +9722,12 @@ export async function executeNodeBulkFindByConstraint<G extends GraphDef>(
     ctx.registry,
   );
 
-  const candidatesByKey =
-    uniqueKeys.length > 0 ?
-      await batchFindClaimCandidatesAcrossKinds(
-        backend,
-        ctx.uniqueSidecarBatch,
-        ctx.graphId,
-        constraint.name,
-        uniqueKeys,
-        kindsToCheck,
-        false,
-      )
-    : new Map<string, readonly ClaimCandidate[]>();
+  const existingByKey = await findNodesByConstraintKeys(ctx, backend, {
+    constraintName: constraint.name,
+    keys: uniqueKeys,
+    kindsToCheck,
+    includeDeleted: false,
+  });
 
   // Assemble results, deduplicating keys seen within the batch
   const results: (Node | undefined)[] = Array.from({ length: items.length });
@@ -9715,14 +9746,7 @@ export async function executeNodeBulkFindByConstraint<G extends GraphDef>(
     }
     seenKeys.set(key, index);
 
-    const existingRow = await resolveClaimedNode(
-      ctx,
-      backend,
-      candidatesByKey.get(key) ?? [],
-      constraint.name,
-      key,
-    );
-
+    const existingRow = existingByKey.get(key);
     if (existingRow === undefined || existingRow.deleted_at !== undefined) {
       results[index] = undefined;
       continue;
@@ -10170,7 +10194,7 @@ export async function executeNodeBulkGetOrCreateByConstraint<
   // failed outright, which is the asymmetry #428 called out.
   //
   // Every verdict the batch can reach by reading precedes its first write
-  // (step 5), so a refusal after a leg wrote is such a race, and the retry
+  // (step 4), so a refusal after a leg wrote is such a race, and the retry
   // runs only where nothing the failed attempt wrote survives it: the
   // attempt opened its own transaction (the refusal rolled it back), or it
   // wrote nothing (`progress`). Inside a caller's transaction, or on a
@@ -10184,80 +10208,38 @@ export async function executeNodeBulkGetOrCreateByConstraint<
     progress: { wrote: boolean },
   ): Promise<Result[]> {
     const target = operationEntryBackend(frame);
-    // Step 2: Batch-check existing keys
-    const candidatesByKey =
-      uniqueKeys.length > 0 ?
-        await batchFindClaimCandidatesAcrossKinds(
-          target,
-          ctx.uniqueSidecarBatch,
-          ctx.graphId,
-          constraint.name,
-          uniqueKeys,
-          kindsToCheck,
-          true,
-        )
-      : new Map<string, readonly ClaimCandidate[]>();
+    // Step 2: Read the node each key resolves to
+    const existingByKey = await findNodesByConstraintKeys(ctx, target, {
+      constraintName: constraint.name,
+      keys: uniqueKeys,
+      kindsToCheck,
+      includeDeleted: true,
+    });
 
-    // Step 3: Partition into toCreate, toFetch, and duplicates
+    // Step 3: Partition into toCreate, matches, and duplicates, resolving every
+    // match to the leg it owes and writing nothing.
+    //
+    // The leg is read from the NODE ROW, not from its claim — one decision,
+    // one owner (`resolveExistingGetOrCreateLeg`), shared with the single-item
+    // path. A claim whose node row is gone leaves its item among the creates.
     const toCreate: { index: number; input: CreateNodeInput }[] = [];
-    const toFetch: {
-      index: number;
-      candidates: readonly ClaimCandidate[];
-      key: string;
-      validatedProps: Record<string, unknown>;
-      output: Record<string, unknown>;
-    }[] = [];
+    const matches: (ExistingGetOrCreateMatch & { index: number })[] = [];
     const duplicateOf: { index: number; sourceIndex: number }[] = [];
     const seenKeys = new Map<string, number>();
+    const results: Result[] = Array.from({ length: items.length });
 
     for (const [
       index,
       { validatedProps, output, key },
     ] of validated.entries()) {
-      if (key === undefined) {
-        toCreate.push({
-          index,
-          input: createInputWithPartOf(kind, validatedProps, partOfAt(index)),
-        });
-        continue;
-      }
-
-      const previousIndex = seenKeys.get(key);
+      const previousIndex = key === undefined ? undefined : seenKeys.get(key);
       if (previousIndex !== undefined) {
         duplicateOf.push({ index, sourceIndex: previousIndex });
         continue;
       }
+      if (key !== undefined) seenKeys.set(key, index);
 
-      seenKeys.set(key, index);
-
-      const candidates = candidatesByKey.get(key);
-      if (candidates === undefined) {
-        toCreate.push({
-          index,
-          input: createInputWithPartOf(kind, validatedProps, partOfAt(index)),
-        });
-      } else {
-        toFetch.push({ index, candidates, key, validatedProps, output });
-      }
-    }
-
-    const results: Result[] = Array.from({ length: items.length });
-
-    // Step 4: Resolve every matched row to the leg it owes, writing nothing.
-    //
-    // The leg is read from the NODE ROW fetched here, not from the uniques
-    // row the batch probe captured in step 2 — one decision, one owner
-    // (`resolveExistingGetOrCreateLeg`), shared with the single-item path.
-    // A match whose node row is gone joins the creates.
-    const matches: (ExistingGetOrCreateMatch & { index: number })[] = [];
-    for (const { index, candidates, key, validatedProps, output } of toFetch) {
-      const existing = await resolveClaimedNode(
-        ctx,
-        target,
-        candidates,
-        constraint.name,
-        key,
-      );
+      const existing = key === undefined ? undefined : existingByKey.get(key);
       if (existing === undefined) {
         toCreate.push({
           index,
@@ -10278,13 +10260,13 @@ export async function executeNodeBulkGetOrCreateByConstraint<
     const createInputs = toCreate.map((entry) => entry.input);
     // The creates' read-free refusals (a required part with no `partOf`, an
     // undeclared or ambiguous pair) are reached here, before any matched item
-    // writes, rather than when the create batch runs in step 6.
+    // writes, rather than when the create batch runs in step 5.
     const createWorks = resolveBatchCompositionWorks(ctx, createInputs, target);
     const attachingCreates = createInputs.filter(
       (_input, position) => createWorks[position] !== undefined,
     );
 
-    // Step 5: Write the matched items that owe a write — after the verdicts
+    // Step 4: Write the matched items that owe a write — after the verdicts
     // of the whole batch, when it owes any. See
     // `assertGetOrCreateBatchApplicable` for why those precede the first write.
     const { owed, held } = await partitionExistingGetOrCreateLegs(
@@ -10328,7 +10310,7 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       progress.wrote = true;
     }
 
-    // Step 6: Execute creates
+    // Step 5: Execute creates
     //
     // After the matched items, the order the batch frame above judged them
     // in: a matched update may hand a new row a unique key, and the frame
@@ -10352,7 +10334,7 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       }
     }
 
-    // Step 7: Resolve within-batch duplicates by copying the first occurrence's result.
+    // Step 6: Resolve within-batch duplicates by copying the first occurrence's result.
     //
     // No `partOf` postcondition call belongs here. A duplicate resolves to
     // the SAME node as its source, and the source already had the

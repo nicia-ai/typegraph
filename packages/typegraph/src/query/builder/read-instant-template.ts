@@ -168,6 +168,7 @@ export function buildQueryTemplate(
         graphId,
         { ...compileOptions, readInstant: "placeholder" },
         "decoded",
+        "executed",
       ),
     backend,
     needsReadInstant: queryAstNeedsCurrentReadInstant(ast),
