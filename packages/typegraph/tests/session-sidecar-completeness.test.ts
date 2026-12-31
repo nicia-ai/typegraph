@@ -808,6 +808,7 @@ const CASES: Record<Exclude<keyof WriteSession, SelfRecordingMethod>, Case> = {
         session.reviseResolvedNodes({
           schema,
           uniqueConstraints,
+          claimMovers: new Set([row.id]),
           entries: [
             {
               graphId: GRAPH_ID,

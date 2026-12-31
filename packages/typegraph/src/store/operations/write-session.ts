@@ -415,6 +415,8 @@ type NodeResurrectWork = Readonly<{
 type ResolvedNodeUpdateBatchWork = Readonly<{
   schema: z.ZodType<Record<string, unknown>>;
   uniqueConstraints: readonly UniqueConstraint[];
+  /** The entries whose uniqueness claims move, by id: see `movedClaimOwners`. */
+  claimMovers: ReadonlySet<string>;
   entries: readonly ResolvedNodeUpdateBatchEntry[];
 }>;
 

@@ -44,12 +44,15 @@ import {
   castBoundValueForColumn,
   codePointOrderKey,
   edgeAtEitherEndpoint,
+  everyColumn,
   expectedValidFromPredicate,
   isOneOfIds,
   nodeColumnList,
   qualifiedColumn,
   quotedColumn,
   type RowLockClause,
+  type SetUpdateInput,
+  setUpdateInput,
   sqlNull,
   type Tables,
 } from "./shared";
@@ -1021,57 +1024,74 @@ export function buildUpdateNode(
 }
 
 /** The bound relation a node update reads its members from. */
-type NodeUpdateInput = Readonly<{
-  /** `name (columns) AS (VALUES …)`, for the statement's `WITH`. */
-  definition: SQL;
-  relation: SQL;
-  id: SQL;
-  /** The props the member's row is about to hold. */
-  props: SQL;
-  /** What the member's row held when the update was planned. */
-  preimage: Readonly<{ version: SQL; props: SQL }>;
-}>;
+type NodeUpdateInput = SetUpdateInput &
+  Readonly<{
+    id: SQL;
+    /** The props the member's row is about to hold. */
+    props: SQL;
+    /** What the member's row held when the update was planned. */
+    preimage: Readonly<{ version: SQL; props: SQL }>;
+  }>;
 
 /**
- * Binds each member of a node update once: its id, the props it is about to
- * hold, and the version and stored props it was planned from. A statement
- * reads a member's document from here wherever it needs it, so the document is
- * serialized, sent and converted by the database one time however many clauses
- * name it.
+ * Binds each member of a node update: its id, the props it is about to hold,
+ * and the version and stored props it was planned from.
  */
 function nodeUpdateInput(
   nodes: Tables["nodes"],
   name: string,
+  target: Readonly<{ graphId: string; kind: string }>,
   entries: readonly Pick<
     AtomicNodeResolvedUpdateEntry,
     "id" | "props" | "expectedVersion" | "expectedProps"
   >[],
 ): NodeUpdateInput {
-  const relation = sql`${sql.identifier(name)}`;
-  const columns = {
-    id: sql.identifier("id"),
-    props: sql.identifier("props"),
-    expectedVersion: sql.identifier("expected_version"),
-    expectedProps: sql.identifier("expected_props"),
-  };
-  const rows = entries.map(
-    (entry) =>
-      sql`(${castBoundValueForColumn(nodes.id, entry.id)}, ${castBoundValueForColumn(nodes.props, JSON.stringify(entry.props))}, ${castBoundValueForColumn(nodes.version, entry.expectedVersion)}, ${castBoundValueForColumn(nodes.props, entry.expectedProps)})`,
+  const input = setUpdateInput(
+    nodes,
+    name,
+    target,
+    ["id", "props", "expected_version", "expected_props"],
+    entries.map((entry) => [
+      castBoundValueForColumn(nodes.id, entry.id),
+      castBoundValueForColumn(nodes.props, JSON.stringify(entry.props)),
+      castBoundValueForColumn(nodes.version, entry.expectedVersion),
+      castBoundValueForColumn(nodes.props, entry.expectedProps),
+    ]),
   );
   return {
-    definition: sql`
-      ${relation} (${sql.join(Object.values(columns), sql`, `)}) AS (
-            VALUES ${sql.join(rows, sql`, `)}
-          )
-    `,
-    relation,
-    id: sql`${relation}.${columns.id}`,
-    props: sql`${relation}.${columns.props}`,
+    ...input,
+    id: input.column("id"),
+    props: input.column("props"),
     preimage: {
-      version: sql`${relation}.${columns.expectedVersion}`,
-      props: sql`${relation}.${columns.expectedProps}`,
+      version: input.column("expected_version"),
+      props: input.column("expected_props"),
     },
   };
+}
+
+/**
+ * Writes the members of `input` that are live and still hold their preimage.
+ * The preimage is compared on the UPDATE's own target row, so a row the
+ * statement waited for is compared again when the wait ends.
+ */
+function updateNodesFromInput(
+  nodes: Tables["nodes"],
+  input: NodeUpdateInput,
+  timestamp: string,
+  admitted: SQL,
+): SQL {
+  return sql`
+    UPDATE ${nodes}
+    SET ${quotedColumn(nodes.props)} = ${input.props},
+        ${quotedColumn(nodes.updatedAt)} = ${timestamp},
+        ${quotedColumn(nodes.version)} = ${nodes.version} + ${sql.raw(String(NODE_VERSION_INCREMENT))}
+    FROM ${input.relation}
+    WHERE ${input.matchesRow}
+      AND ${nodes.deletedAt} IS NULL
+      AND ${nodePreimagePredicate(nodeRowPreimageOperands(nodes), input.preimage)}
+      AND ${admitted}
+    RETURNING ${everyColumn(nodes)}
+  `;
 }
 
 /** The parts of one guarded node update, for a statement to assemble. */
@@ -1094,7 +1114,7 @@ function guardedNodeUpdate(
   const { nodes, schemaVersions } = tables;
   const first = entries[0];
   if (first === undefined) return undefined;
-  const input = nodeUpdateInput(nodes, "expected_preimages", entries);
+  const input = nodeUpdateInput(nodes, "expected_preimages", first, entries);
   const rowPreimage = nodeRowPreimageOperands(nodes);
   const fence = sql`
     "schema_fence" AS (
@@ -1106,44 +1126,28 @@ function guardedNodeUpdate(
           ${schemaLockClause}
         )
   `;
-  const update = sql`
-    UPDATE ${nodes}
-    SET ${quotedColumn(nodes.props)} = (
-          SELECT ${input.props}
-          FROM ${input.relation}
-          WHERE ${input.id} = ${nodes.id}
-        ),
-        ${quotedColumn(nodes.updatedAt)} = ${timestamp},
-        ${quotedColumn(nodes.version)} = ${nodes.version} + ${sql.raw(String(NODE_VERSION_INCREMENT))}
-    WHERE ${nodes.graphId} = ${first.graphId}
-      AND ${nodes.kind} = ${first.kind}
-      AND ${nodes.deletedAt} IS NULL
-      AND ${nodes.id} IN (${sql.join(
-        entries.map((entry) => sql`${entry.id}`),
-        sql`, `,
-      )})
-      AND EXISTS (
-        SELECT 1
-        FROM ${input.relation}
-        WHERE ${input.id} = ${nodes.id}
-          AND ${nodePreimagePredicate(input.preimage, rowPreimage)}
-      )
-      AND (
-        SELECT COUNT(*)
-        FROM ${input.relation}
-        CROSS JOIN "schema_fence"
-        WHERE (
-          SELECT COUNT(*)
-          FROM ${nodes}
-          WHERE ${nodes.graphId} = ${first.graphId}
-            AND ${nodes.kind} = ${first.kind}
-            AND ${nodes.id} = ${input.id}
-            AND ${nodes.deletedAt} IS NULL
-            AND ${nodePreimagePredicate(rowPreimage, input.preimage)}
-        ) = 1
-      ) = ${entries.length}
-    RETURNING *
+  const everyMemberHolds = sql`
+    (
+            SELECT COUNT(*)
+            FROM ${input.relation}
+            CROSS JOIN "schema_fence"
+            WHERE (
+              SELECT COUNT(*)
+              FROM ${nodes}
+              WHERE ${nodes.graphId} = ${first.graphId}
+                AND ${nodes.kind} = ${first.kind}
+                AND ${nodes.id} = ${input.id}
+                AND ${nodes.deletedAt} IS NULL
+                AND ${nodePreimagePredicate(rowPreimage, input.preimage)}
+            ) = 1
+          ) = ${entries.length}
   `;
+  const update = updateNodesFromInput(
+    nodes,
+    input,
+    timestamp,
+    everyMemberHolds,
+  );
   return { first, input, relations: [input.definition, fence], update };
 }
 
@@ -1261,44 +1265,28 @@ export function buildResolvedNodeUpdateBatch(
   const entries = params.entries;
   const first = entries[0];
   if (first === undefined) return sql`SELECT 1 WHERE FALSE`;
-  const input = nodeUpdateInput(tables.nodes, "expected_updates", entries);
+  const { nodes } = tables;
+  const input = nodeUpdateInput(nodes, "expected_updates", first, entries);
   const eligible = sql.identifier("eligible_updates");
   const id = sql.identifier("id");
-  const rowPreimage = nodeRowPreimageOperands(tables.nodes);
   return sql`
     WITH ${input.definition},
     ${eligible} (${id}) AS (
-      SELECT ${input.id}
-      FROM ${tables.nodes}
+      SELECT ${nodes.id}
+      FROM ${nodes}
       JOIN ${input.relation}
-        ON ${tables.nodes.id} = ${input.id}
-       AND ${nodePreimagePredicate(rowPreimage, input.preimage)}
-      WHERE ${tables.nodes.graphId} = ${first.graphId}
-        AND ${tables.nodes.kind} = ${first.kind}
-        AND ${tables.nodes.deletedAt} IS NULL
-      ORDER BY ${tables.nodes.id}
+        ON ${input.matchesRow}
+       AND ${nodePreimagePredicate(nodeRowPreimageOperands(nodes), input.preimage)}
+      WHERE ${nodes.deletedAt} IS NULL
+      ORDER BY ${nodes.id}
       ${rowLockClause}
     )
-    UPDATE ${tables.nodes}
-    SET ${quotedColumn(tables.nodes.props)} = (
-          SELECT ${input.props}
-          FROM ${input.relation}
-          WHERE ${input.id} = ${tables.nodes.id}
-        ),
-        ${quotedColumn(tables.nodes.updatedAt)} = ${timestamp},
-        ${quotedColumn(tables.nodes.version)} = ${tables.nodes.version} + ${sql.raw(String(NODE_VERSION_INCREMENT))}
-    WHERE ${tables.nodes.graphId} = ${first.graphId}
-      AND ${tables.nodes.kind} = ${first.kind}
-      AND ${tables.nodes.deletedAt} IS NULL
-      AND ${tables.nodes.id} IN (SELECT ${id} FROM ${eligible})
-      AND EXISTS (
-        SELECT 1
-        FROM ${input.relation}
-        WHERE ${input.id} = ${tables.nodes.id}
-          AND ${nodePreimagePredicate(input.preimage, rowPreimage)}
-      )
-      AND (SELECT COUNT(*) FROM ${eligible}) = ${entries.length}
-    RETURNING *
+    ${updateNodesFromInput(
+      nodes,
+      input,
+      timestamp,
+      sql`(SELECT COUNT(*) FROM ${eligible}) = ${entries.length}`,
+    )}
   `;
 }
 

@@ -37,6 +37,8 @@ import {
   alreadyAppliedRowWrite,
   createUniquenessContext,
   isUniquenessClaimEntry,
+  keepsEveryNodeClaim,
+  type LiveNodeClaimTransition,
   type NodeClaimContext,
   nodeClaimEntries,
   nodeClaimsToAcquire,
@@ -122,35 +124,48 @@ export function resolvedNodeUniqueSidecarBatchIsReachable(
 }
 
 /**
- * Whether a resolved update preserves every unique claim key it already owns.
- * `bulkUpsertById` is sequential by contract, so only a key-stable group may
- * take the set-based row path; a key transfer remains on the established
- * rowwise ordering and therefore has the same result either way.
+ * Which nodes of a set of live-row updates move a uniqueness claim, or
+ * `undefined` when the updates' order decides what the set stores.
+ *
+ * A set of updates is sequential by contract. Order matters only where a node
+ * takes a key that another node of the set gives up: that succeeds after the
+ * release and is refused before it. Every other set stores the same rows and
+ * claims in any order, so it can be written as a whole.
  */
-export function resolvedNodeUpdatePreservesClaimKeys(
+export function movedClaimOwners(
   registry: UniquenessContext["registry"],
-  kind: string,
-  id: string,
-  previousProps: Record<string, unknown>,
-  nextProps: Record<string, unknown>,
-  constraints: readonly UniqueConstraint[],
-): boolean {
-  const footprint = (props: Record<string, unknown>): readonly string[] =>
-    nodeClaimEntries(registry, kind, id, props, constraints, "update")
-      .map((entry) =>
-        encodeTupleKey([entry.axis, entry.constraintName, entry.key]),
-      )
-      .toSorted();
-  const previous = footprint(previousProps);
-  const next = footprint(nextProps);
-  return (
-    previous.length === next.length &&
-    previous.every((entry, index) => entry === next[index])
+  updates: readonly LiveNodeClaimTransition[],
+): ReadonlySet<string> | undefined {
+  const moved = updates.filter(
+    (update) => !keepsEveryNodeClaim(registry, update),
   );
+  const claimRowKeys = (
+    { kind, id, constraints }: LiveNodeClaimTransition,
+    props: Record<string, unknown>,
+  ): readonly string[] =>
+    nodeClaimEntries(registry, kind, id, props, constraints, "update").map(
+      (entry) => claimRowKey(entry),
+    );
+  const holderByRow = new Map(
+    moved.flatMap((update) =>
+      claimRowKeys(update, update.storedProps).map(
+        (row) => [row, update.id] as const,
+      ),
+    ),
+  );
+  const takesAnothersKey = moved.some((update) =>
+    claimRowKeys(update, update.props).some((row) => {
+      const holder = holderByRow.get(row);
+      return holder !== undefined && holder !== update.id;
+    }),
+  );
+  return takesAnothersKey ? undefined : new Set(moved.map(({ id }) => id));
 }
 
 /** The claim rows two proposals share a competition for. */
-function claimRowKey(entry: UniquenessClaimEntry): string {
+function claimRowKey(
+  entry: Pick<UniquenessClaimEntry, "constraintName" | "key">,
+): string {
   return encodeTupleKey([entry.constraintName, entry.key]);
 }
 
