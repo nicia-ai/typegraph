@@ -66,6 +66,7 @@ export function atomicNodeOwnerRowLockGroups(
 
 const CLAIM_INPUT_ALIAS = "atomic_node_claim_input";
 export const SCHEMA_FENCE_ALIAS = "atomic_node_claim_schema_fence";
+const UNUSED_CLAIM_ALIAS = "atomic_node_unused_claim";
 const LOCKED_OWNER_ROWS_ALIAS = "atomic_node_claim_locked_owner_rows";
 
 const CLAIM_INPUT_COLUMNS = [
@@ -424,6 +425,11 @@ export function buildAtomicNodeClaimUpsertWithSchemaFence(
  * Builds a schema-fenced predicate suitable for a node INSERT's `WHERE` or
  * gate CTE. It is true only when the fence exists and every exact claim target
  * is live and owned by the proposed `(concrete_kind, node_id)` pair.
+ *
+ * Each claim is found by its whole primary key in a scalar subquery, and its
+ * owner and liveness are judged on the row found. As conditions of a join
+ * they made PostgreSQL expect no rows of a table without statistics, and
+ * compare every listed claim with every claim of the table.
  */
 export function buildAtomicNodeClaimGatePredicateWithSchemaFence(
   tables: Tables,
@@ -456,17 +462,18 @@ export function buildAtomicNodeClaimGatePredicateWithSchemaFence(
       WHERE NOT EXISTS (
         SELECT 1
         FROM ${input}
-        WHERE NOT EXISTS (
-          SELECT 1
+        WHERE COALESCE((
+          SELECT CASE
+            WHEN ${targetColumn(uniques.nodeId)} = ${inputColumn("node_id")}
+              AND ${targetColumn(uniques.concreteKind)} = ${inputColumn("concrete_kind")}
+              AND ${targetColumn(uniques.deletedAt)} IS NULL
+            THEN 1 ELSE 0 END
           FROM ${uniques} AS ${target}
           WHERE ${targetColumn(uniques.graphId)} = ${inputColumn("graph_id")}
             AND ${targetColumn(uniques.nodeKind)} = ${inputColumn("axis")}
             AND ${targetColumn(uniques.constraintName)} = ${inputColumn("constraint_name")}
             AND ${targetColumn(uniques.key)} = ${inputColumn("key")}
-            AND ${targetColumn(uniques.nodeId)} = ${inputColumn("node_id")}
-            AND ${targetColumn(uniques.concreteKind)} = ${inputColumn("concrete_kind")}
-            AND ${targetColumn(uniques.deletedAt)} IS NULL
-        )
+        ), 0) = 0
       )
       ${legacyGate}
     )
@@ -477,6 +484,11 @@ export function buildAtomicNodeClaimGatePredicateWithSchemaFence(
  * Builds precise claim cleanup for a failed generated node write. Only the
  * exact target rows owned by the proposal are removed, and only when the
  * proposed node is not live. A stale schema fence makes this a no-op.
+ *
+ * The listed nodes are checked first, so that a batch whose nodes were all
+ * written has no claim to look for. They are found by graph and id, which only the id
+ * index serves; with the kind among the conditions, PostgreSQL can choose an
+ * index that reads the whole kind while a table has no statistics.
  */
 export function buildAtomicNodeClaimCleanupWithSchemaFence(
   tables: Tables,
@@ -490,6 +502,9 @@ export function buildAtomicNodeClaimCleanupWithSchemaFence(
   const input = sql.identifier(CLAIM_INPUT_ALIAS);
   const inputColumn = (name: string): SQL =>
     sql`${input}.${quotedColumn({ name })}`;
+  const unused = sql.identifier(UNUSED_CLAIM_ALIAS);
+  const unusedColumn = (name: string): SQL =>
+    sql`${unused}.${quotedColumn({ name })}`;
   const target = sql.identifier("claim_to_delete");
   const targetColumn = (column: Readonly<{ name: string }>): SQL =>
     sql`${target}.${quotedColumn(column)}`;
@@ -497,26 +512,30 @@ export function buildAtomicNodeClaimCleanupWithSchemaFence(
   return sql`
     WITH
       ${schemaFenceCte(tables, schemaFence, schemaLockClause)},
-      ${claimInputCte(tables, dialect, entries, CLAIM_INPUT_ALIAS)}
+      ${claimInputCte(tables, dialect, entries, CLAIM_INPUT_ALIAS)},
+      ${unused} AS MATERIALIZED (
+        SELECT * FROM ${input}
+        WHERE (
+          SELECT COALESCE(MAX(CASE
+            WHEN ${nodes.kind} = ${inputColumn("concrete_kind")}
+              AND ${nodes.deletedAt} IS NULL
+            THEN 1 ELSE 0 END), 0)
+          FROM ${nodes}
+          WHERE ${nodes.graphId} = ${inputColumn("graph_id")}
+            AND ${nodes.id} = ${inputColumn("node_id")}
+        ) = 0
+      )
     DELETE FROM ${uniques} AS ${target}
     WHERE EXISTS (SELECT 1 FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)})
       AND EXISTS (
         SELECT 1
-        FROM ${input}
-        WHERE ${targetColumn(uniques.graphId)} = ${inputColumn("graph_id")}
-          AND ${targetColumn(uniques.nodeKind)} = ${inputColumn("axis")}
-          AND ${targetColumn(uniques.constraintName)} = ${inputColumn("constraint_name")}
-          AND ${targetColumn(uniques.key)} = ${inputColumn("key")}
-          AND ${targetColumn(uniques.nodeId)} = ${inputColumn("node_id")}
-          AND ${targetColumn(uniques.concreteKind)} = ${inputColumn("concrete_kind")}
-      )
-      AND NOT EXISTS (
-        SELECT 1
-        FROM ${nodes}
-        WHERE ${nodes.graphId} = ${targetColumn(uniques.graphId)}
-          AND ${nodes.kind} = ${targetColumn(uniques.concreteKind)}
-          AND ${nodes.id} = ${targetColumn(uniques.nodeId)}
-          AND ${nodes.deletedAt} IS NULL
+        FROM ${unused}
+        WHERE ${targetColumn(uniques.graphId)} = ${unusedColumn("graph_id")}
+          AND ${targetColumn(uniques.nodeKind)} = ${unusedColumn("axis")}
+          AND ${targetColumn(uniques.constraintName)} = ${unusedColumn("constraint_name")}
+          AND ${targetColumn(uniques.key)} = ${unusedColumn("key")}
+          AND ${targetColumn(uniques.nodeId)} = ${unusedColumn("node_id")}
+          AND ${targetColumn(uniques.concreteKind)} = ${unusedColumn("concrete_kind")}
       )
   `;
 }

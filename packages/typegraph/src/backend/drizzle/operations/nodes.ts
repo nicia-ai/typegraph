@@ -48,6 +48,7 @@ import {
   expectedValidFromPredicate,
   type GivenRows,
   givenRowsQuery,
+  isListedId,
   isOneOfIds,
   nodeColumnList,
   qualifiedColumn,
@@ -837,10 +838,7 @@ export function buildLockNodeIds(
     FROM ${nodes}
     WHERE ${nodes.graphId} = ${graphId}
       AND ${nodes.kind} = ${kind}
-      AND ${nodes.id} IN (${sql.join(
-        ids.map((id) => sql`${id}`),
-        sql`, `,
-      )})
+      AND ${isListedId(nodes.id, bindIds(ids, dialect))}
       ${condition === undefined ? sql.empty() : sql`AND ${condition}`}
     ORDER BY ${nodeIdLockOrder(dialect)}
     ${rowLock()}
