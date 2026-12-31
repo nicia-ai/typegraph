@@ -1207,6 +1207,12 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     bundle: "vectorOperations",
     ceiling: 4,
   },
+  updateEdgePropsBatch: {
+    kind: "deferred",
+    workstream: "WS5b",
+    bundle: "batchEntityWrite",
+    ceiling: 4,
+  },
   deleteEdgesBatch: {
     kind: "deferred",
     workstream: "WS5b",
@@ -1516,6 +1522,7 @@ export const WS5B_SEED_BUNDLES = {
     "insertEdgesBatch",
     "insertEdgesBatchReturning",
     "insertEdgesDurableBatchReturning",
+    "updateEdgePropsBatch",
     "deleteEdgesBatch",
     "hardDeleteEdgesBatch",
     "hardDeleteNodesBatch",

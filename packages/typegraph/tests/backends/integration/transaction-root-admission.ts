@@ -279,6 +279,7 @@ const ROOT_MEMBERS: Readonly<Record<string, Disposition>> = {
   insertEdgesBatchReturning: CALL,
   insertEdgesDurableBatchReturning: CALL,
   updateEdge: CALL,
+  updateEdgePropsBatch: CALL,
   deleteEdge: CALL,
   deleteEdgesBatch: CALL,
   hardDeleteEdge: CALL,

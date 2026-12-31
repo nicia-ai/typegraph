@@ -203,6 +203,7 @@ const WATCHED_MEMBERS = [
   "insertEdgesBatchReturning",
   "insertEdgesDurableBatchReturning",
   "updateEdge",
+  "updateEdgePropsBatch",
   "deleteEdge",
   "deleteEdgesBatch",
   "hardDeleteEdge",
@@ -932,6 +933,21 @@ const CASES: Record<Exclude<keyof WriteSession, SelfRecordingMethod>, Case> = {
     },
     sidecars: [],
     row: "updateEdge",
+    plan: EDGE_PLAN,
+  },
+  reviseHeldEdgeProps: {
+    run: async (raw) => {
+      await seed(raw, "p-batch-1");
+      await seed(raw, "p-batch-2");
+      // eslint-disable-next-line unicorn/consistent-function-scoping -- every case returns its row work beside the fixture it closes over.
+      return (session) =>
+        session.reviseHeldEdgeProps("links", [
+          { id: "edge-p-batch-1", props: {} },
+          { id: "edge-p-batch-2", props: {} },
+        ]);
+    },
+    sidecars: [],
+    row: "updateEdgePropsBatch",
     plan: EDGE_PLAN,
   },
   retireEdge: {

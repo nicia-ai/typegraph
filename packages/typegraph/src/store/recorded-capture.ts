@@ -48,6 +48,7 @@ import {
   type NodeRow,
   type SchemaWriteFenceParams,
   type TransactionBackend,
+  type UpdateEdgePropsBatchParams,
 } from "../backend/types";
 import { type GraphDef } from "../core/define-graph";
 import { CompilerInvariantError, ConfigurationError } from "../errors";
@@ -2245,6 +2246,18 @@ export function createRecordedBackend(
     async hardDeleteEdge(params) {
       return capture((target) => target.hardDeleteEdge(params));
     },
+
+    ...(backend.updateEdgePropsBatch === undefined ?
+      {}
+    : {
+        async updateEdgePropsBatch(
+          params: UpdateEdgePropsBatchParams,
+        ): Promise<readonly EdgeRow[]> {
+          return capture((target) =>
+            requireDefined(target.updateEdgePropsBatch)(params),
+          );
+        },
+      }),
 
     ...(backend.deleteEdgesBatch === undefined ?
       {}

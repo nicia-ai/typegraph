@@ -131,6 +131,7 @@ export const ENTITY_WRITE_MEMBERS = [
   "insertEdgesBatchReturning",
   "insertEdgesDurableBatchReturning",
   "updateEdge",
+  "updateEdgePropsBatch",
   "deleteEdge",
   "deleteEdgesBatch",
   "hardDeleteEdge",

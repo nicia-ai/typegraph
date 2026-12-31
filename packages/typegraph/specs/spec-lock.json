@@ -32,9 +32,9 @@
       "files": {
         "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
         "src/backend/drizzle/contribution-materializations.ts": "b992e6c78e1378ec46822f0f8912825dabe61c33a273210bb05e8f8d7b6769b1",
-        "src/backend/drizzle/operation-backend-core.ts": "7a1f7b498e3a07fe1cc7acb41c124f8ea5d5f70881bf670e1d135ab0301f4f8f",
+        "src/backend/drizzle/operation-backend-core.ts": "6ecf25536a9acb29badd09a09c25c0c37475c8155ece1d8df702b44af65e5a0d",
         "src/backend/drizzle/operations/atomic-node-claims.ts": "321d31d1942d89722d82cb8cba875240dd7fada09fb74a9499eb15a7590996ff",
-        "src/backend/drizzle/operations/edges.ts": "12312635db029cc8a929c4d8d0c8f9d61a8344b6cdb5e386d2e146806a00777e",
+        "src/backend/drizzle/operations/edges.ts": "8566ff5232cfc2e63775ccdae4bf40a9a41498fe9de4c9fc902c7ad98a91eaa5",
         "src/backend/drizzle/operations/node-projections.ts": "1fa31701778e1d4bb4c24b0b41c80f00a22e33fc4f827fe732ca6fc41faac429",
         "src/backend/drizzle/operations/precompiled-edge-write.ts": "be569ce46d1aba1eb75d5dea6cd1c56ed6f2e282ed68b3b83231c4230a6ddfda",
         "src/backend/drizzle/operations/precompiled-read.ts": "786867b10f1b1ba2b2d9c4932ff847cfa75e04ccbbf3aeb75c77acbb04c6bdcc",
@@ -103,8 +103,8 @@
         "src/backend/transaction-gate.ts": "78384ef2ea22805c3244f27c0f17645ae7d92b2df44359762727e09f976c7328",
         "src/store/execution-lifetime.ts": "dc1ebbb0cbb8c10e8753ad83ed9e064613459584117ccfcf02b45cd6d9937e28",
         "src/store/operation-scope.ts": "14e5c9099777736129b9fe459de9f31b15c2a51831364eff58766b23a881e86c",
-        "src/store/recorded-capture.ts": "9276b5a3075b7b3e8841f6a06c3d0914c74f1a98aee2a5ac2f526ce638c52f62",
-        "src/store/recorded-capture/write-touch.ts": "ba19bf05b9797a38a3e385faebe83bd7d9a70f01373054dbb801d2b3dc7eea94",
+        "src/store/recorded-capture.ts": "69c118b5512c37dff62f70f11e5ce195e948cfba0ece7a33e14b022d5c45f095",
+        "src/store/recorded-capture/write-touch.ts": "f89e9ba28e77310ff41dcad465af16f62fa579684f964c271ed286489c3eb1ec",
         "src/utils/identity-slot.ts": "e4aa1a230ac9a4f73a709f1f03bf03aecfe3676e7fae5a85bb450d6d315fc355"
       }
     },

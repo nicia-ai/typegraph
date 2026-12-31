@@ -150,6 +150,7 @@ const HISTORY_STORE_BACKEND_KEYS = [
   "setReconciliationMarker",
   "tableNames",
   "updateEdge",
+  "updateEdgePropsBatch",
   "updateNode",
   "upsertHeterogeneousNodes",
   "updateResolvedNodesBatch",

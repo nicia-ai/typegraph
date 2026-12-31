@@ -336,6 +336,13 @@ export const ROOT_MEMBER_ARGUMENTS: Readonly<
   insertEdgesDurableBatchReturning: (f) => [[knows(f, "k-new")]],
   updateEdge: (f) => [{ graphId: f.graphId, id: "k1", props: {} }],
   deleteEdge: (f) => [{ graphId: f.graphId, id: "k1" }],
+  updateEdgePropsBatch: (f) => [
+    {
+      graphId: f.graphId,
+      kind: "raKnows",
+      entries: [{ id: "k1", props: {} }],
+    },
+  ],
   deleteEdgesBatch: (f) => [{ graphId: f.graphId, ids: ["k1"] }],
   hardDeleteEdge: (f) => [{ graphId: f.graphId, id: "k1" }],
   hardDeleteEdgesBatch: (f) => [{ graphId: f.graphId, ids: ["k1"] }],
