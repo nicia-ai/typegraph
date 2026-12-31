@@ -83,11 +83,12 @@ async function openFixture(pool: Pool, notices: string[]) {
     await pool.query(
       `ALTER TABLE typegraph_${table} SET (autovacuum_enabled = off)`,
     );
-  const [store] = await createStoreWithSchema(graph, backend);
+  const [store] = await createStoreWithSchema(graph, backend, {
+    autoRefreshStatistics: false,
+  });
   const people = [];
   const accounts = [];
   const edges = [];
-  // Batches small enough not to trigger the store's own statistics refresh.
   for (let start = 0; start < ROWS; start += 50) {
     const indexes = Array.from({ length: 50 }, (_, index) => start + index);
     const members = await store.nodes.Person.bulkCreate(
