@@ -24,8 +24,7 @@ export function withoutMember(
   root: GraphBackend,
   member: "updateEdgePropsBatch" | "updateResolvedNodesBatch",
 ): GraphBackend {
-  return withTransactions(
-    projectBackendWithout(root, [member]),
-    (target) => projectBackendWithout(target, [member]),
+  return withTransactions(projectBackendWithout(root, [member]), (target) =>
+    projectBackendWithout(target, [member]),
   );
 }
