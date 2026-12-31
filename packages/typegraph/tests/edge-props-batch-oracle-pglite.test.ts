@@ -14,10 +14,7 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
-import {
-  deriveBackend,
-  projectBackendWithout,
-} from "../src/backend/derive-backend";
+import { deriveBackend } from "../src/backend/derive-backend";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import type {
   GraphBackend,
@@ -25,6 +22,10 @@ import type {
   UpdateEdgePropsBatchParams,
 } from "../src/backend/types";
 import { requireDefined } from "../src/utils/presence";
+import {
+  withoutMember,
+  withTransactions,
+} from "./helpers/narrowed-transactions";
 import { propertyRuns } from "./property/run-budget";
 import { settledOutcome } from "./recorded-autocommit-paths";
 import { createTestBackend } from "./test-utils";
@@ -60,25 +61,6 @@ const RELATIONS = [
   "revision_origins",
 ] as const;
 
-type Overlay = Partial<TransactionBackend>;
-type Narrow = (target: TransactionBackend) => TransactionBackend;
-
-/** `root`, with every transaction it opens narrowed or decorated. */
-function withTransactions(root: GraphBackend, narrow: Narrow): GraphBackend {
-  return deriveBackend(root, {
-    transaction: (run, options) =>
-      root.transaction((target) => run(narrow(target)), options),
-  });
-}
-
-/** What the oracle writes through: one `updateEdge` per edge. */
-function withoutBatch(root: GraphBackend): GraphBackend {
-  return withTransactions(
-    projectBackendWithout(root, ["updateEdgePropsBatch"]),
-    (target) => projectBackendWithout(target, ["updateEdgePropsBatch"]),
-  );
-}
-
 /** Replaces the batch member of every transaction `root` opens. */
 function withBatch(
   root: GraphBackend,
@@ -88,10 +70,9 @@ function withBatch(
   ) => ReturnType<NonNullable<TransactionBackend["updateEdgePropsBatch"]>>,
 ): GraphBackend {
   return withTransactions(root, (target) => {
-    const overlay: Overlay = {
+    return deriveBackend(target, {
       updateEdgePropsBatch: (params) => batch(target, params),
-    };
-    return deriveBackend(target, overlay);
+    });
   });
 }
 
@@ -214,7 +195,10 @@ describe.each(Object.entries(ENGINES))(
             }),
             history,
           );
-          const single = await openStore(withoutBatch(singleRoot), history);
+          const single = await openStore(
+            withoutMember(singleRoot, "updateEdgePropsBatch"),
+            history,
+          );
           let sets = 0;
           await fc.assert(
             fc.asyncProperty(setArb, async (set) => {
@@ -259,7 +243,10 @@ describe.each(Object.entries(ENGINES))(
           ),
           false,
         );
-        const single = await openStore(withoutBatch(singleRoot), false);
+        const single = await openStore(
+          withoutMember(singleRoot, "updateEdgePropsBatch"),
+          false,
+        );
         const set = {
           kind: "knows",
           entries: EDGE_IDS.slice(0, 2).map((id) => ({
