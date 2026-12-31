@@ -268,7 +268,7 @@
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^24.13.6",
     "@types/pg": "^8.23.1",
-    "@vitest/coverage-v8": "^4.1.11",
+    "@vitest/coverage-v8": "^5.1.2",
     "better-sqlite3": "^13.2.0",
     "drizzle-orm": "^0.45.4",
     "eslint": "^10.17.0",
@@ -282,10 +282,10 @@
     "rollup-plugin-dts": "6.5.1",
     "sqlite-vec": "^0.1.9",
     "tsd": "^0.33.0",
-    "tsup": "^8.5.1",
+    "tsup": "^9.0.0",
     "typegraph-previous": "npm:@nicia-ai/typegraph@0.76.0",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.11",
+    "vitest": "^5.1.2",
     "zod": "^4.6.7"
   }
 }
