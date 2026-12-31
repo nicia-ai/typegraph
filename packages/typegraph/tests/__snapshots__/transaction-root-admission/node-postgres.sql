@@ -169,6 +169,8 @@ INSERT INTO "tra_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_k
 ### insertEdgesDurableBatchReturning: rejected CompilerInvariantError COMPILER_INVARIANT_ERROR
 ### updateEdge: fulfilled
 UPDATE "tra_edges" SET "props" = $1, "updated_at" = $2 WHERE "tra_edges"."graph_id" = $3 AND "tra_edges"."id" = $4 AND "tra_edges"."deleted_at" IS NULL RETURNING *
+### updateEdgePropsBatch: fulfilled
+WITH "edge_postimages" ("id", "props") AS ( VALUES (CAST($1 AS text), CAST($2 AS jsonb)) ) , "edge_updates" AS MATERIALIZED ( SELECT CAST($3 AS text) AS "graph_id", CAST($4 AS text) AS "kind", "id", "props" FROM "edge_postimages" ) UPDATE "tra_edges" SET "props" = "edge_updates"."props", "updated_at" = $5 FROM "edge_updates" WHERE "tra_edges"."graph_id" = "edge_updates"."graph_id" AND "tra_edges"."id" = "edge_updates"."id" AND "tra_edges"."kind" = "edge_updates"."kind" AND "tra_edges"."deleted_at" IS NULL RETURNING "tra_edges"."graph_id", "tra_edges"."id", "tra_edges"."kind", "tra_edges"."from_kind", "tra_edges"."from_id", "tra_edges"."to_kind", "tra_edges"."to_id", "tra_edges"."props", "tra_edges"."match_identity_name", "tra_edges"."match_identity_key", "tra_edges"."valid_from", "tra_edges"."valid_to", "tra_edges"."created_at", "tra_edges"."updated_at", "tra_edges"."deleted_at"
 ### deleteEdge: fulfilled
 UPDATE "tra_edges" SET "deleted_at" = $1 WHERE "tra_edges"."graph_id" = $2 AND "tra_edges"."id" = $3 AND "tra_edges"."deleted_at" IS NULL
 ### deleteEdgesBatch: fulfilled
