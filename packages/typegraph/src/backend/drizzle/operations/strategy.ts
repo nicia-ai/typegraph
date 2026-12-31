@@ -625,18 +625,26 @@ export type CommonOperationStrategy = Readonly<{
     timestamp: string,
     schemaFence: SchemaWriteFenceParams,
     schemaLockClause: SQL,
+    rowLock?: RowLockClause,
   ) => SQL | undefined;
-  /** The delete program as one statement, on the same terms. */
+  /**
+   * The delete program as one statement, on the same terms.
+   *
+   * A builder of a write that can reach several edges takes the row lock of an
+   * engine that has one, and locks the rows in id order before it changes any.
+   */
   buildFencedEdgeDelete?: (
     input: AtomicEdgeDeleteBatchInput,
     timestamp: string,
     schemaLockClause: SQL,
+    rowLock?: RowLockClause,
   ) => SQL | undefined;
   buildAtomicEdgeResolvedUpdateBatch: (
     entries: readonly AtomicEdgeResolvedUpdateEntry[],
     timestamp: string,
     schemaFence: SchemaWriteFenceParams,
     schemaLockClause: SQL,
+    rowLock?: RowLockClause,
   ) => SQL;
   buildAssertAtomicEdgeMutationPostimages: (
     creates: readonly InsertEdgeParams[],
@@ -653,24 +661,31 @@ export type CommonOperationStrategy = Readonly<{
   buildDeleteEdgesBatch: (
     params: DeleteEdgesBatchParams,
     timestamp: string,
+    rowLock?: RowLockClause,
   ) => SQL;
   buildAtomicEdgeDeleteBatchWithSchemaFence: (
     input: AtomicEdgeDeleteBatchInput,
     timestamp: string,
     schemaLockClause: SQL,
+    rowLock?: RowLockClause,
   ) => SQL;
   buildHardDeleteEdge: (params: HardDeleteEdgeParams) => SQL;
-  buildHardDeleteEdgesBatch: (params: DeleteEdgesBatchParams) => SQL;
+  buildHardDeleteEdgesBatch: (
+    params: DeleteEdgesBatchParams,
+    rowLock?: RowLockClause,
+  ) => SQL;
   buildHardDeleteEdgesByNode: (
     graphId: string,
     nodeKind: string,
     nodeId: string,
+    rowLock?: RowLockClause,
   ) => SQL;
   /** Optional, with {@link buildHardDeleteNodesBatch}. */
   buildHardDeleteEdgesByNodes?: (
     graphId: string,
     nodeKind: string,
     nodeIds: readonly string[],
+    rowLock?: RowLockClause,
   ) => SQL;
   buildCountEdgesAtEndpoint: (params: CountEdgesAtEndpointParams) => SQL;
   buildEdgeExistsBetween: (params: EdgeExistsBetweenParams) => SQL;
@@ -948,13 +963,8 @@ const COMMON_TABLE_OPERATION_BUILDERS = {
   buildInsertEdgesBatch,
   buildInsertEdgesBatchReturning,
   buildGetEdge,
-  buildAtomicEdgeResolvedUpdateBatch,
   buildAssertAtomicEdgeMutationPostimages,
   buildReadAtomicEdgeMutationPostimages,
-  buildDeleteEdgesBatch,
-  buildHardDeleteEdgesBatch,
-  buildHardDeleteEdgesByNode,
-  buildHardDeleteEdgesByNodes,
   buildCountEdgesAtEndpoint,
   buildEdgeExistsBetween,
   buildFindEdgesConnectedTo,
@@ -1498,39 +1508,20 @@ function createCommonOperationStrategy(
         column: tables.edges.updatedAt.name,
       },
     },
-    buildAtomicEdgeDeleteBatchWithSchemaFence: (
-      input,
-      timestamp,
-      schemaLockClause,
-    ) =>
-      buildAtomicEdgeDeleteBatchWithSchemaFence(
-        tables,
-        input,
-        timestamp,
-        schemaLockClause,
-      ),
-    buildVerifiedEdgeResolvedUpdate: (
-      entries,
-      timestamp,
-      schemaFence,
-      schemaLockClause,
-    ) =>
-      buildVerifiedEdgeResolvedUpdate(
-        tables,
-        dialect,
-        entries,
-        timestamp,
-        schemaFence,
-        schemaLockClause,
-      ),
-    buildFencedEdgeDelete: (input, timestamp, schemaLockClause) =>
-      buildFencedEdgeDelete(
-        tables,
-        dialect,
-        input,
-        timestamp,
-        schemaLockClause,
-      ),
+    buildDeleteEdgesBatch: (...args) =>
+      buildDeleteEdgesBatch(tables, dialect, ...args),
+    buildHardDeleteEdgesBatch: (...args) =>
+      buildHardDeleteEdgesBatch(tables, dialect, ...args),
+    buildHardDeleteEdgesByNode: (...args) =>
+      buildHardDeleteEdgesByNode(tables, dialect, ...args),
+    buildHardDeleteEdgesByNodes: (...args) =>
+      buildHardDeleteEdgesByNodes(tables, dialect, ...args),
+    buildAtomicEdgeDeleteBatchWithSchemaFence: (...args) =>
+      buildAtomicEdgeDeleteBatchWithSchemaFence(tables, dialect, ...args),
+    buildVerifiedEdgeResolvedUpdate: (...args) =>
+      buildVerifiedEdgeResolvedUpdate(tables, dialect, ...args),
+    buildFencedEdgeDelete: (...args) =>
+      buildFencedEdgeDelete(tables, dialect, ...args),
     buildVerifiedNodeResolvedUpdate: (
       entries,
       timestamp,
@@ -1566,19 +1557,8 @@ function createCommonOperationStrategy(
           schemaLockClause,
         ),
     },
-    buildAtomicEdgeResolvedUpdateBatch: (
-      entries,
-      timestamp,
-      schemaFence,
-      schemaLockClause,
-    ) =>
-      buildAtomicEdgeResolvedUpdateBatch(
-        tables,
-        entries,
-        timestamp,
-        schemaFence,
-        schemaLockClause,
-      ),
+    buildAtomicEdgeResolvedUpdateBatch: (...args) =>
+      buildAtomicEdgeResolvedUpdateBatch(tables, dialect, ...args),
     atomicNodeRefusalConstraints: {
       deleteRestricted: nodePropsNotNullConstraint,
       liveIdentity: nodePropsNotNullConstraint,
