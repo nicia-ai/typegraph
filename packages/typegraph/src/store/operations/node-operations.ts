@@ -198,8 +198,8 @@ import {
   refuseNodeCreateClaimError,
 } from "../claims/node-claims";
 import {
+  movedClaimOwners,
   resolvedNodeUniqueSidecarBatchIsReachable,
-  resolvedNodeUpdatePreservesClaimKeys,
 } from "../claims/resolved-node-claims";
 import { type UpsertDirtyCheck } from "../collections/coalesce";
 import {
@@ -8252,21 +8252,24 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
           resolvedNodeUniqueSidecarBatchIsReachable(
             createUniquenessContext(ctx, target),
           );
-        const preservesClaimKeys = resolvedEntries.every((entry) => {
-          const existing = requireDefined(resolvedRows.get(entry.id));
-          return resolvedNodeUpdatePreservesClaimKeys(
-            ctx.registry,
-            entry.kind,
-            entry.id,
-            rowPropsToObject(existing.props),
-            entry.props,
-            registration.unique ?? [],
-          );
-        });
-        if (uniqueSidecarsReachable && preservesClaimKeys) {
+        const claimMovers = movedClaimOwners(
+          ctx.registry,
+          resolvedEntries.map(({ kind, id, props }) => ({
+            kind,
+            id,
+            props,
+            constraints: registration.unique ?? [],
+            restores: false,
+            storedProps: rowPropsToObject(
+              requireDefined(resolvedRows.get(id)).props,
+            ),
+          })),
+        );
+        if (uniqueSidecarsReachable && claimMovers !== undefined) {
           const rows = await session.reviseResolvedNodes({
             schema: registration.type.schema,
             uniqueConstraints: registration.unique ?? [],
+            claimMovers,
             entries: resolvedEntries,
           });
           if (rows !== undefined) {

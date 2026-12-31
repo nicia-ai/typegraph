@@ -193,6 +193,32 @@ describe.runIf(process.env["POSTGRES_URL"])("point operation plans", () => {
     expect(read).toBeLessThanOrEqual(ROWS);
   });
 
+  it("updates a set of nodes without reading the table once per node before the first ANALYZE", async () => {
+    const { store, people, accounts, widestRead } = fixture;
+
+    const plain = await widestRead(() =>
+      store.nodes.Person.bulkUpsertById(
+        people.slice(500, 550).map(({ id, email }) => ({
+          id,
+          props: { name: "renamed", email },
+        })),
+      ),
+    );
+    const claimed = await widestRead(() =>
+      store.nodes.Account.bulkUpsertById(
+        accounts.slice(700, 750).map(({ id, email }) => ({
+          id,
+          props: { email: `${email} moved` },
+        })),
+      ),
+    );
+
+    // Without statistics a set may take one pass over both kinds of the table.
+    const onePass = 2 * ROWS + ROW_READ_CEILING;
+    expect(plain).toBeLessThan(onePass);
+    expect(claimed).toBeLessThan(onePass);
+  });
+
   it("finds a node by its constraint without reading its kind before the first ANALYZE", async () => {
     const { store, accounts, widestRead } = fixture;
 
@@ -234,6 +260,20 @@ describe.runIf(process.env["POSTGRES_URL"])("point operation plans", () => {
           name: "s",
           email: "s",
         }),
+      setUpdate: () =>
+        store.nodes.Person.bulkUpsertById(
+          [person(617), person(618)].map(({ id }) => ({
+            id,
+            props: { name: "t", email: "t" },
+          })),
+        ),
+      claimedSetUpdate: () =>
+        store.nodes.Account.bulkUpsertById(
+          [account(617), account(618)].map(({ id, email }) => ({
+            id,
+            props: { email: `${email} moved` },
+          })),
+        ),
       claimedCreate: () => store.nodes.Account.create({ email: "new" }),
       claimedUpdate: () =>
         store.nodes.Account.update(account(606).id, { email: "moved" }),

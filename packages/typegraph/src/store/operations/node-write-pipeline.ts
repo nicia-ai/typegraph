@@ -42,12 +42,14 @@ import {
 import {
   ConfigurationError,
   RestrictedDeleteError,
+  UniquenessError,
   ValidationError,
 } from "../../errors";
 import { validateStoredNodeProps } from "../../errors/validation";
 import type { CompiledSelectSql } from "../../query/sql-intent";
 import { canonicalEqual } from "../../schema/canonical";
 import { assertsStoredLowerBound } from "../../utils/date";
+import { requireDefined } from "../../utils/presence";
 import { claimSupport } from "../claims/backing";
 import { purgeEdgeClaims } from "../claims/edge-claims";
 import {
@@ -823,18 +825,42 @@ export async function applyNodeUpdate(
   return row;
 }
 
+/** Whether no node, in the set or outside it, holds a key `movers` take. */
+async function resolvedClaimsAreAvailable(
+  ctx: NodeWriteContext,
+  constraints: readonly UniqueConstraint[],
+  movers: readonly ResolvedNodeUpdateBatchEntry[],
+  backend: Backend,
+): Promise<boolean> {
+  if (movers.length === 0) return true;
+  try {
+    await validateResolvedNodeClaims(
+      createUniquenessContext(ctx, backend),
+      movers.map(({ kind, id, props }) => ({ kind, id, props, constraints })),
+    );
+    return true;
+  } catch (error) {
+    if (error instanceof UniquenessError) return false;
+    throw error;
+  }
+}
+
 /**
  * Applies distinct, already-resolved live-node replacements as one row write,
- * then rebuilds the same claim and projection fans as a set update. Returning
- * `undefined` is the portable version-gate miss: callers re-read and recover
- * through the established per-row race semantics rather than treating it as a
- * partial success.
+ * moves the claims of the nodes in `claimMovers`, and rebuilds the projections.
+ * A claim that does not move is left as it stands, as a single update leaves
+ * it.
+ *
+ * Returning `undefined` means nothing was written, because a row no longer
+ * holds the preimage or a key is taken. Callers then write the set row by row,
+ * which recovers from the first and names the first conflict of the second.
  */
 export async function applyResolvedNodeUpdateBatch(
   ctx: NodeWriteContext,
   args: Readonly<{
     schema: z.ZodType<Record<string, unknown>>;
     uniqueConstraints: readonly UniqueConstraint[];
+    claimMovers: ReadonlySet<string>;
     entries: readonly ResolvedNodeUpdateBatchEntry[];
   }>,
   backend: Backend,
@@ -850,6 +876,16 @@ export async function applyResolvedNodeUpdateBatch(
   }
   const updateResolvedNodesBatch = backend.updateResolvedNodesBatch;
   if (updateResolvedNodesBatch === undefined) return;
+  const movers = args.entries.filter((entry) => args.claimMovers.has(entry.id));
+  if (
+    !(await resolvedClaimsAreAvailable(
+      ctx,
+      args.uniqueConstraints,
+      movers,
+      backend,
+    ))
+  )
+    return;
   const rows = await updateResolvedNodesBatch({ entries: args.entries });
   if (rows.length === 0) return;
   if (rows.length !== args.entries.length) {
@@ -885,19 +921,20 @@ export async function applyResolvedNodeUpdateBatch(
       schema: args.schema,
     };
   });
-  if (args.uniqueConstraints.length > 0) {
-    await validateResolvedNodeClaims(
-      createUniquenessContext(ctx, backend),
-      items,
-      [],
-    );
+  const moved = items.filter((item) => args.claimMovers.has(item.id));
+  if (moved.length > 0) {
     await hardDeleteClaimsByNodeIds(
       uniquenessContext(ctx, backend),
-      items[0]?.kind ?? "",
-      items.map((item) => item.id),
+      requireDefined(moved[0]).kind,
+      moved.map((item) => item.id),
+    );
+    await withNodeCreateClaimsBatch(
+      ctx,
+      moved,
+      backend,
+      alreadyAppliedRowWrite,
     );
   }
-  await withNodeCreateClaimsBatch(ctx, items, backend, alreadyAppliedRowWrite);
   await applyNodeInsertSyncFansBatch(ctx, items, backend);
   return rows;
 }

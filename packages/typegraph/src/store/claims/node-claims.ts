@@ -1232,6 +1232,12 @@ function transitionConstraints(
   );
 }
 
+/** The claim transition of an update to a row that stays live. */
+export type LiveNodeClaimTransition = Extract<
+  NodeClaimTransition,
+  Readonly<{ restores: false }>
+>;
+
 /** Whether a write leaves every claim of its row as it is. */
 export function keepsEveryNodeClaim(
   registry: KindRegistry,

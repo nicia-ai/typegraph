@@ -1,5 +1,6 @@
 import {
   type AnyColumn,
+  getTableColumns,
   getTableName,
   type Placeholder,
   type SQL,
@@ -384,5 +385,69 @@ export function nodeColumnList(nodes: Tables["nodes"]): SQL {
 export function edgeColumnList(edges: Tables["edges"]): SQL {
   return sql.raw(
     `"${edges.graphId.name}", "${edges.id.name}", "${edges.kind.name}", "${edges.fromKind.name}", "${edges.fromId.name}", "${edges.toKind.name}", "${edges.toId.name}", "${edges.props.name}", "${edges.matchIdentityName.name}", "${edges.matchIdentityKey.name}", "${edges.validFrom.name}", "${edges.validTo.name}", "${edges.createdAt.name}", "${edges.updatedAt.name}"`,
+  );
+}
+
+/** The rows a set update writes, as one relation of its statement. */
+export type SetUpdateInput = Readonly<{
+  /** Defines the relation, for the statement's `WITH`. */
+  definition: SQL;
+  relation: SQL;
+  column: (name: string) => SQL;
+  /** Whether a row of the updated table is the one a row of the input names. */
+  matchesRow: SQL;
+}>;
+
+/**
+ * Binds the rows a set update writes, each value once however many clauses
+ * read it. A statement joins its table to this relation: looking each row up in
+ * a subquery would read the whole relation once per row.
+ *
+ * The graph and the kind are columns of the relation and it is materialized, so
+ * that the planner cannot turn them back into constants on the table. Given a
+ * constant graph, PostgreSQL takes it for a few rows while the table has no
+ * fresh statistics, and scans all of the graph again for every row it writes
+ * (see `buildUpdateNodeSet`).
+ */
+export function setUpdateInput(
+  table: Tables["nodes"] | Tables["edges"],
+  name: string,
+  target: Readonly<{ graphId: string; kind: string }>,
+  columns: readonly ["id", ...string[]],
+  rows: readonly (readonly SQL[])[],
+): SetUpdateInput {
+  const relation = sql`${sql.identifier(name)}`;
+  const column = (columnName: string): SQL =>
+    sql`${relation}.${sql.identifier(columnName)}`;
+  // `column1`, `column2`, … is what both engines call the columns of `VALUES`.
+  const given = columns.map((_, index) => sql.identifier(`column${index + 1}`));
+  const definition = sql`
+    ${relation} (${sql.join(
+      ["graph_id", "kind", ...columns].map((each) => sql.identifier(each)),
+      sql`, `,
+    )}) AS MATERIALIZED (
+          SELECT ${castBoundValueForColumn(table.graphId, target.graphId)}, ${castBoundValueForColumn(table.kind, target.kind)}, ${sql.join(given, sql`, `)}
+          FROM (VALUES ${sql.join(
+            rows.map((row) => sql`(${sql.join([...row], sql`, `)})`),
+            sql`, `,
+          )}) AS ${sql.identifier("given")}
+        )
+  `;
+  const matchesRow = sql`
+    ${table.graphId} = ${column("graph_id")}
+          AND ${table.kind} = ${column("kind")}
+          AND ${table.id} = ${column("id")}
+  `;
+  return { definition, relation, column, matchesRow };
+}
+
+/**
+ * Every column of `table`, for a `RETURNING` beside a joined relation, where
+ * `*` would return that relation's columns too.
+ */
+export function everyColumn(table: Tables["nodes"] | Tables["edges"]): SQL {
+  return sql.join(
+    Object.values(getTableColumns(table)).map((column) => sql`${column}`),
+    sql`, `,
   );
 }
