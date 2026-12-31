@@ -28,11 +28,14 @@ import {
   type IterativeGraphRunContext,
   type NodeIdentityKey,
   nodeIdentityKey,
+  type OrientedEdgeChunk,
+  orientedEdgeChunksFor,
   reduceExpandedWorkingSet,
   runIterativeGraphOperation,
   supportsTemporaryIteration,
   withInlineIterativeGraphOperation,
 } from "./iterative-graph-operation";
+import { assertSemanticOptionsSupported } from "./semantic";
 import type {
   InternalWidestPathScoresOptions,
   PathNode,
@@ -60,6 +63,7 @@ export async function executeWidestPathScores<G extends GraphDef>(
   source: PathNode,
   options: InternalWidestPathScoresOptions<G>,
 ): Promise<readonly WidestPathScore[]> {
+  assertSemanticOptionsSupported(ctx, options, ALGORITHM);
   assertEdgeKinds(ctx, options.edges);
   assertWeightOptions(
     ALGORITHM,
@@ -118,6 +122,22 @@ function selectVisibleSource(
   operation: IterativeGraphOperation,
   source: PathNode,
 ): SqlFragment {
+  if (operation.resolveIdentity) {
+    return sql`
+      SELECT DISTINCT
+        COALESCE(c.class_id, n.id) AS id,
+        COALESCE(c.class_kind, n.kind) AS kind
+      FROM ${operation.schema.nodesTable} n
+      LEFT JOIN ${operation.schema.identityClosureTable} c
+        ON c.graph_id = ${operation.ctx.graphId}
+        AND c.member_kind = n.kind
+        AND c.member_id = n.id
+      WHERE n.graph_id = ${operation.ctx.graphId}
+        AND n.id = ${source.id}
+        AND n.kind = ${source.kind}
+        AND ${operation.nodeTemporalFilter}
+    `;
+  }
   return sql`
     SELECT n.id, n.kind
     FROM ${operation.schema.nodesTable} n
@@ -209,8 +229,11 @@ async function relaxWorkingTableRound(
   iteration: number,
 ): Promise<FrontierState> {
   const { operation, workingTable, graphId, runId } = context;
-  for (const edgeKinds of operation.edgeKindChunks) {
-    await stageWorkingTableCandidates(context, iteration - 1, edgeKinds);
+  for (const edgeChunk of orientedEdgeChunksFor(
+    operation,
+    operation.direction,
+  )) {
+    await stageWorkingTableCandidates(context, iteration - 1, edgeChunk);
   }
 
   const improved = await context.backend.execute<Readonly<{ node_id: string }>>(
@@ -234,7 +257,7 @@ async function relaxWorkingTableRound(
 async function stageWorkingTableCandidates(
   context: IterativeGraphRunContext,
   frontierRound: number,
-  edgeKinds: readonly string[],
+  edgeChunk: OrientedEdgeChunk,
 ): Promise<void> {
   const { operation, workingTable, graphId, runId } = context;
   const expansion = compileWorkingTableEdgeExpansion(
@@ -242,35 +265,56 @@ async function stageWorkingTableCandidates(
     workingTable,
     sql`w.graph_id = ${graphId} AND w.run_id = ${runId} AND w.improved_round = ${frontierRound}`,
     operation.direction,
-    edgeKinds,
+    edgeChunk,
     sql`w.score AS source_score`,
   );
   const { dialect } = operation.ctx;
   // The weight audit and these rounds share one snapshot. Each expanded
   // weight is present; a NULL source score identifies the seed.
-  await context.executeTemporary(sql`
-    INSERT INTO ${workingTable}
-      (graph_id, run_id, node_id, node_kind, pending_score, improved_round)
-    SELECT ${graphId}, ${runId}, candidates.target_id, candidates.target_kind,
-      candidates.score, -1
-    FROM (
-      SELECT ${dialect.binaryText(sql`expanded.target_id`)} AS target_id,
-        ${dialect.binaryText(sql`expanded.target_kind`)} AS target_kind,
-        MAX(CASE WHEN expanded.source_score < expanded.weight
-          THEN expanded.source_score ELSE expanded.weight END) AS score
-      FROM (${expansion}) expanded
-      GROUP BY 1, 2
-    ) candidates
-    JOIN ${operation.schema.nodesTable} n
-      ON n.graph_id = ${graphId}
-      AND n.id = candidates.target_id
-      AND n.kind = candidates.target_kind
-    WHERE ${operation.nodeTemporalFilter}
-    ON CONFLICT (graph_id, run_id, node_kind, node_id) DO UPDATE
-    SET pending_score = excluded.pending_score
-    WHERE ${workingTable}.improved_round <> 0
-      AND excluded.pending_score > COALESCE(${workingTable}.pending_score, ${workingTable}.score)
-  `);
+  const query =
+    operation.resolveIdentity ?
+      sql`
+        INSERT INTO ${workingTable}
+          (graph_id, run_id, node_id, node_kind, pending_score, improved_round)
+        SELECT ${graphId}, ${runId}, candidates.target_id, candidates.target_kind,
+          candidates.score, -1
+        FROM (
+          SELECT ${dialect.binaryText(sql`expanded.target_id`)} AS target_id,
+            ${dialect.binaryText(sql`expanded.target_kind`)} AS target_kind,
+            MAX(CASE WHEN expanded.source_score < expanded.weight
+              THEN expanded.source_score ELSE expanded.weight END) AS score
+          FROM (${expansion}) expanded
+          GROUP BY 1, 2
+        ) candidates
+        ON CONFLICT (graph_id, run_id, node_kind, node_id) DO UPDATE
+        SET pending_score = excluded.pending_score
+        WHERE ${workingTable}.improved_round <> 0
+          AND excluded.pending_score > COALESCE(${workingTable}.pending_score, ${workingTable}.score)
+      `
+    : sql`
+      INSERT INTO ${workingTable}
+        (graph_id, run_id, node_id, node_kind, pending_score, improved_round)
+      SELECT ${graphId}, ${runId}, candidates.target_id, candidates.target_kind,
+        candidates.score, -1
+      FROM (
+        SELECT ${dialect.binaryText(sql`expanded.target_id`)} AS target_id,
+          ${dialect.binaryText(sql`expanded.target_kind`)} AS target_kind,
+          MAX(CASE WHEN expanded.source_score < expanded.weight
+            THEN expanded.source_score ELSE expanded.weight END) AS score
+        FROM (${expansion}) expanded
+        GROUP BY 1, 2
+      ) candidates
+      JOIN ${operation.schema.nodesTable} n
+        ON n.graph_id = ${graphId}
+        AND n.id = candidates.target_id
+        AND n.kind = candidates.target_kind
+      WHERE ${operation.nodeTemporalFilter}
+      ON CONFLICT (graph_id, run_id, node_kind, node_id) DO UPDATE
+      SET pending_score = excluded.pending_score
+      WHERE ${workingTable}.improved_round <> 0
+        AND excluded.pending_score > COALESCE(${workingTable}.pending_score, ${workingTable}.score)
+    `;
+  await context.executeTemporary(query);
 }
 
 async function readWorkingTableScores({
@@ -304,11 +348,12 @@ function scoreInline(
     const sourceRows = await operation.backend.execute<PathNode>(
       asCompiledReadRowsSql(selectVisibleSource(operation, source)),
     );
-    if (sourceRows.length === 0) return [];
+    const resolvedSource = sourceRows[0];
+    if (resolvedSource === undefined) return [];
 
-    const sourceKey = nodeIdentityKey(source);
+    const sourceKey = nodeIdentityKey(resolvedSource);
     const scores = new Map<NodeIdentityKey, WidestPathScore>();
-    let frontier: readonly PathNode[] = [source];
+    let frontier: readonly PathNode[] = [resolvedSource];
     for (let iteration = 1; frontier.length > 0; iteration++) {
       if (iteration > maxIterations) {
         throw new GraphAlgorithmConvergenceError(ALGORITHM, maxIterations);

@@ -1,0 +1,608 @@
+// Trap-proof WebAssembly / C ABI exports backed by `std.hot` opaque u64 handles.
+// Zero `std.Unsafe`, zero mutable globals, zero unchecked indexing on untrusted inputs.
+
+priv fn write_bytes_to_out(src: [u8], mut out: [u8], mut out_len: u32) -> i32 {
+    let needed = src.len()
+    if needed > 0xFFFF_FFFFu64 {
+        return STATUS_INVALID_ARG
+    }
+    out_len = needed.to_u32()
+    if out.len() < needed {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    for i in 0u64..needed {
+        out[i] = src[i]
+    }
+    STATUS_OK
+}
+
+// Binary payload for `csr_create`:
+// - revision: u64 (8B)
+// - node_count: u32 (4B)
+// - edge_count: u32 (4B)
+// - node_kinds: node_count * u16
+// - canonical_node: node_count * u32
+// - vertex_rank: node_count * u32
+// - alive_words: word_count_for(node_count) * u64
+// - edge_froms: edge_count * u32
+// - edge_tos: edge_count * u32
+// - edge_kinds: edge_count * u16
+// - edge_weights: edge_count * f32
+// - edge_ranks: edge_count * u32
+@export("csr_create")
+pub fn csr_create(payload: [u8]) -> u64 {
+    if payload.len() < 16u64 {
+        return 0u64
+    }
+    let .Some(revision) = read_u64_le(payload, 0u64) else { return 0u64 }
+    let .Some(node_count) = read_u32_le(payload, 8u64) else { return 0u64 }
+    let .Some(edge_count) = read_u32_le(payload, 12u64) else { return 0u64 }
+    let n = node_count.to_u64()
+    let m = edge_count.to_u64()
+    let alive_w = word_count_for(node_count)
+    let expected = 16u64 + n * 10u64 + alive_w * 8u64 + m * 18u64
+    if payload.len() != expected {
+        return 0u64
+    }
+
+    let pos: u64 = 16u64
+    let node_kinds = Vec.with_capacity<u16>(n)
+    for _ in 0u64..n {
+        let .Some(v) = read_u16_le(payload, pos) else { return 0u64 }
+        node_kinds.push(v)
+        pos += 2u64
+    }
+    let canonical_node = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n {
+        let .Some(v) = read_u32_le(payload, pos) else { return 0u64 }
+        canonical_node.push(v)
+        pos += 4u64
+    }
+    let vertex_rank = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n {
+        let .Some(v) = read_u32_le(payload, pos) else { return 0u64 }
+        vertex_rank.push(v)
+        pos += 4u64
+    }
+    let alive_words = Vec.with_capacity<u64>(alive_w)
+    for _ in 0u64..alive_w {
+        let .Some(v) = read_u64_le(payload, pos) else { return 0u64 }
+        alive_words.push(v)
+        pos += 8u64
+    }
+    let edge_froms = Vec.with_capacity<u32>(m)
+    for _ in 0u64..m {
+        let .Some(v) = read_u32_le(payload, pos) else { return 0u64 }
+        edge_froms.push(v)
+        pos += 4u64
+    }
+    let edge_tos = Vec.with_capacity<u32>(m)
+    for _ in 0u64..m {
+        let .Some(v) = read_u32_le(payload, pos) else { return 0u64 }
+        edge_tos.push(v)
+        pos += 4u64
+    }
+    let edge_kinds = Vec.with_capacity<u16>(m)
+    for _ in 0u64..m {
+        let .Some(v) = read_u16_le(payload, pos) else { return 0u64 }
+        edge_kinds.push(v)
+        pos += 2u64
+    }
+    let edge_weights = Vec.with_capacity<f32>(m)
+    for _ in 0u64..m {
+        let .Some(v) = read_f32_le(payload, pos) else { return 0u64 }
+        edge_weights.push(v)
+        pos += 4u64
+    }
+    let edge_ranks = Vec.with_capacity<u32>(m)
+    for _ in 0u64..m {
+        let .Some(v) = read_u32_le(payload, pos) else { return 0u64 }
+        edge_ranks.push(v)
+        pos += 4u64
+    }
+
+    let .Some(g) = csr_build(
+        revision,
+        node_kinds.view_of(),
+        canonical_node.view_of(),
+        vertex_rank.view_of(),
+        alive_words.view_of(),
+        edge_froms.view_of(),
+        edge_tos.view_of(),
+        edge_kinds.view_of(),
+        edge_weights.view_of(),
+        edge_ranks.view_of()
+    ) else { return 0u64 }
+
+    match move std.hot.try_box_new<SemanticCsr>(move g) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+@export("csr_drop")
+pub fn csr_drop(handle: u64) -> i32 {
+    if std.hot.try_box_drop<SemanticCsr>(handle) {
+        STATUS_OK
+    } else {
+        STATUS_INVALID_HANDLE
+    }
+}
+
+@export("csr_node_count")
+pub fn csr_node_count(handle: u64) -> u32 {
+    std.hot.try_with_box<SemanticCsr, u32>(handle) { g => g.node_count } ?? 0u32
+}
+
+@export("csr_edge_count")
+pub fn csr_edge_count(handle: u64) -> u32 {
+    std.hot.try_with_box<SemanticCsr, u32>(handle) { g => g.base_edge_count + g.delta_edge_count } ?? 0u32
+}
+
+@export("csr_revision")
+pub fn csr_revision(handle: u64) -> u64 {
+    std.hot.try_with_box<SemanticCsr, u64>(handle) { g => g.revision } ?? 0u64
+}
+
+// Binary payload for `csr_apply_delta`:
+// - new_revision: u64 (8B)
+// - vertex_upsert_count: u32 (4B) -> each: (u: u32, kind: u16, alive: u16, canonical: u32, rank: u32) = 16B
+// - edge_tombstone_count: u32 (4B) -> each: (edge_id: u32) = 4B
+// - edge_add_count: u32 (4B) -> each: (from: u32, to: u32, kind: u16, pad: u16, weight: f32, rank: u32) = 20B
+// - rank_update_count: u32 (4B) -> each: (u: u32, rank: u32) = 8B
+// - edge_rank_update_count: u32 (4B) -> each: (edge_id: u32, rank: u32) = 8B
+@export("csr_apply_delta")
+pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
+    if delta_bytes.len() < 28u64 {
+        return STATUS_INVALID_ARG
+    }
+    let .Some(new_rev) = read_u64_le(delta_bytes, 0u64) else { return STATUS_INVALID_ARG }
+    let .Some(v_count) = read_u32_le(delta_bytes, 8u64) else { return STATUS_INVALID_ARG }
+    let .Some(t_count) = read_u32_le(delta_bytes, 12u64) else { return STATUS_INVALID_ARG }
+    let .Some(e_count) = read_u32_le(delta_bytes, 16u64) else { return STATUS_INVALID_ARG }
+    let .Some(r_count) = read_u32_le(delta_bytes, 20u64) else { return STATUS_INVALID_ARG }
+    let .Some(er_count) = read_u32_le(delta_bytes, 24u64) else { return STATUS_INVALID_ARG }
+
+    let expected = 28u64
+        + v_count.to_u64() * 16u64
+        + t_count.to_u64() * 4u64
+        + e_count.to_u64() * 20u64
+        + r_count.to_u64() * 8u64
+        + er_count.to_u64() * 8u64
+    if delta_bytes.len() != expected {
+        return STATUS_INVALID_ARG
+    }
+
+    let status_opt = std.hot.try_with_box_mut<SemanticCsr, i32>(handle) { mut g =>
+        let pos: u64 = 28u64
+        for _ in 0u64..v_count.to_u64() {
+            let .Some(u) = read_u32_le(delta_bytes, pos) else { return STATUS_INVALID_ARG }
+            let .Some(kind) = read_u16_le(delta_bytes, pos + 4u64) else { return STATUS_INVALID_ARG }
+            let .Some(alive_u16) = read_u16_le(delta_bytes, pos + 6u64) else { return STATUS_INVALID_ARG }
+            let .Some(canon) = read_u32_le(delta_bytes, pos + 8u64) else { return STATUS_INVALID_ARG }
+            let .Some(rank) = read_u32_le(delta_bytes, pos + 12u64) else { return STATUS_INVALID_ARG }
+            upsert_vertex(mut g, u, kind, canon, rank, alive_u16 != 0u16)
+            pos += 16u64
+        }
+        for _ in 0u64..t_count.to_u64() {
+            let .Some(eid) = read_u32_le(delta_bytes, pos) else { return STATUS_INVALID_ARG }
+            tombstone_edge(mut g, eid)
+            pos += 4u64
+        }
+        for _ in 0u64..e_count.to_u64() {
+            let .Some(from) = read_u32_le(delta_bytes, pos) else { return STATUS_INVALID_ARG }
+            let .Some(to) = read_u32_le(delta_bytes, pos + 4u64) else { return STATUS_INVALID_ARG }
+            let .Some(kind) = read_u16_le(delta_bytes, pos + 8u64) else { return STATUS_INVALID_ARG }
+            let .Some(weight) = read_f32_le(delta_bytes, pos + 12u64) else { return STATUS_INVALID_ARG }
+            let .Some(rank) = read_u32_le(delta_bytes, pos + 16u64) else { return STATUS_INVALID_ARG }
+            if (add_delta_edge(mut g, from, to, kind, weight, rank)) is .None {
+                return STATUS_INVALID_ARG
+            }
+            pos += 20u64
+        }
+        for _ in 0u64..r_count.to_u64() {
+            let .Some(u) = read_u32_le(delta_bytes, pos) else { return STATUS_INVALID_ARG }
+            let .Some(rank) = read_u32_le(delta_bytes, pos + 4u64) else { return STATUS_INVALID_ARG }
+            if u < g.node_count {
+                g.vertex_rank[u.to_u64()] = rank
+            }
+            pos += 8u64
+        }
+        for _ in 0u64..er_count.to_u64() {
+            let .Some(eid) = read_u32_le(delta_bytes, pos) else { return STATUS_INVALID_ARG }
+            let .Some(rank) = read_u32_le(delta_bytes, pos + 4u64) else { return STATUS_INVALID_ARG }
+            if eid < g.total_edge_slots {
+                g.edge_rank[eid.to_u64()] = rank
+            }
+            pos += 8u64
+        }
+        g.revision = new_rev
+        if v_count > 0u32 {
+            rebuild_class_lists(mut g)
+        }
+        if g.delta_edge_count >= g.compact_threshold {
+            csr_compact(mut g)
+        }
+        STATUS_OK
+    }
+    status_opt ?? STATUS_INVALID_HANDLE
+}
+
+@export("csr_compact")
+pub fn csr_compact_export(handle: u64) -> i32 {
+    let res = std.hot.try_with_box_mut<SemanticCsr, i32>(handle) { mut g =>
+        csr_compact(mut g)
+        STATUS_OK
+    }
+    res ?? STATUS_INVALID_HANDLE
+}
+
+@export("csr_export_snapshot")
+pub fn csr_export_snapshot(handle: u64, mut out: [u8], mut out_len: u32) -> i32 {
+    let snap_opt = std.hot.try_with_box_mut<SemanticCsr, Vec<u8>>(handle) { mut g =>
+        export_snapshot(mut g)
+    }
+    let .Some(bytes) = snap_opt else { return STATUS_INVALID_HANDLE }
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
+@export("csr_import_snapshot")
+pub fn csr_import_snapshot(data: [u8]) -> u64 {
+    let .Some(g) = import_snapshot(data) else { return 0u64 }
+    match move std.hot.try_box_new<SemanticCsr>(move g) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+@export("csr_degree")
+pub fn csr_degree(
+    handle: u64,
+    sources: [u32],
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: u32,
+    mut out_degree: u64
+) -> i32 {
+    let deg_opt = std.hot.try_with_box<SemanticCsr, u64>(handle) { g =>
+        csr_degree_impl(g, sources, fwd_mask, inv_mask, resolve_identity != 0u32)
+    }
+    let .Some(deg) = deg_opt else { return STATUS_INVALID_HANDLE }
+    out_degree = deg
+    STATUS_OK
+}
+
+// Output format: count: u32, followed by count * (node: u32, depth: u32)
+@export("csr_bfs_reachable")
+pub fn csr_bfs_reachable(
+    handle: u64,
+    sources: [u32],
+    max_hops: u32,
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: u32,
+    exclude_source: u32,
+    mut out: [u8],
+    mut out_len: u32
+) -> i32 {
+    let res_opt = std.hot.try_with_box<SemanticCsr, Vec<ReachableEntry>>(handle) { g =>
+        csr_bfs_reachable_impl(
+            g,
+            sources,
+            max_hops,
+            fwd_mask,
+            inv_mask,
+            resolve_identity != 0u32,
+            exclude_source != 0u32
+        )
+    }
+    let .Some(entries) = res_opt else { return STATUS_INVALID_HANDLE }
+    let buf = std.bytes.Bytes.with_capacity(4u64 + entries.len() * 8u64)
+    buf.push_u32_le(entries.len().to_u32())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        buf.push_u32_le(e.node)
+        buf.push_u32_le(e.depth)
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
+// Output format: found: u32 (0 or 1), len: u32, followed by len * node: u32
+@export("csr_shortest_path")
+pub fn csr_shortest_path(
+    handle: u64,
+    sources: [u32],
+    targets: [u32],
+    max_hops: u32,
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: u32,
+    mut out: [u8],
+    mut out_len: u32
+) -> i32 {
+    let res_opt = std.hot.try_with_box<SemanticCsr, Option<Vec<u32>>>(handle) { g =>
+        csr_shortest_path_impl(g, sources, targets, max_hops, fwd_mask, inv_mask, resolve_identity != 0u32)
+    }
+    let .Some(path_opt) = res_opt else { return STATUS_INVALID_HANDLE }
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    if path_opt is .Some(nodes) {
+        buf.push_u32_le(1u32)
+        buf.push_u32_le(nodes.len().to_u32())
+        for i in 0u64..nodes.len() {
+            buf.push_u32_le(nodes[i])
+        }
+    } else {
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
+// Output format: found: u32 (0 or 1), len: u32, total_weight: f64, followed by len * node: u32
+@export("csr_dijkstra_shortest_path")
+pub fn csr_dijkstra_shortest_path(
+    handle: u64,
+    sources: [u32],
+    targets: [u32],
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: u32,
+    edge_weights: [f64],
+    mut out: [u8],
+    mut out_len: u32
+) -> i32 {
+    let res_opt = std.hot.try_with_box<SemanticCsr, Option<WeightedPathOut>>(handle) { g =>
+        csr_dijkstra_shortest_path_impl(g, sources, targets, fwd_mask, inv_mask, resolve_identity != 0u32, edge_weights)
+    }
+    let .Some(path_opt) = res_opt else { return STATUS_INVALID_HANDLE }
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    if path_opt is .Some(wp) {
+        buf.push_u32_le(1u32)
+        buf.push_u32_le(wp.nodes.len().to_u32())
+        push_f64_le(mut buf, wp.total_weight)
+        for i in 0u64..wp.nodes.len() {
+            buf.push_u32_le(wp.nodes[i])
+        }
+    } else {
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+        push_f64_le(mut buf, 0.0f64)
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
+// Output format: count: u32, followed by count * (node: u32, score: f64)
+@export("csr_pagerank")
+pub fn csr_pagerank(
+    handle: u64,
+    node_kind_mask: u64,
+    fwd_mask: u64,
+    inv_mask: u64,
+    is_both: u32,
+    resolve_identity: u32,
+    damping: f64,
+    tolerance: f64,
+    max_iters: u32,
+    top_k: u32,
+    seed_nodes: [u32],
+    seed_weights: [f64],
+    edge_weights: [f64],
+    use_edge_weights: u32,
+    mut out: [u8],
+    mut out_len: u32
+) -> i32 {
+    let res_opt = std.hot.try_with_box<SemanticCsr, Result<Vec<PageRankEntry>, i32>>(handle) { g =>
+        csr_pagerank_impl(
+            g,
+            node_kind_mask,
+            fwd_mask,
+            inv_mask,
+            is_both != 0u32,
+            resolve_identity != 0u32,
+            damping,
+            tolerance,
+            max_iters,
+            top_k,
+            seed_nodes,
+            seed_weights,
+            edge_weights,
+            use_edge_weights != 0u32
+        )
+    }
+    let .Some(pr_res) = res_opt else { return STATUS_INVALID_HANDLE }
+    let entries = match move pr_res {
+        .Ok(v) => v
+        .Err(code) => { return code }
+    }
+    let buf = std.bytes.Bytes.with_capacity(4u64 + entries.len() * 12u64)
+    buf.push_u32_le(entries.len().to_u32())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        buf.push_u32_le(e.node)
+        push_f64_le(mut buf, e.score)
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
+// Output format: count: u32, followed by count * (node: u32, component: u32, size: u32)
+@export("csr_weakly_connected_components")
+pub fn csr_weakly_connected_components(
+    handle: u64,
+    node_kind_mask: u64,
+    edge_kind_mask: u64,
+    resolve_identity: u32,
+    min_size: u32,
+    mut out: [u8],
+    mut out_len: u32
+) -> i32 {
+    let res_opt = std.hot.try_with_box<SemanticCsr, Vec<WccEntry>>(handle) { g =>
+        csr_wcc_impl(g, node_kind_mask, edge_kind_mask, resolve_identity != 0u32, min_size)
+    }
+    let .Some(entries) = res_opt else { return STATUS_INVALID_HANDLE }
+    let buf = std.bytes.Bytes.with_capacity(4u64 + entries.len() * 12u64)
+    buf.push_u32_le(entries.len().to_u32())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        buf.push_u32_le(e.node)
+        buf.push_u32_le(e.component)
+        buf.push_u32_le(e.size)
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
+// Output format: count: u32, followed by count * (node: u32, component: u32, size: u32, has_cycle: u32)
+@export("csr_tarjan_scc")
+pub fn csr_tarjan_scc(
+    handle: u64,
+    node_kind_mask: u64,
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: u32,
+    cycles_only: u32,
+    mut out: [u8],
+    mut out_len: u32
+) -> i32 {
+    let res_opt = std.hot.try_with_box<SemanticCsr, Vec<SccEntry>>(handle) { g =>
+        csr_tarjan_scc_impl(g, node_kind_mask, fwd_mask, inv_mask, resolve_identity != 0u32, cycles_only != 0u32)
+    }
+    let .Some(entries) = res_opt else { return STATUS_INVALID_HANDLE }
+    let buf = std.bytes.Bytes.with_capacity(4u64 + entries.len() * 16u64)
+    buf.push_u32_le(entries.len().to_u32())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        buf.push_u32_le(e.node)
+        buf.push_u32_le(e.component)
+        buf.push_u32_le(e.size)
+        buf.push_u32_le(e.has_cycle)
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
+// Output format: truncated: u32, cycle_count: u32,
+// then for each cycle: len: u32, len * node: u32, len * edge_id: u32
+@export("csr_find_cycles")
+pub fn csr_find_cycles(
+    handle: u64,
+    node_kind_mask: u64,
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: u32,
+    max_cycles: u32,
+    max_length: u32,
+    max_steps: u32,
+    mut out: [u8],
+    mut out_len: u32
+) -> i32 {
+    let res_opt = std.hot.try_with_box<SemanticCsr, Result<FindCyclesOut, i32>>(handle) { g =>
+        csr_find_cycles_impl(
+            g,
+            node_kind_mask,
+            fwd_mask,
+            inv_mask,
+            resolve_identity != 0u32,
+            max_cycles,
+            max_length,
+            max_steps
+        )
+    }
+    let .Some(fc_res) = res_opt else { return STATUS_INVALID_HANDLE }
+    let result = match move fc_res {
+        .Ok(v) => v
+        .Err(code) => { return code }
+    }
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_u32_le(if result.truncated { 1u32 } else { 0u32 })
+    buf.push_u32_le(result.cycles.len().to_u32())
+    for ci in 0u64..result.cycles.len() {
+        let cyc = result.cycles[ci]
+        let clen = cyc.nodes.len()
+        buf.push_u32_le(clen.to_u32())
+        for ni in 0u64..clen {
+            buf.push_u32_le(cyc.nodes[ni])
+        }
+        for ei in 0u64..clen {
+            buf.push_u32_le(cyc.edges[ei])
+        }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
+// Output format: count: u32, followed by count * (node: u32, label: u32)
+@export("csr_label_propagation")
+pub fn csr_label_propagation(
+    handle: u64,
+    node_kind_mask: u64,
+    edge_kind_mask: u64,
+    resolve_identity: u32,
+    max_iters: u32,
+    throw_on_max: u32,
+    mut out: [u8],
+    mut out_len: u32
+) -> i32 {
+    let res_opt = std.hot.try_with_box<SemanticCsr, Result<Vec<LabelEntry>, i32>>(handle) { g =>
+        csr_label_propagation_impl(
+            g,
+            node_kind_mask,
+            edge_kind_mask,
+            resolve_identity != 0u32,
+            max_iters,
+            throw_on_max != 0u32
+        )
+    }
+    let .Some(lp_res) = res_opt else { return STATUS_INVALID_HANDLE }
+    let entries = match move lp_res {
+        .Ok(v) => v
+        .Err(code) => { return code }
+    }
+    let buf = std.bytes.Bytes.with_capacity(4u64 + entries.len() * 8u64)
+    buf.push_u32_le(entries.len().to_u32())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        buf.push_u32_le(e.node)
+        buf.push_u32_le(e.label)
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
+@export("csr_intersect_sorted_u32")
+pub fn csr_intersect_sorted_u32(
+    a: [u32],
+    b: [u32],
+    mut out: [u32],
+    mut out_len: u32
+) -> i32 {
+    let res = intersect_sorted_u32(a, b)
+    let needed = res.len()
+    out_len = needed.to_u32()
+    if out.len() < needed {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    for i in 0u64..needed {
+        out[i] = res[i]
+    }
+    STATUS_OK
+}
+
+@export("csr_triangle_count")
+pub fn csr_triangle_count(
+    handle: u64,
+    node_kind_mask: u64,
+    edge_kind_mask: u64,
+    resolve_identity: u32,
+    mut out_count: u64
+) -> i32 {
+    let res_opt = std.hot.try_with_box<SemanticCsr, u64>(handle) { g =>
+        csr_triangle_count_impl(g, node_kind_mask, edge_kind_mask, resolve_identity != 0u32)
+    }
+    let .Some(count) = res_opt else { return STATUS_INVALID_HANDLE }
+    out_count = count
+    STATUS_OK
+}

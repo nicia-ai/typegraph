@@ -1,0 +1,292 @@
+// Unit tests and std.Tape property tests for the Blood Semantic CSR engine.
+
+priv fn make_simple_graph() -> SemanticCsr {
+    // 5 vertices: 0(kind 0), 1(kind 0), 2(kind 1), 3(kind 1), 4(kind 0)
+    // Identity: vertex 4 sameAs vertex 0 (canonical_node[4] = 0)
+    // Edges:
+    //   e0: 0 -> 1 (kind 0, w=2.0)
+    //   e1: 1 -> 2 (kind 0, w=3.0)
+    //   e2: 2 -> 0 (kind 0, w=4.0)
+    //   e3: 3 -> 4 (kind 1, w=1.0) // inverseOf kind 0 -> logical 4 -> 3!
+    let nk: Vec<u16> = [0u16, 0u16, 1u16, 1u16, 0u16]
+    let canon: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 0u32]
+    let ranks: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32]
+    let alive: Vec<u64> = [0x1Fu64]
+    let ef: Vec<u32> = [0u32, 1u32, 2u32, 3u32]
+    let et: Vec<u32> = [1u32, 2u32, 0u32, 4u32]
+    let ek: Vec<u16> = [0u16, 0u16, 0u16, 1u16]
+    let ew: Vec<f32> = [2.0f32, 3.0f32, 4.0f32, 1.0f32]
+    let er: Vec<u32> = [0u32, 1u32, 2u32, 3u32]
+    let .Some(g) = csr_build(
+        7u64,
+        nk.view_of(),
+        canon.view_of(),
+        ranks.view_of(),
+        alive.view_of(),
+        ef.view_of(),
+        et.view_of(),
+        ek.view_of(),
+        ew.view_of(),
+        er.view_of()
+    ) else {
+        return csr_empty()
+    }
+    g
+}
+
+test "snapshot round-trip preserves topology, identity, and delta compaction" {
+    let g = make_simple_graph()
+    assert g.node_count == 5u32
+    assert g.base_edge_count == 4u32
+    assert g.revision == 7u64
+
+    // Apply delta edge and tombstone one base edge, then export/import
+    let .Some(new_eid) = add_delta_edge(mut g, 0u32, 3u32, 0u16, 5.0f32, 4u32) else {
+        assert false
+        return
+    }
+    assert new_eid == 4u32
+    tombstone_edge(mut g, 2u32)
+
+    let snap = export_snapshot(mut g)
+    assert snap.len() > SNAPSHOT_HEADER_BYTES
+    assert snap[0u64] == 84u8
+    assert snap[7u64] == 49u8
+
+    let .Some(g2) = import_snapshot(snap.view_of()) else {
+        assert false
+        return
+    }
+    assert g2.revision == 7u64
+    assert g2.node_count == 5u32
+    assert g2.base_edge_count == 4u32
+    assert g2.delta_edge_count == 0u32
+
+    // Malformed / truncated snapshots are refused without trapping
+    assert (import_snapshot(snap.view_of()[0u64..10u64])).is_none()
+    let bad = snap.clone()
+    bad[0u64] = 0u8
+    assert (import_snapshot(bad.view_of())).is_none()
+}
+
+test "semantic inverseOf and sameAs identity resolution in traversals and degree" {
+    let g = make_simple_graph()
+
+    // Without ontology/identity: 0 -> 1 -> 2 (cannot reach 3)
+    let src0: Vec<u32> = [0u32]
+    let tgt3: Vec<u32> = [3u32]
+    let p_plain = csr_shortest_path_impl(g, src0.view_of(), tgt3.view_of(), 10u32, 1u64, 0u64, false)
+    assert p_plain.is_none()
+
+    // With inverseOf (inv_mask = bit 1) + resolve_identity = true:
+    // 4 sameAs 0, and physical 3 --(kind 1)--> 4 traverses in reverse as 0 -> 3!
+    let p_sem = csr_shortest_path_impl(g, src0.view_of(), tgt3.view_of(), 10u32, 1u64, 2u64, true)
+    let .Some(path) = p_sem else {
+        assert false
+        return
+    }
+    assert path.len() == 2u64
+    assert path[0u64] == 0u32
+    assert path[1u64] == 3u32
+
+    // Degree of vertex 4 with resolve_identity = true sees 0's edges (e0 out, e2 in) + 4's e3 in
+    let src4: Vec<u32> = [4u32]
+    let deg_plain = csr_degree_impl(g, src4.view_of(), 3u64, 3u64, false)
+    assert deg_plain == 1u64
+    let deg_ident = csr_degree_impl(g, src4.view_of(), 3u64, 3u64, true)
+    assert deg_ident == 3u64
+}
+
+test "dijkstra weighted shortest path and exact tie-breaks" {
+    // 0 -> 1 (w=1), 1 -> 3 (w=5) = 6
+    // 0 -> 2 (w=2), 2 -> 3 (w=2) = 4
+    let nk: Vec<u16> = [0u16, 0u16, 0u16, 0u16]
+    let canon: Vec<u32> = [0u32, 1u32, 2u32, 3u32]
+    let ranks: Vec<u32> = [0u32, 1u32, 2u32, 3u32]
+    let alive: Vec<u64> = [0xFu64]
+    let ef: Vec<u32> = [0u32, 1u32, 0u32, 2u32]
+    let et: Vec<u32> = [1u32, 3u32, 2u32, 3u32]
+    let ek: Vec<u16> = [0u16, 0u16, 0u16, 0u16]
+    let ew: Vec<f32> = [1.0f32, 5.0f32, 2.0f32, 2.0f32]
+    let er: Vec<u32> = [0u32, 1u32, 2u32, 3u32]
+    let .Some(g) = csr_build(
+        1u64,
+        nk.view_of(),
+        canon.view_of(),
+        ranks.view_of(),
+        alive.view_of(),
+        ef.view_of(),
+        et.view_of(),
+        ek.view_of(),
+        ew.view_of(),
+        er.view_of()
+    ) else {
+        assert false
+        return
+    }
+    let s: Vec<u32> = [0u32]
+    let t: Vec<u32> = [3u32]
+    let custom_w: Vec<f64> = []
+    let .Some(res) = csr_dijkstra_shortest_path_impl(g, s.view_of(), t.view_of(), 1u64, 0u64, false, custom_w.view_of()) else {
+        assert false
+        return
+    }
+    assert res.total_weight == 4.0f64
+    assert res.nodes.len() == 3u64
+    assert res.nodes[0u64] == 0u32
+    assert res.nodes[1u64] == 2u32
+    assert res.nodes[2u64] == 3u32
+}
+
+test "pagerank, wcc, scc, find_cycles, cdlp, and SIMD triangle count" {
+    let g = make_simple_graph()
+    let empty_seeds: Vec<u32> = []
+    let empty_sw: Vec<f64> = []
+    let empty_ew: Vec<f64> = []
+
+    // Global PageRank over {0, 1, 2, 3, 4} on edge kind 0
+    let pr_res = csr_pagerank_impl(
+        g, 3u64, 1u64, 0u64, false, false,
+        0.85f64, 1e-8f64, 1000u32, 0u32,
+        empty_seeds.view_of(), empty_sw.view_of(), empty_ew.view_of(), false
+    )
+    let .Ok(scores) = pr_res else {
+        assert false
+        return
+    }
+    assert scores.len() == 5u64
+    let sum = 0.0f64
+    for i in 0u64..scores.len() {
+        sum += scores[i].score
+    }
+    let diff = if sum > 1.0f64 { sum - 1.0f64 } else { 1.0f64 - sum }
+    assert diff < 1e-6f64
+
+    // WCC on edge kind 0: {0, 1, 2}, {3}, {4}
+    let wcc = csr_wcc_impl(g, 3u64, 1u64, false, 1u32)
+    assert wcc.len() == 5u64
+    assert wcc[0u64].size == 3u32
+
+    // Tarjan SCC cycles_only = true on edge kind 0 -> {0, 1, 2}
+    let scc = csr_tarjan_scc_impl(g, 3u64, 1u64, 0u64, false, true)
+    assert scc.len() == 3u64
+    assert scc[0u64].component == 0u32
+    assert scc[0u64].has_cycle == 1u32
+
+    // Find cycles on edge kind 0 -> 1 elementary cycle [0, 1, 2]
+    let fc_res = csr_find_cycles_impl(g, 3u64, 1u64, 0u64, false, 10u32, 10u32, 10000u32)
+    let .Ok(fc) = fc_res else {
+        assert false
+        return
+    }
+    assert !fc.truncated
+    assert fc.cycles.len() == 1u64
+    assert fc.cycles[0u64].nodes.len() == 3u64
+
+    // Triangle count on edge kind 0 -> {0, 1, 2} forms 1 undirected triangle
+    let tris = csr_triangle_count_impl(g, 3u64, 1u64, false)
+    assert tris == 1u64
+
+    // CDLP on triangle {0,1,2} converges to label 0
+    let lp_res = csr_label_propagation_impl(g, 3u64, 1u64, false, 100u32, true)
+    let .Ok(lp) = lp_res else {
+        assert false
+        return
+    }
+    assert lp.len() == 5u64
+}
+
+test "property: SIMD sorted u32 intersection matches naive reference" (seed: u64, mut t: std.Tape) {
+    let la = t.pick(40u64)
+    let lb = t.pick(40u64)
+    let raw_a: Vec<u32> = Vec.with_capacity<u32>(la)
+    let raw_b: Vec<u32> = Vec.with_capacity<u32>(lb)
+    for _ in 0u64..la {
+        raw_a.push(t.pick(50u64).to_u32())
+    }
+    for _ in 0u64..lb {
+        raw_b.push(t.pick(50u64).to_u32())
+    }
+    let a = sort_and_dedup_u32(move raw_a)
+    let b = sort_and_dedup_u32(move raw_b)
+
+    let got = intersect_sorted_u32(a.view_of(), b.view_of())
+    let got_cnt = intersect_sorted_count_u32(a.view_of(), b.view_of())
+
+    // Naive reference
+    let want: Vec<u32> = []
+    for i in 0u64..a.len() {
+        let av = a[i]
+        if b.contains(av) {
+            want.push(av)
+        }
+    }
+    assert got.len() == want.len()
+    assert got_cnt.to_u64() == want.len()
+    for i in 0u64..want.len() {
+        assert got[i] == want[i]
+    }
+}
+
+test "property: compact preserves reachable and WCC across random delta mutations" (seed: u64, mut t: std.Tape) {
+    let n_u64 = 3u64 + t.pick(12u64)
+    let n = n_u64.to_u32()
+    let nk = Vec.filled<u16>(n_u64, 0u16)
+    let canon: Vec<u32> = Vec.with_capacity<u32>(n_u64)
+    let ranks: Vec<u32> = Vec.with_capacity<u32>(n_u64)
+    for i in 0u64..n_u64 {
+        canon.push(i.to_u32())
+        ranks.push(i.to_u32())
+    }
+    let alive = Vec.filled<u64>(word_count_for(n), 0xFFFF_FFFF_FFFF_FFFFu64)
+    let empty_u32: Vec<u32> = []
+    let empty_u16: Vec<u16> = []
+    let empty_f32: Vec<f32> = []
+    let .Some(g) = csr_build(
+        1u64,
+        nk.view_of(),
+        canon.view_of(),
+        ranks.view_of(),
+        alive.view_of(),
+        empty_u32.view_of(),
+        empty_u32.view_of(),
+        empty_u16.view_of(),
+        empty_f32.view_of(),
+        empty_u32.view_of()
+    ) else {
+        assert false
+        return
+    }
+
+    let edge_ops = 1u64 + t.pick(20u64)
+    for i in 0u64..edge_ops {
+        let u = t.pick(n_u64).to_u32()
+        let v = t.pick(n_u64).to_u32()
+        let _ = add_delta_edge(mut g, u, v, 0u16, 1.0f32, i.to_u32())
+    }
+    if g.total_edge_slots > 0u32 {
+        let del = t.pick(g.total_edge_slots.to_u64()).to_u32()
+        tombstone_edge(mut g, del)
+    }
+
+    let src: Vec<u32> = [0u32]
+    let before_reach = csr_bfs_reachable_impl(g, src.view_of(), 10u32, 1u64, 0u64, false, false)
+    let before_wcc = csr_wcc_impl(g, 1u64, 1u64, false, 1u32)
+
+    csr_compact(mut g)
+
+    let after_reach = csr_bfs_reachable_impl(g, src.view_of(), 10u32, 1u64, 0u64, false, false)
+    let after_wcc = csr_wcc_impl(g, 1u64, 1u64, false, 1u32)
+
+    assert before_reach.len() == after_reach.len()
+    for i in 0u64..before_reach.len() {
+        assert before_reach[i].node == after_reach[i].node
+        assert before_reach[i].depth == after_reach[i].depth
+    }
+    assert before_wcc.len() == after_wcc.len()
+    for i in 0u64..before_wcc.len() {
+        assert before_wcc[i].node == after_wcc[i].node
+        assert before_wcc[i].component == after_wcc[i].component
+        assert before_wcc[i].size == after_wcc[i].size
+    }
+}

@@ -1,0 +1,723 @@
+// Two-Tier Semantic Double-CSR with O(1) identity resolution and dynamic delta overlay.
+
+pub const INVALID_U32: u32 = 0xFFFF_FFFFu32
+pub const DIR_OUT: u32 = 0u32
+pub const DIR_IN: u32 = 1u32
+pub const DIR_BOTH: u32 = 2u32
+
+pub const STATUS_OK: i32 = 0i32
+pub const STATUS_INVALID_HANDLE: i32 = 1i32
+pub const STATUS_INVALID_ARG: i32 = 2i32
+pub const STATUS_BUFFER_TOO_SMALL: i32 = 3i32
+pub const STATUS_NO_CONVERGENCE: i32 = 4i32
+pub const STATUS_OSCILLATING: i32 = 5i32
+pub const STATUS_SEARCH_LIMIT: i32 = 6i32
+pub const STATUS_INVALID_SNAPSHOT: i32 = 7i32
+pub const STATUS_NOT_FOUND: i32 = 8i32
+
+pub const DEFAULT_COMPACT_THRESHOLD: u32 = 4096u32
+
+@derive(Copy)
+pub struct DeltaEdge {
+    pub target: u32
+    pub edge_id: u32
+    pub kind: u16
+    pub weight: f32
+}
+
+pub struct SemanticCsr {
+    pub revision: u64
+    pub node_count: u32
+    pub base_edge_count: u32
+    pub total_edge_slots: u32
+    pub delta_edge_count: u32
+    pub compact_threshold: u32
+
+    // Dense vertex tables indexed by 0..node_count
+    pub node_kinds: Vec<u16>
+    pub canonical_node: Vec<u32>
+    pub vertex_rank: Vec<u32>
+    pub alive_words: Vec<u64>
+
+    // Identity class linked lists for O(class_size) iteration
+    pub class_head: Vec<u32>
+    pub class_next: Vec<u32>
+
+    // Packed base forward CSR (sorted by (kind, target) per vertex)
+    pub fwd_offsets: Vec<u32>
+    pub fwd_targets: Vec<u32>
+    pub fwd_edge_ids: Vec<u32>
+    pub fwd_kinds: Vec<u16>
+    pub fwd_weights: Vec<f32>
+
+    // Packed base reverse CSR (sorted by (kind, target) per vertex)
+    pub rev_offsets: Vec<u32>
+    pub rev_targets: Vec<u32>
+    pub rev_edge_ids: Vec<u32>
+    pub rev_kinds: Vec<u16>
+    pub rev_weights: Vec<f32>
+
+    // Per-edge metadata indexed by 0..total_edge_slots
+    pub edge_rank: Vec<u32>
+    pub tombstoned_edges: Vec<u64>
+
+    // Dynamic delta overlay for O(1) amortized OLTP mutations
+    pub delta_fwd: Vec<Vec<DeltaEdge>>
+    pub delta_rev: Vec<Vec<DeltaEdge>>
+}
+
+pub fn word_count_for(bits: u32) -> u64 {
+    if bits == 0u32 {
+        return 0u64
+    }
+    ((bits.to_u64() - 1u64) / 64u64) + 1u64
+}
+
+pub fn kind_matches_mask(kind: u16, mask: u64) -> bool {
+    if kind >= 64u16 {
+        return false
+    }
+    ((mask >> kind.to_u64()) & 1u64) != 0u64
+}
+
+pub fn csr_empty() -> SemanticCsr {
+    SemanticCsr {
+        revision: 0u64,
+        node_count: 0u32,
+        base_edge_count: 0u32,
+        total_edge_slots: 0u32,
+        delta_edge_count: 0u32,
+        compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+        node_kinds: [],
+        canonical_node: [],
+        vertex_rank: [],
+        alive_words: [],
+        class_head: [],
+        class_next: [],
+        fwd_offsets: [0u32],
+        fwd_targets: [],
+        fwd_edge_ids: [],
+        fwd_kinds: [],
+        fwd_weights: [],
+        rev_offsets: [0u32],
+        rev_targets: [],
+        rev_edge_ids: [],
+        rev_kinds: [],
+        rev_weights: [],
+        edge_rank: [],
+        tombstoned_edges: [],
+        delta_fwd: [],
+        delta_rev: [],
+    }
+}
+
+pub fn is_node_alive(g: SemanticCsr, u: u32) -> bool {
+    if u >= g.node_count {
+        return false
+    }
+    let word_idx = (u / 64u32).to_u64()
+    if word_idx >= g.alive_words.len() {
+        return false
+    }
+    let bit = (u % 64u32).to_u64()
+    ((g.alive_words[word_idx] >> bit) & 1u64) != 0u64
+}
+
+pub fn set_node_alive(mut g: SemanticCsr, u: u32, alive: bool) {
+    if u >= g.node_count {
+        return
+    }
+    let word_idx = (u / 64u32).to_u64()
+    if g.alive_words.len() <= word_idx {
+        g.alive_words.reserve(word_idx + 1u64 - g.alive_words.len())
+        while g.alive_words.len() <= word_idx {
+            g.alive_words.push(0u64)
+        }
+    }
+    let bit = 1u64 << (u % 64u32).to_u64()
+    if alive {
+        g.alive_words[word_idx] = g.alive_words[word_idx] | bit
+    } else {
+        g.alive_words[word_idx] = g.alive_words[word_idx] & (bit ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    }
+}
+
+pub fn is_edge_tombstoned(g: SemanticCsr, eid: u32) -> bool {
+    if eid >= g.total_edge_slots {
+        return true
+    }
+    let word_idx = (eid / 64u32).to_u64()
+    if word_idx >= g.tombstoned_edges.len() {
+        return false
+    }
+    let bit = (eid % 64u32).to_u64()
+    ((g.tombstoned_edges[word_idx] >> bit) & 1u64) != 0u64
+}
+
+pub fn tombstone_edge(mut g: SemanticCsr, eid: u32) {
+    if eid >= g.total_edge_slots {
+        return
+    }
+    let word_idx = (eid / 64u32).to_u64()
+    if g.tombstoned_edges.len() <= word_idx {
+        g.tombstoned_edges.reserve(word_idx + 1u64 - g.tombstoned_edges.len())
+        while g.tombstoned_edges.len() <= word_idx {
+            g.tombstoned_edges.push(0u64)
+        }
+    }
+    let bit = 1u64 << (eid % 64u32).to_u64()
+    g.tombstoned_edges[word_idx] = g.tombstoned_edges[word_idx] | bit
+}
+
+pub fn canonical_of(g: SemanticCsr, u: u32, resolve_identity: bool) -> u32 {
+    if u >= g.node_count {
+        return INVALID_U32
+    }
+    if !resolve_identity {
+        return u
+    }
+    let c = g.canonical_node[u.to_u64()]
+    if c >= g.node_count {
+        return u
+    }
+    c
+}
+
+pub fn rebuild_class_lists(mut g: SemanticCsr) {
+    let n = g.node_count.to_u64()
+    g.class_head = Vec.filled<u32>(n, INVALID_U32)
+    g.class_next = Vec.filled<u32>(n, INVALID_U32)
+    // Walk backward so class lists iterate in ascending vertex index order
+    let mut_i = n
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        let u = mut_i.to_u32()
+        let raw_c = g.canonical_node[mut_i]
+        let c = if raw_c < g.node_count { raw_c } else { u }
+        g.canonical_node[mut_i] = c
+        let c_idx = c.to_u64()
+        g.class_next[mut_i] = g.class_head[c_idx]
+        g.class_head[c_idx] = u
+    }
+}
+
+priv fn sort_csr_segment(
+    mut targets: Vec<u32>,
+    mut edge_ids: Vec<u32>,
+    mut kinds: Vec<u16>,
+    mut weights: Vec<f32>,
+    start: u64,
+    end: u64
+) {
+    // Shell sort per vertex adjacency slice by (kind, target, edge_id).
+    let len = end - start
+    if len <= 1u64 {
+        return
+    }
+    let gap: u64 = 1u64
+    while gap < len / 3u64 {
+        gap = gap * 3u64 + 1u64
+    }
+    while gap >= 1u64 {
+        let i = start + gap
+        while i < end {
+            let kt = targets[i]
+            let ke = edge_ids[i]
+            let kk = kinds[i]
+            let kw = weights[i]
+            let j = i
+            while j >= start + gap {
+                let prev = j - gap
+                let pk = kinds[prev]
+                let pt = targets[prev]
+                let pe = edge_ids[prev]
+                let swap_needed = if pk != kk {
+                    pk > kk
+                } else if pt != kt {
+                    pt > kt
+                } else {
+                    pe > ke
+                }
+                if !swap_needed {
+                    break
+                }
+                targets[j] = pt
+                edge_ids[j] = pe
+                kinds[j] = pk
+                weights[j] = weights[prev]
+                j -= gap
+            }
+            targets[j] = kt
+            edge_ids[j] = ke
+            kinds[j] = kk
+            weights[j] = kw
+            i += 1u64
+        }
+        gap = gap / 3u64
+    }
+}
+
+pub fn csr_build(
+    revision: u64,
+    node_kinds_in: [u16],
+    canonical_in: [u32],
+    vertex_rank_in: [u32],
+    alive_words_in: [u64],
+    edge_froms: [u32],
+    edge_tos: [u32],
+    edge_kinds_in: [u16],
+    edge_weights_in: [f32],
+    edge_ranks_in: [u32]
+) -> Option<SemanticCsr> {
+    let n_u64 = node_kinds_in.len()
+    if n_u64 > 0x7FFF_FFFFu64 {
+        return .None
+    }
+    if canonical_in.len() != n_u64 || vertex_rank_in.len() != n_u64 {
+        return .None
+    }
+    let m_u64 = edge_froms.len()
+    if edge_tos.len() != m_u64 || edge_kinds_in.len() != m_u64 || edge_weights_in.len() != m_u64 || edge_ranks_in.len() != m_u64 {
+        return .None
+    }
+    if m_u64 > 0x7FFF_FFFFu64 {
+        return .None
+    }
+    let n = n_u64.to_u32()
+    let m = m_u64.to_u32()
+    let need_words = word_count_for(n)
+    if alive_words_in.len() < need_words {
+        return .None
+    }
+
+    // Validate all edge endpoints before indexing
+    for e in 0u64..m_u64 {
+        if edge_froms[e] >= n || edge_tos[e] >= n {
+            return .None
+        }
+    }
+
+    let fwd_counts = Vec.filled<u32>(n_u64, 0u32)
+    let rev_counts = Vec.filled<u32>(n_u64, 0u32)
+    for e in 0u64..m_u64 {
+        let u = edge_froms[e].to_u64()
+        let v = edge_tos[e].to_u64()
+        fwd_counts[u] = fwd_counts[u] + 1u32
+        rev_counts[v] = rev_counts[v] + 1u32
+    }
+
+    let fwd_offsets = Vec.filled<u32>(n_u64 + 1u64, 0u32)
+    let rev_offsets = Vec.filled<u32>(n_u64 + 1u64, 0u32)
+    let acc_f: u32 = 0u32
+    let acc_r: u32 = 0u32
+    for u in 0u64..n_u64 {
+        fwd_offsets[u] = acc_f
+        rev_offsets[u] = acc_r
+        acc_f += fwd_counts[u]
+        acc_r += rev_counts[u]
+    }
+    fwd_offsets[n_u64] = acc_f
+    rev_offsets[n_u64] = acc_r
+
+    let fwd_cursor = fwd_offsets.clone()
+    let rev_cursor = rev_offsets.clone()
+
+    let fwd_targets = Vec.filled<u32>(m_u64, 0u32)
+    let fwd_edge_ids = Vec.filled<u32>(m_u64, 0u32)
+    let fwd_kinds = Vec.filled<u16>(m_u64, 0u16)
+    let fwd_weights = Vec.filled<f32>(m_u64, 0.0f32)
+
+    let rev_targets = Vec.filled<u32>(m_u64, 0u32)
+    let rev_edge_ids = Vec.filled<u32>(m_u64, 0u32)
+    let rev_kinds = Vec.filled<u16>(m_u64, 0u16)
+    let rev_weights = Vec.filled<f32>(m_u64, 0.0f32)
+
+    for e in 0u64..m_u64 {
+        let u = edge_froms[e]
+        let v = edge_tos[e]
+        let k = edge_kinds_in[e]
+        let w = edge_weights_in[e]
+        let eid = e.to_u32()
+
+        let fp = fwd_cursor[u.to_u64()].to_u64()
+        fwd_cursor[u.to_u64()] = fwd_cursor[u.to_u64()] + 1u32
+        fwd_targets[fp] = v
+        fwd_edge_ids[fp] = eid
+        fwd_kinds[fp] = k
+        fwd_weights[fp] = w
+
+        let rp = rev_cursor[v.to_u64()].to_u64()
+        rev_cursor[v.to_u64()] = rev_cursor[v.to_u64()] + 1u32
+        rev_targets[rp] = u
+        rev_edge_ids[rp] = eid
+        rev_kinds[rp] = k
+        rev_weights[rp] = w
+    }
+
+    // Sort each vertex segment by (kind, target, edge_id)
+    for u in 0u64..n_u64 {
+        let fs = fwd_offsets[u].to_u64()
+        let fe = fwd_offsets[u + 1u64].to_u64()
+        sort_csr_segment(mut fwd_targets, mut fwd_edge_ids, mut fwd_kinds, mut fwd_weights, fs, fe)
+
+        let rs = rev_offsets[u].to_u64()
+        let re = rev_offsets[u + 1u64].to_u64()
+        sort_csr_segment(mut rev_targets, mut rev_edge_ids, mut rev_kinds, mut rev_weights, rs, re)
+    }
+
+    let delta_fwd: Vec<Vec<DeltaEdge>> = Vec.with_capacity<Vec<DeltaEdge>>(n_u64)
+    let delta_rev: Vec<Vec<DeltaEdge>> = Vec.with_capacity<Vec<DeltaEdge>>(n_u64)
+    for _ in 0u64..n_u64 {
+        delta_fwd.push([])
+        delta_rev.push([])
+    }
+
+    let alive_copy: Vec<u64> = Vec.with_capacity<u64>(need_words)
+    for wi in 0u64..need_words {
+        alive_copy.push(alive_words_in[wi])
+    }
+
+    let edge_words = word_count_for(m)
+    let g = SemanticCsr {
+        revision: revision,
+        node_count: n,
+        base_edge_count: m,
+        total_edge_slots: m,
+        delta_edge_count: 0u32,
+        compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+        node_kinds: node_kinds_in.to_vec(),
+        canonical_node: canonical_in.to_vec(),
+        vertex_rank: vertex_rank_in.to_vec(),
+        alive_words: alive_copy,
+        class_head: [],
+        class_next: [],
+        fwd_offsets: fwd_offsets,
+        fwd_targets: fwd_targets,
+        fwd_edge_ids: fwd_edge_ids,
+        fwd_kinds: fwd_kinds,
+        fwd_weights: fwd_weights,
+        rev_offsets: rev_offsets,
+        rev_targets: rev_targets,
+        rev_edge_ids: rev_edge_ids,
+        rev_kinds: rev_kinds,
+        rev_weights: rev_weights,
+        edge_rank: edge_ranks_in.to_vec(),
+        tombstoned_edges: Vec.filled<u64>(edge_words, 0u64),
+        delta_fwd: delta_fwd,
+        delta_rev: delta_rev,
+    }
+    rebuild_class_lists(mut g)
+    .Some(g)
+}
+
+pub fn upsert_vertex(
+    mut g: SemanticCsr,
+    u: u32,
+    kind: u16,
+    canonical: u32,
+    rank: u32,
+    alive: bool
+) {
+    while g.node_count <= u {
+        let idx = g.node_count
+        g.node_kinds.push(0u16)
+        g.canonical_node.push(idx)
+        g.vertex_rank.push(idx)
+        let last_fwd = g.fwd_offsets[g.fwd_offsets.len() - 1u64]
+        let last_rev = g.rev_offsets[g.rev_offsets.len() - 1u64]
+        g.fwd_offsets.push(last_fwd)
+        g.rev_offsets.push(last_rev)
+        g.delta_fwd.push([])
+        g.delta_rev.push([])
+        g.node_count += 1u32
+    }
+    let idx_u64 = u.to_u64()
+    g.node_kinds[idx_u64] = kind
+    g.canonical_node[idx_u64] = if canonical < g.node_count { canonical } else { u }
+    g.vertex_rank[idx_u64] = rank
+    set_node_alive(mut g, u, alive)
+}
+
+pub fn add_delta_edge(
+    mut g: SemanticCsr,
+    from: u32,
+    to: u32,
+    kind: u16,
+    weight: f32,
+    rank: u32
+) -> Option<u32> {
+    if from >= g.node_count || to >= g.node_count {
+        return .None
+    }
+    let eid = g.total_edge_slots
+    g.total_edge_slots += 1u32
+    g.edge_rank.push(rank)
+    let need_words = word_count_for(g.total_edge_slots)
+    if g.tombstoned_edges.len() < need_words {
+        g.tombstoned_edges.reserve(need_words - g.tombstoned_edges.len())
+        while g.tombstoned_edges.len() < need_words {
+            g.tombstoned_edges.push(0u64)
+        }
+    }
+    g.delta_fwd[from.to_u64()].push(DeltaEdge { target: to, edge_id: eid, kind: kind, weight: weight })
+    g.delta_rev[to.to_u64()].push(DeltaEdge { target: from, edge_id: eid, kind: kind, weight: weight })
+    g.delta_edge_count += 1u32
+    .Some(eid)
+}
+
+// Merges Base + Delta minus tombstoned edges into a fresh packed Double-CSR while
+// preserving original edge_id values (wait: compaction keeps edge_ids dense in 0..total_edge_slots
+// or preserves original edge_ids so TS edge_id -> weight mapping stays stable!).
+// Preserving original edge_ids in fwd_edge_ids/rev_edge_ids means compaction NEVER invalidates
+// external edge_id tables or edge_rank arrays!
+pub fn csr_compact(mut g: SemanticCsr) {
+    let n_u64 = g.node_count.to_u64()
+    if n_u64 == 0u64 {
+        g.delta_edge_count = 0u32
+        return
+    }
+
+    let fwd_counts = Vec.filled<u32>(n_u64, 0u32)
+    let rev_counts = Vec.filled<u32>(n_u64, 0u32)
+
+    for u in 0u64..n_u64 {
+        let fs = g.fwd_offsets[u].to_u64()
+        let fe = g.fwd_offsets[u + 1u64].to_u64()
+        for p in fs..fe {
+            let eid = g.fwd_edge_ids[p]
+            if !is_edge_tombstoned(g, eid) {
+                let v = g.fwd_targets[p].to_u64()
+                fwd_counts[u] = fwd_counts[u] + 1u32
+                rev_counts[v] = rev_counts[v] + 1u32
+            }
+        }
+        let d_len = g.delta_fwd[u].len()
+        for di in 0u64..d_len {
+            let de = g.delta_fwd[u][di]
+            if !is_edge_tombstoned(g, de.edge_id) {
+                let v = de.target.to_u64()
+                fwd_counts[u] = fwd_counts[u] + 1u32
+                rev_counts[v] = rev_counts[v] + 1u32
+            }
+        }
+    }
+
+    let new_fwd_offsets = Vec.filled<u32>(n_u64 + 1u64, 0u32)
+    let new_rev_offsets = Vec.filled<u32>(n_u64 + 1u64, 0u32)
+    let acc_f: u32 = 0u32
+    let acc_r: u32 = 0u32
+    for u in 0u64..n_u64 {
+        new_fwd_offsets[u] = acc_f
+        new_rev_offsets[u] = acc_r
+        acc_f += fwd_counts[u]
+        acc_r += rev_counts[u]
+    }
+    new_fwd_offsets[n_u64] = acc_f
+    new_rev_offsets[n_u64] = acc_r
+
+    let m_u64 = acc_f.to_u64()
+    let fwd_cursor = new_fwd_offsets.clone()
+    let rev_cursor = new_rev_offsets.clone()
+
+    let new_fwd_targets = Vec.filled<u32>(m_u64, 0u32)
+    let new_fwd_edge_ids = Vec.filled<u32>(m_u64, 0u32)
+    let new_fwd_kinds = Vec.filled<u16>(m_u64, 0u16)
+    let new_fwd_weights = Vec.filled<f32>(m_u64, 0.0f32)
+
+    let new_rev_targets = Vec.filled<u32>(m_u64, 0u32)
+    let new_rev_edge_ids = Vec.filled<u32>(m_u64, 0u32)
+    let new_rev_kinds = Vec.filled<u16>(m_u64, 0u16)
+    let new_rev_weights = Vec.filled<f32>(m_u64, 0.0f32)
+
+    for u in 0u64..n_u64 {
+        let u32_id = u.to_u32()
+        let fs = g.fwd_offsets[u].to_u64()
+        let fe = g.fwd_offsets[u + 1u64].to_u64()
+        for p in fs..fe {
+            let eid = g.fwd_edge_ids[p]
+            if !is_edge_tombstoned(g, eid) {
+                let v = g.fwd_targets[p]
+                let k = g.fwd_kinds[p]
+                let w = g.fwd_weights[p]
+                let fp = fwd_cursor[u].to_u64()
+                fwd_cursor[u] = fwd_cursor[u] + 1u32
+                new_fwd_targets[fp] = v
+                new_fwd_edge_ids[fp] = eid
+                new_fwd_kinds[fp] = k
+                new_fwd_weights[fp] = w
+
+                let rp = rev_cursor[v.to_u64()].to_u64()
+                rev_cursor[v.to_u64()] = rev_cursor[v.to_u64()] + 1u32
+                new_rev_targets[rp] = u32_id
+                new_rev_edge_ids[rp] = eid
+                new_rev_kinds[rp] = k
+                new_rev_weights[rp] = w
+            }
+        }
+        let d_len = g.delta_fwd[u].len()
+        for di in 0u64..d_len {
+            let de = g.delta_fwd[u][di]
+            if !is_edge_tombstoned(g, de.edge_id) {
+                let v = de.target
+                let fp = fwd_cursor[u].to_u64()
+                fwd_cursor[u] = fwd_cursor[u] + 1u32
+                new_fwd_targets[fp] = v
+                new_fwd_edge_ids[fp] = de.edge_id
+                new_fwd_kinds[fp] = de.kind
+                new_fwd_weights[fp] = de.weight
+
+                let rp = rev_cursor[v.to_u64()].to_u64()
+                rev_cursor[v.to_u64()] = rev_cursor[v.to_u64()] + 1u32
+                new_rev_targets[rp] = u32_id
+                new_rev_edge_ids[rp] = de.edge_id
+                new_rev_kinds[rp] = de.kind
+                new_rev_weights[rp] = de.weight
+            }
+        }
+    }
+
+    for u in 0u64..n_u64 {
+        let fs = new_fwd_offsets[u].to_u64()
+        let fe = new_fwd_offsets[u + 1u64].to_u64()
+        sort_csr_segment(mut new_fwd_targets, mut new_fwd_edge_ids, mut new_fwd_kinds, mut new_fwd_weights, fs, fe)
+
+        let rs = new_rev_offsets[u].to_u64()
+        let re = new_rev_offsets[u + 1u64].to_u64()
+        sort_csr_segment(mut new_rev_targets, mut new_rev_edge_ids, mut new_rev_kinds, mut new_rev_weights, rs, re)
+    }
+
+    g.base_edge_count = acc_f
+    g.delta_edge_count = 0u32
+    g.fwd_offsets = new_fwd_offsets
+    g.fwd_targets = new_fwd_targets
+    g.fwd_edge_ids = new_fwd_edge_ids
+    g.fwd_kinds = new_fwd_kinds
+    g.fwd_weights = new_fwd_weights
+    g.rev_offsets = new_rev_offsets
+    g.rev_targets = new_rev_targets
+    g.rev_edge_ids = new_rev_edge_ids
+    g.rev_kinds = new_rev_kinds
+    g.rev_weights = new_rev_weights
+    for u in 0u64..n_u64 {
+        g.delta_fwd[u].clear()
+        g.delta_rev[u].clear()
+    }
+    rebuild_class_lists(mut g)
+}
+
+// Computes active vertex scope (1 byte per vertex):
+// - resolve_identity == false: alive vertices whose kind matches node_kind_mask.
+// - resolve_identity == true: canonical representatives with at least one alive member matching node_kind_mask.
+pub fn compute_active_scope(g: SemanticCsr, node_kind_mask: u64, resolve_identity: bool) -> Vec<u8> {
+    let n = g.node_count.to_u64()
+    let scope = Vec.filled<u8>(n, 0u8)
+    for u in 0u64..n {
+        let u32_id = u.to_u32()
+        if !is_node_alive(g, u32_id) {
+            continue
+        }
+        if !kind_matches_mask(g.node_kinds[u], node_kind_mask) {
+            continue
+        }
+        let rep = canonical_of(g, u32_id, resolve_identity)
+        if rep < g.node_count {
+            scope[rep.to_u64()] = 1u8
+        }
+    }
+    scope
+}
+
+// Invokes `visit(target_canonical, edge_id, weight)` for every active incident edge of
+// vertex/class `u` matching `fwd_mask` (physical out) and `inv_mask` (physical in).
+pub fn for_each_semantic_edge(
+    g: SemanticCsr,
+    u: u32,
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: bool,
+    visit: (u32, u32, f32, bool) -> ()
+) {
+    if u >= g.node_count {
+        return
+    }
+    let member = if resolve_identity { g.class_head[u.to_u64()] } else { u }
+    while member != INVALID_U32 {
+        if is_node_alive(g, member) {
+            let m_idx = member.to_u64()
+            if fwd_mask != 0u64 {
+                let fs = g.fwd_offsets[m_idx].to_u64()
+                let fe = g.fwd_offsets[m_idx + 1u64].to_u64()
+                for p in fs..fe {
+                    let k = g.fwd_kinds[p]
+                    if !kind_matches_mask(k, fwd_mask) {
+                        continue
+                    }
+                    let eid = g.fwd_edge_ids[p]
+                    if is_edge_tombstoned(g, eid) {
+                        continue
+                    }
+                    let raw_t = g.fwd_targets[p]
+                    if !is_node_alive(g, raw_t) {
+                        continue
+                    }
+                    let t = canonical_of(g, raw_t, resolve_identity)
+                    visit(t, eid, g.fwd_weights[p], false)
+                }
+                let df_len = g.delta_fwd[m_idx].len()
+                for di in 0u64..df_len {
+                    let de = g.delta_fwd[m_idx][di]
+                    if !kind_matches_mask(de.kind, fwd_mask) {
+                        continue
+                    }
+                    if is_edge_tombstoned(g, de.edge_id) {
+                        continue
+                    }
+                    if !is_node_alive(g, de.target) {
+                        continue
+                    }
+                    let t = canonical_of(g, de.target, resolve_identity)
+                    visit(t, de.edge_id, de.weight, false)
+                }
+            }
+            if inv_mask != 0u64 {
+                let rs = g.rev_offsets[m_idx].to_u64()
+                let re = g.rev_offsets[m_idx + 1u64].to_u64()
+                for p in rs..re {
+                    let k = g.rev_kinds[p]
+                    if !kind_matches_mask(k, inv_mask) {
+                        continue
+                    }
+                    let eid = g.rev_edge_ids[p]
+                    if is_edge_tombstoned(g, eid) {
+                        continue
+                    }
+                    let raw_t = g.rev_targets[p]
+                    if !is_node_alive(g, raw_t) {
+                        continue
+                    }
+                    let t = canonical_of(g, raw_t, resolve_identity)
+                    visit(t, eid, g.rev_weights[p], true)
+                }
+                let dr_len = g.delta_rev[m_idx].len()
+                for di in 0u64..dr_len {
+                    let de = g.delta_rev[m_idx][di]
+                    if !kind_matches_mask(de.kind, inv_mask) {
+                        continue
+                    }
+                    if is_edge_tombstoned(g, de.edge_id) {
+                        continue
+                    }
+                    if !is_node_alive(g, de.target) {
+                        continue
+                    }
+                    let t = canonical_of(g, de.target, resolve_identity)
+                    visit(t, de.edge_id, de.weight, true)
+                }
+            }
+        }
+        if !resolve_identity {
+            break
+        }
+        member = g.class_next[member.to_u64()]
+    }
+}

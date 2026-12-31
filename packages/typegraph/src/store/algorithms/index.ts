@@ -11,6 +11,7 @@ import { getDialect } from "../../query/dialect";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { isObjectRecord } from "../../utils/object";
 import { assertNoRecordedCoordinate } from "../recorded-coordinate-guard";
+import type { GraphAlgorithmAccelerator } from "./accelerator";
 import { type AlgorithmContext, resolveNodeEndpoint } from "./context";
 import { executeDegree } from "./degree";
 import { executeFindCycles } from "./find-cycles";
@@ -297,6 +298,7 @@ export type CreateGraphAlgorithmsParams = Readonly<{
   recordedReadBinding: RecordedReadBinding | undefined;
   defaultTemporalMode: TemporalMode;
   allowRecordedAsOf?: boolean;
+  accelerator?: GraphAlgorithmAccelerator | undefined;
 }>;
 
 function assertRecordedAsOfInternalOnly(
@@ -318,6 +320,8 @@ export function createGraphAlgorithms<G extends GraphDef>(
   params: CreateGraphAlgorithmsParams,
 ): ResolvedInternalGraphAlgorithms<G> {
   const allowRecordedAsOf = params.allowRecordedAsOf === true;
+  const accelerator = params.accelerator as
+    GraphAlgorithmAccelerator<G> | undefined;
   const ctx: AlgorithmContext = {
     graphId: params.graphId,
     graph: params.graph,
@@ -336,6 +340,14 @@ export function createGraphAlgorithms<G extends GraphDef>(
         "shortestPath",
         allowRecordedAsOf,
       );
+      const accel = accelerator?.shortestPath;
+      if (accel !== undefined) {
+        return (async () => {
+          const outcome = await accel(ctx, from, to, options);
+          if (outcome.handled) return outcome.value;
+          return await executeShortestPath(ctx, from, to, options);
+        })();
+      }
       return executeShortestPath(ctx, from, to, options);
     },
     weightedShortestPath(from, to, options) {
@@ -344,6 +356,14 @@ export function createGraphAlgorithms<G extends GraphDef>(
         "weightedShortestPath",
         allowRecordedAsOf,
       );
+      const accel = accelerator?.weightedShortestPath;
+      if (accel !== undefined) {
+        return (async () => {
+          const outcome = await accel(ctx, from, to, options);
+          if (outcome.handled) return outcome.value;
+          return await executeWeightedShortestPath(ctx, from, to, options);
+        })();
+      }
       return executeWeightedShortestPath(ctx, from, to, options);
     },
     async widestPathScores(source: unknown, options) {
@@ -370,27 +390,66 @@ export function createGraphAlgorithms<G extends GraphDef>(
           "widestPathScores requires an array of edge kinds.",
         );
       }
+      const normalizedOptions = { ...request, edges: [...request.edges] };
+      if (accelerator?.widestPathScores !== undefined) {
+        const outcome = await accelerator.widestPathScores(
+          ctx,
+          { kind, id },
+          normalizedOptions,
+        );
+        if (outcome.handled) return outcome.value;
+      }
       // Keep validation, the weight audit and every relaxation round on the same inputs.
-      return executeWidestPathScores(ctx, endpoint, {
-        ...request,
-        edges: [...request.edges],
-      });
+      return await executeWidestPathScores(ctx, endpoint, normalizedOptions);
     },
     reachable(from, options) {
       assertRecordedAsOfInternalOnly(options, "reachable", allowRecordedAsOf);
+      const accel = accelerator?.reachable;
+      if (accel !== undefined) {
+        return (async () => {
+          const outcome = await accel(ctx, from, options);
+          if (outcome.handled) return outcome.value;
+          return await executeReachable(ctx, from, options);
+        })();
+      }
       return executeReachable(ctx, from, options);
     },
     canReach(from, to, options) {
       assertRecordedAsOfInternalOnly(options, "canReach", allowRecordedAsOf);
+      const accel = accelerator?.canReach;
+      if (accel !== undefined) {
+        return (async () => {
+          const outcome = await accel(ctx, from, to, options);
+          if (outcome.handled) return outcome.value;
+          return await executeCanReach(ctx, from, to, options);
+        })();
+      }
       return executeCanReach(ctx, from, to, options);
     },
     neighbors(node, options) {
       assertRecordedAsOfInternalOnly(options, "neighbors", allowRecordedAsOf);
+      const accel = accelerator?.neighbors;
+      if (accel !== undefined) {
+        return (async () => {
+          const outcome = await accel(ctx, node, options);
+          if (outcome.handled) return outcome.value;
+          return await executeNeighbors(ctx, node, options);
+        })();
+      }
       return executeNeighbors(ctx, node, options);
     },
     degree(node, options) {
       assertRecordedAsOfInternalOnly(options, "degree", allowRecordedAsOf);
-      return executeDegree(ctx, node, options ?? {});
+      const normalizedOptions = options ?? {};
+      const accel = accelerator?.degree;
+      if (accel !== undefined) {
+        return (async () => {
+          const outcome = await accel(ctx, node, normalizedOptions);
+          if (outcome.handled) return outcome.value;
+          return await executeDegree(ctx, node, normalizedOptions);
+        })();
+      }
+      return executeDegree(ctx, node, normalizedOptions);
     },
     labelPropagation(options) {
       assertRecordedAsOfInternalOnly(
@@ -398,6 +457,14 @@ export function createGraphAlgorithms<G extends GraphDef>(
         "labelPropagation",
         allowRecordedAsOf,
       );
+      const accel = accelerator?.labelPropagation;
+      if (accel !== undefined) {
+        return (async () => {
+          const outcome = await accel(ctx, options);
+          if (outcome.handled) return outcome.value;
+          return await executeLabelPropagation(ctx, options);
+        })();
+      }
       return executeLabelPropagation(ctx, options);
     },
     weaklyConnectedComponents(options) {
@@ -406,6 +473,14 @@ export function createGraphAlgorithms<G extends GraphDef>(
         "weaklyConnectedComponents",
         allowRecordedAsOf,
       );
+      const accel = accelerator?.weaklyConnectedComponents;
+      if (accel !== undefined) {
+        return (async () => {
+          const outcome = await accel(ctx, options);
+          if (outcome.handled) return outcome.value;
+          return await executeWeaklyConnectedComponents(ctx, options);
+        })();
+      }
       return executeWeaklyConnectedComponents(ctx, options);
     },
     stronglyConnectedComponents(options) {
@@ -414,14 +489,38 @@ export function createGraphAlgorithms<G extends GraphDef>(
         "stronglyConnectedComponents",
         allowRecordedAsOf,
       );
+      const accel = accelerator?.stronglyConnectedComponents;
+      if (accel !== undefined) {
+        return (async () => {
+          const outcome = await accel(ctx, options);
+          if (outcome.handled) return outcome.value;
+          return await executeStronglyConnectedComponents(ctx, options);
+        })();
+      }
       return executeStronglyConnectedComponents(ctx, options);
     },
     findCycles(options) {
       assertRecordedAsOfInternalOnly(options, "findCycles", allowRecordedAsOf);
+      const accel = accelerator?.findCycles;
+      if (accel !== undefined) {
+        return (async () => {
+          const outcome = await accel(ctx, options);
+          if (outcome.handled) return outcome.value;
+          return await executeFindCycles(ctx, options);
+        })();
+      }
       return executeFindCycles(ctx, options);
     },
     pageRank(options) {
       assertRecordedAsOfInternalOnly(options, "pageRank", allowRecordedAsOf);
+      const accel = accelerator?.pageRank;
+      if (accel !== undefined) {
+        return (async () => {
+          const outcome = await accel(ctx, options);
+          if (outcome.handled) return outcome.value;
+          return await executePageRank(ctx, options);
+        })();
+      }
       return executePageRank(ctx, options);
     },
     personalizedPageRank(options) {
@@ -430,11 +529,49 @@ export function createGraphAlgorithms<G extends GraphDef>(
         "personalizedPageRank",
         allowRecordedAsOf,
       );
+      const accel = accelerator?.personalizedPageRank;
+      if (accel !== undefined) {
+        return (async () => {
+          const outcome = await accel(ctx, options);
+          if (outcome.handled) return outcome.value;
+          return await executePersonalizedPageRank(ctx, options);
+        })();
+      }
       return executePersonalizedPageRank(ctx, options);
     },
   };
 }
 
+export {
+  type AcceleratableStore,
+  accelerateStoreAlgorithms,
+  type AcceleratorEdgeRow,
+  type AcceleratorGraphSnapshot,
+  type AcceleratorIdentityClosureRow,
+  type AcceleratorLiveFingerprint,
+  type AcceleratorNodeRow,
+  type AcceleratorOutcome,
+  type AcceleratorRevisionChange,
+  type AcceleratorRevisionDelta,
+  type GraphAlgorithmAccelerator,
+  readAcceleratorEdgesByKeys,
+  readAcceleratorGraphSnapshot,
+  readAcceleratorIdentityClosure,
+  readAcceleratorLiveFingerprint,
+  readAcceleratorNodesByKeys,
+  readAcceleratorRevisionDelta,
+  withGraphAccelerator,
+} from "./accelerator";
+export type { AlgorithmContext } from "./context";
+export {
+  assertSemanticOptionsSupported,
+  type OrientedEdgeKinds,
+  pickSemanticOptions,
+  resolveOrientedEdgeKinds,
+  resolveSemanticEdgeMembers,
+  resolveSemanticNodeKinds,
+  type SemanticEdgeMember,
+} from "./semantic";
 export type {
   AlgorithmCyclePolicy,
   BaseTraversalOptions,
@@ -468,6 +605,7 @@ export type {
   PersonalizedPageRankSeed,
   ReachableNode,
   ReachableOptions,
+  SemanticAlgorithmOptions,
   ShortestPathOptions,
   ShortestPathResult,
   StronglyConnectedComponentMembership,

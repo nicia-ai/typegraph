@@ -21,9 +21,15 @@ import {
   type IterativeGraphRunContext,
   type NodeIdentityKey,
   nodeIdentityKey,
+  type OrientedEdgeChunk,
+  orientedEdgeChunksFor,
   runIterativeGraphOperation,
   seedWorkingTableFromNodes,
 } from "./iterative-graph-operation";
+import {
+  assertSemanticOptionsSupported,
+  pickSemanticOptions,
+} from "./semantic";
 import type {
   InternalLabelPropagationOptions,
   LabelPropagationMembership,
@@ -67,6 +73,7 @@ export async function executeLabelPropagation<G extends GraphDef>(
   ctx: AlgorithmContext,
   options: InternalLabelPropagationOptions<G>,
 ): Promise<readonly LabelPropagationMembership[]> {
+  assertSemanticOptionsSupported(ctx, options, "labelPropagation");
   assertEdgeKinds(ctx, options.edges);
   assertNodeKindScope(ctx, options.nodeKinds);
   assertGraphAnalyticsSupported(ctx, "labelPropagation", {
@@ -86,6 +93,7 @@ export async function executeLabelPropagation<G extends GraphDef>(
     edges: options.edges,
     direction: "both",
     ...pickTemporalOptions(options),
+    ...pickSemanticOptions(options),
     ...(options.workingMemory === undefined ?
       {}
     : { workingMemory: options.workingMemory }),
@@ -226,8 +234,8 @@ async function initializeNeighborTable(
       PRIMARY KEY (target_kind, target_id, neighbor_kind, neighbor_id)
     )
   `);
-  for (const edgeKinds of context.operation.edgeKindChunks) {
-    await materializeChunkNeighbors(context, edgeKinds);
+  for (const edgeChunk of orientedEdgeChunksFor(context.operation, "both")) {
+    await materializeChunkNeighbors(context, edgeChunk);
   }
   const analyzeNeighbors =
     context.operation.ctx.dialect.analyzeTemporaryTable(neighborTable);
@@ -339,7 +347,7 @@ async function markActiveNeighbors(
  */
 async function materializeChunkNeighbors(
   context: IterativeGraphRunContext,
-  edgeKinds: readonly string[],
+  edgeChunk: OrientedEdgeChunk,
 ): Promise<void> {
   const { operation, workingTable, graphId, runId } = context;
   const expansion = compileWorkingTableEdgeExpansion(
@@ -350,7 +358,7 @@ async function materializeChunkNeighbors(
       AND w.run_id = ${runId}
     `,
     "both",
-    edgeKinds,
+    edgeChunk,
   );
   const neighborTable = neighborTableIdentifier(context);
   await context.executeTemporary(sql`

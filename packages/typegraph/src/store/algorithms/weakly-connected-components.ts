@@ -19,9 +19,15 @@ import {
   countWorkingTableRows,
   frontierIndexIdentifier,
   type IterativeGraphRunContext,
+  type OrientedEdgeChunk,
+  orientedEdgeChunksFor,
   runIterativeGraphOperation,
   seedWorkingTableFromNodes,
 } from "./iterative-graph-operation";
+import {
+  assertSemanticOptionsSupported,
+  pickSemanticOptions,
+} from "./semantic";
 import type {
   InternalWeaklyConnectedComponentsOptions,
   WeaklyConnectedComponentMembership,
@@ -47,6 +53,7 @@ export async function executeWeaklyConnectedComponents<G extends GraphDef>(
   ctx: AlgorithmContext,
   options: InternalWeaklyConnectedComponentsOptions<G>,
 ): Promise<readonly WeaklyConnectedComponentMembership[]> {
+  assertSemanticOptionsSupported(ctx, options, "weaklyConnectedComponents");
   assertEdgeKinds(ctx, options.edges);
   assertNodeKindScope(ctx, options.nodeKinds);
   assertGraphAnalyticsSupported(ctx, "weaklyConnectedComponents", {
@@ -66,6 +73,7 @@ export async function executeWeaklyConnectedComponents<G extends GraphDef>(
     edges: options.edges,
     direction: "both",
     ...pickTemporalOptions(options),
+    ...pickSemanticOptions(options),
     ...(options.workingMemory === undefined ?
       {}
     : { workingMemory: options.workingMemory }),
@@ -127,8 +135,8 @@ async function runLabelPropagationRound(
   state: IterationState,
   iteration: number,
 ): Promise<IterationState> {
-  for (const edgeKinds of context.operation.edgeKindChunks) {
-    await propagateChunkLabels(context, edgeKinds, iteration);
+  for (const edgeChunk of orientedEdgeChunksFor(context.operation, "both")) {
+    await propagateChunkLabels(context, edgeChunk, iteration);
   }
   const changedRows = await applyNextLabels(context, iteration);
   return {
@@ -149,7 +157,7 @@ async function runLabelPropagationRound(
  */
 async function propagateChunkLabels(
   context: IterativeGraphRunContext,
-  edgeKinds: readonly string[],
+  edgeChunk: OrientedEdgeChunk,
   iteration: number,
 ): Promise<void> {
   const { operation, workingTable, graphId, runId } = context;
@@ -162,7 +170,7 @@ async function propagateChunkLabels(
       AND w.improved_round = ${iteration - 1}
     `,
     "both",
-    edgeKinds,
+    edgeChunk,
     sql`w.label_id AS source_label_id, w.label_kind AS source_label_kind`,
   );
   const candidateId = operation.ctx.dialect.binaryText(sql`ranked.label_id`);

@@ -252,6 +252,37 @@ export type {
 } from "./store-analysis";
 export { StoreAnalysisCursorStaleError } from "./store-analysis";
 
+// Graph algorithm accelerator & semantic helpers
+export {
+  type AcceleratableStore,
+  accelerateStoreAlgorithms,
+  type AcceleratorEdgeRow,
+  type AcceleratorGraphSnapshot,
+  type AcceleratorIdentityClosureRow,
+  type AcceleratorLiveFingerprint,
+  type AcceleratorNodeRow,
+  type AcceleratorOutcome,
+  type AcceleratorRevisionChange,
+  type AcceleratorRevisionDelta,
+  type AlgorithmContext,
+  assertSemanticOptionsSupported,
+  type GraphAlgorithmAccelerator,
+  type OrientedEdgeKinds,
+  pickSemanticOptions,
+  readAcceleratorEdgesByKeys,
+  readAcceleratorGraphSnapshot,
+  readAcceleratorIdentityClosure,
+  readAcceleratorLiveFingerprint,
+  readAcceleratorNodesByKeys,
+  readAcceleratorRevisionDelta,
+  resolveOrientedEdgeKinds,
+  resolveSemanticEdgeMembers,
+  resolveSemanticNodeKinds,
+  type SemanticAlgorithmOptions,
+  type SemanticEdgeMember,
+  withGraphAccelerator,
+} from "./algorithms";
+
 // Fulltext rebuild
 export type {
   EvolvedTransactionOptions,

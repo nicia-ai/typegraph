@@ -32,6 +32,7 @@ import type {
   AlgorithmCyclePolicy,
   NodeIdentifier,
   PathNode,
+  SemanticAlgorithmOptions,
   TraversalDirection,
 } from "./types";
 
@@ -58,6 +59,7 @@ export type InternalTemporalOptions = Readonly<{
 }>;
 
 export type InternalTraversalOptions = InternalTemporalOptions &
+  SemanticAlgorithmOptions &
   Readonly<{
     edges: readonly string[];
     maxHops?: number;

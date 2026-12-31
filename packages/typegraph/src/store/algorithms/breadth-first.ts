@@ -21,6 +21,7 @@ import {
   type NodeIdentityKey,
   nodeIdentityKey,
   nodeIdentityKeyFromRow,
+  orientedEdgeChunksFor,
   reduceExpandedWorkingSet,
   runIterativeGraphOperation,
   smallestSharedNode,
@@ -265,18 +266,41 @@ async function seedWorkingSide(
 ): Promise<readonly PathNode[]> {
   const { operation, workingTable, graphId, runId } = context;
   const rows = await context.backend.execute<SeededRow>(
-    asCompiledControlRowsSql(sql`
-      INSERT INTO ${workingTable}
-        (graph_id, run_id, side, node_id, node_kind, depth,
-         predecessor_id, predecessor_kind)
-      SELECT ${graphId}, ${runId}, ${side}, n.id, n.kind, 0, NULL, NULL
-      FROM ${operation.schema.nodesTable} n
-      WHERE n.graph_id = ${graphId}
-        AND ${compileEndpointFilter(endpoint, sql`n.id`, sql`n.kind`)}
-        AND ${operation.nodeTemporalFilter}
-      ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
-      RETURNING node_id, node_kind
-    `),
+    asCompiledControlRowsSql(
+      operation.resolveIdentity ?
+        sql`
+          INSERT INTO ${workingTable}
+            (graph_id, run_id, side, node_id, node_kind, depth,
+             predecessor_id, predecessor_kind)
+          SELECT DISTINCT
+            ${graphId}, ${runId}, ${side},
+            COALESCE(c.class_id, n.id),
+            COALESCE(c.class_kind, n.kind),
+            0, NULL, NULL
+          FROM ${operation.schema.nodesTable} n
+          LEFT JOIN ${operation.schema.identityClosureTable} c
+            ON c.graph_id = ${graphId}
+            AND c.member_kind = n.kind
+            AND c.member_id = n.id
+          WHERE n.graph_id = ${graphId}
+            AND ${compileEndpointFilter(endpoint, sql`n.id`, sql`n.kind`)}
+            AND ${operation.nodeTemporalFilter}
+          ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
+          RETURNING node_id, node_kind
+        `
+      : sql`
+          INSERT INTO ${workingTable}
+            (graph_id, run_id, side, node_id, node_kind, depth,
+             predecessor_id, predecessor_kind)
+          SELECT ${graphId}, ${runId}, ${side}, n.id, n.kind, 0, NULL, NULL
+          FROM ${operation.schema.nodesTable} n
+          WHERE n.graph_id = ${graphId}
+            AND ${compileEndpointFilter(endpoint, sql`n.id`, sql`n.kind`)}
+            AND ${operation.nodeTemporalFilter}
+          ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
+          RETURNING node_id, node_kind
+        `,
+    ),
   );
   return rows.map((row) => ({ id: row.node_id, kind: row.node_kind }));
 }
@@ -306,7 +330,7 @@ async function expandWorkingTableRound(
   const targetId = dialect.binaryText(sql`expanded.target_id`);
   const sourceId = dialect.binaryText(sql`expanded.source_id`);
   const sourceKind = dialect.binaryText(sql`expanded.source_kind`);
-  for (const edgeKinds of context.operation.edgeKindChunks) {
+  for (const edgeChunk of orientedEdgeChunksFor(context.operation, direction)) {
     const sourceFilter = sql`
       w.graph_id = ${context.graphId}
       AND w.run_id = ${context.runId}
@@ -318,7 +342,7 @@ async function expandWorkingTableRound(
       context.workingTable,
       sourceFilter,
       direction,
-      edgeKinds,
+      edgeChunk,
     );
     const rows = await context.backend.execute<InsertedFrontierRow>(
       asCompiledControlRowsSql(sql`
@@ -421,7 +445,7 @@ async function expandReachableWorkingTableRound(
   direction: TraversalDirection,
 ): Promise<number> {
   let insertedCount = 0;
-  for (const edgeKinds of context.operation.edgeKindChunks) {
+  for (const edgeChunk of orientedEdgeChunksFor(context.operation, direction)) {
     const sourceFilter = sql`
       w.graph_id = ${context.graphId}
       AND w.run_id = ${context.runId}
@@ -433,10 +457,35 @@ async function expandReachableWorkingTableRound(
       context.workingTable,
       sourceFilter,
       direction,
-      edgeKinds,
+      edgeChunk,
     );
-    const rows = await context.backend.execute<InsertedRow>(
-      asCompiledControlRowsSql(sql`
+    const query =
+      context.operation.resolveIdentity ?
+        sql`
+          INSERT INTO ${context.workingTable}
+            (graph_id, run_id, side, node_id, node_kind, depth,
+             predecessor_id, predecessor_kind)
+          SELECT
+            ${context.graphId}, ${context.runId}, ${side},
+            candidates.target_id, candidates.target_kind, ${nextDepth},
+            NULL, NULL
+          FROM (
+            SELECT DISTINCT expanded.target_id, expanded.target_kind
+            FROM (${edgeExpansion}) expanded
+          ) candidates
+          WHERE NOT EXISTS (
+            SELECT 1
+            FROM ${context.workingTable} visited
+            WHERE visited.graph_id = ${context.graphId}
+              AND visited.run_id = ${context.runId}
+              AND visited.side = ${side}
+              AND visited.node_id = candidates.target_id
+              AND visited.node_kind = candidates.target_kind
+          )
+          ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
+          RETURNING node_id
+        `
+      : sql`
         INSERT INTO ${context.workingTable}
           (graph_id, run_id, side, node_id, node_kind, depth,
            predecessor_id, predecessor_kind)
@@ -464,7 +513,9 @@ async function expandReachableWorkingTableRound(
           )
         ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
         RETURNING node_id
-      `),
+      `;
+    const rows = await context.backend.execute<InsertedRow>(
+      asCompiledControlRowsSql(query),
     );
     insertedCount += rows.length;
   }
@@ -539,12 +590,22 @@ async function findShortestPathInline(
   options: InternalTraversalOptions,
 ): Promise<ShortestPathResult | undefined> {
   return withInlineIterativeGraphOperation(ctx, options, async (operation) => {
-    const visibleNodes = await fetchVisibleWorkingNodes(operation, [
-      source,
-      target,
-    ]);
-    const sources = visibleNodes.filter((node) => endpointNames(source, node));
-    const targets = visibleNodes.filter((node) => endpointNames(target, node));
+    let sources: readonly PathNode[];
+    let targets: readonly PathNode[];
+    if (operation.resolveIdentity) {
+      sources = await fetchVisibleWorkingNodes(operation, [source]);
+      targets =
+        source.id === target.id && source.kind === target.kind ?
+          sources
+        : await fetchVisibleWorkingNodes(operation, [target]);
+    } else {
+      const visibleNodes = await fetchVisibleWorkingNodes(operation, [
+        source,
+        target,
+      ]);
+      sources = visibleNodes.filter((node) => endpointNames(source, node));
+      targets = visibleNodes.filter((node) => endpointNames(target, node));
+    }
     if (sources.length === 0 || targets.length === 0) return;
     const shared = smallestSharedNode(sources, targets);
     if (shared !== undefined) return { nodes: [shared], depth: 0 };

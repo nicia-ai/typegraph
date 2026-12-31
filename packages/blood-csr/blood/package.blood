@@ -1,0 +1,7 @@
+Package {
+    name: "blood_csr"
+    version: "0.0.1"
+    ffi: Ffi {
+        symbols: ["csr_*"]
+    }
+}

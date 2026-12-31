@@ -1,0 +1,269 @@
+// SIMD128-accelerated sorted u32 intersection, triangle counting, and f64 vector ops.
+
+priv fn gallop_lower_bound(xs: [u32], start: u64, target: u32) -> u64 {
+    let n = xs.len()
+    if start >= n || xs[start] >= target {
+        return start
+    }
+    let step: u64 = 1u64
+    let lo = start
+    let hi = start + 1u64
+    while hi < n && xs[hi] < target {
+        lo = hi
+        step = step * 2u64
+        let next = start + step
+        hi = if next < n { next } else { n }
+    }
+    // Binary search in (lo, hi]
+    let left = lo + 1u64
+    let right = hi
+    while left < right {
+        let mid = left + (right - left) / 2u64
+        if xs[mid] < target {
+            left = mid + 1u64
+        } else {
+            right = mid
+        }
+    }
+    left
+}
+
+// SIMD128 4-wide sorted u32 intersection with automatic galloping for skewed sizes.
+pub fn intersect_sorted_u32(a: [u32], b: [u32]) -> Vec<u32> {
+    let la = a.len()
+    let lb = b.len()
+    if la == 0u64 || lb == 0u64 {
+        return []
+    }
+    // Ensure `short` is the shorter slice when galloping
+    if la * 8u64 < lb {
+        return gallop_intersect(a, b)
+    }
+    if lb * 8u64 < la {
+        return gallop_intersect(b, a)
+    }
+
+    let out: Vec<u32> = []
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+
+    // SIMD 4-wide block probing when at least 4 elements remain in `b`
+    while ia < la && ib + 4u64 <= lb {
+        let av = a[ia]
+        let b_max = b[ib + 3u64]
+        if av > b_max {
+            ib += 4u64
+            continue
+        }
+        let b_min = b[ib]
+        if av < b_min {
+            ia += 1u64
+            continue
+        }
+        let va = std.simd.u32x4.splat(av)
+        let vb = std.simd.u32x4.load_slice(b, ib)
+        let mask = std.simd.boolx4.bitmask(va == vb)
+        if mask != 0u32 {
+            out.push(av)
+        }
+        ia += 1u64
+    }
+
+    // Scalar tail
+    while ia < la && ib < lb {
+        let av = a[ia]
+        let bv = b[ib]
+        if av == bv {
+            out.push(av)
+            ia += 1u64
+            ib += 1u64
+        } else if av < bv {
+            ia += 1u64
+        } else {
+            ib += 1u64
+        }
+    }
+    out
+}
+
+priv fn gallop_intersect(short: [u32], long: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let pos: u64 = 0u64
+    let ls = short.len()
+    let ll = long.len()
+    for i in 0u64..ls {
+        let v = short[i]
+        pos = gallop_lower_bound(long, pos, v)
+        if pos >= ll {
+            break
+        }
+        if long[pos] == v {
+            out.push(v)
+            pos += 1u64
+        }
+    }
+    out
+}
+
+pub fn intersect_sorted_count_u32(a: [u32], b: [u32]) -> u32 {
+    let la = a.len()
+    let lb = b.len()
+    if la == 0u64 || lb == 0u64 {
+        return 0u32
+    }
+    if la * 8u64 < lb {
+        return gallop_intersect_count(a, b)
+    }
+    if lb * 8u64 < la {
+        return gallop_intersect_count(b, a)
+    }
+
+    let count: u32 = 0u32
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+
+    while ia < la && ib + 4u64 <= lb {
+        let av = a[ia]
+        if av > b[ib + 3u64] {
+            ib += 4u64
+            continue
+        }
+        if av < b[ib] {
+            ia += 1u64
+            continue
+        }
+        let va = std.simd.u32x4.splat(av)
+        let vb = std.simd.u32x4.load_slice(b, ib)
+        let mask = std.simd.boolx4.bitmask(va == vb)
+        if mask != 0u32 {
+            count += 1u32
+        }
+        ia += 1u64
+    }
+
+    while ia < la && ib < lb {
+        let av = a[ia]
+        let bv = b[ib]
+        if av == bv {
+            count += 1u32
+            ia += 1u64
+            ib += 1u64
+        } else if av < bv {
+            ia += 1u64
+        } else {
+            ib += 1u64
+        }
+    }
+    count
+}
+
+priv fn gallop_intersect_count(short: [u32], long: [u32]) -> u32 {
+    let count: u32 = 0u32
+    let pos: u64 = 0u64
+    let ls = short.len()
+    let ll = long.len()
+    for i in 0u64..ls {
+        let v = short[i]
+        pos = gallop_lower_bound(long, pos, v)
+        if pos >= ll {
+            break
+        }
+        if long[pos] == v {
+            count += 1u32
+            pos += 1u64
+        }
+    }
+    count
+}
+
+// SIMD128 2-wide f64 max absolute difference for PageRank convergence check.
+pub fn f64_max_abs_diff(a: [f64], b: [f64]) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let acc = std.simd.f64x2.splat(0.0f64)
+    let i: u64 = 0u64
+    while i + 2u64 <= n {
+        let va = std.simd.f64x2.load_slice(a, i)
+        let vb = std.simd.f64x2.load_slice(b, i)
+        let diff = std.simd.f64x2.abs(std.simd.f64x2.sub(va, vb))
+        acc = std.simd.f64x2.max(acc, diff)
+        i += 2u64
+    }
+    let m0 = std.simd.f64x2.lane(acc, 0u64)
+    let m1 = std.simd.f64x2.lane(acc, 1u64)
+    let best = if m0 >= m1 { m0 } else { m1 }
+    while i < n {
+        let d = a[i] - b[i]
+        let ad = if d < 0.0f64 { 0.0f64 - d } else { d }
+        if ad > best {
+            best = ad
+        }
+        i += 1u64
+    }
+    best
+}
+
+pub fn sort_and_dedup_u32(move xs: Vec<u32>) -> Vec<u32> {
+    if xs.len() <= 1u64 {
+        return xs
+    }
+    xs.sort()
+    let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+    let prev = xs[0u64]
+    out.push(prev)
+    for i in 1u64..xs.len() {
+        let v = xs[i]
+        if v != prev {
+            out.push(v)
+            prev = v
+        }
+    }
+    out
+}
+
+// Counts undirected triangles in the semantic subgraph using SIMD128 sorted intersections.
+pub fn csr_triangle_count_impl(
+    g: SemanticCsr,
+    node_kind_mask: u64,
+    edge_kind_mask: u64,
+    resolve_identity: bool
+) -> u64 {
+    let scope = compute_active_scope(g, node_kind_mask, resolve_identity)
+    let n = g.node_count.to_u64()
+    if n < 3u64 {
+        return 0u64
+    }
+
+    // Build sorted upper-triangular neighbor lists: adj[u] contains all v > u adjacent to u
+    let adj: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    for u in 0u64..n {
+        if scope[u] == 0u8 {
+            adj.push([])
+            continue
+        }
+        let u32_id = u.to_u32()
+        let raw: Vec<u32> = []
+        for_each_semantic_edge(g, u32_id, edge_kind_mask, edge_kind_mask, resolve_identity) { target, _eid, _w, _rev =>
+            if target > u32_id && target < g.node_count && scope[target.to_u64()] != 0u8 {
+                raw.push(target)
+            }
+        }
+        adj.push(sort_and_dedup_u32(move raw))
+    }
+
+    let triangles: u64 = 0u64
+    for u in 0u64..n {
+        let neighbors_u = adj[u].view_of()
+        let deg = neighbors_u.len()
+        if deg < 2u64 {
+            continue
+        }
+        for i in 0u64..deg {
+            let v = neighbors_u[i].to_u64()
+            let neighbors_v = adj[v].view_of()
+            if neighbors_v.len() > 0u64 {
+                triangles += intersect_sorted_count_u32(neighbors_u, neighbors_v).to_u64()
+            }
+        }
+    }
+    triangles
+}
