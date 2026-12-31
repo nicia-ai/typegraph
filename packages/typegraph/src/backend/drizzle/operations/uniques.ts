@@ -8,6 +8,7 @@ import type {
   CheckUniqueBatchParams,
   CheckUniqueParams,
   DeleteUniqueParams,
+  FindUniqueHoldersParams,
   HardDeleteUniquesByNodeIdsParams,
   InsertUniqueParams,
   OwnerClaimKeysParams,
@@ -15,7 +16,9 @@ import type {
   SqlDialect,
 } from "../../types";
 import {
+  type BoundIds,
   existingColumn as existingColumnFor,
+  isOneOfIds,
   quotedColumn,
   type Tables,
 } from "./shared";
@@ -587,6 +590,51 @@ export function buildCheckUnique(
       AND ${uniques.constraintName} = ${params.constraintName}
       AND ${uniques.key} = ${params.key}
       AND ${uniques.deletedAt} IS NULL
+  `;
+}
+
+/** The alias each column of the entry has in a {@link buildFindUniqueHolders} row. */
+export const UNIQUE_HOLDER_CLAIM_COLUMNS = {
+  node_kind: "claim_node_kind",
+  key: "claim_key",
+  node_id: "claim_node_id",
+  concrete_kind: "claim_concrete_kind",
+  deleted_at: "claim_deleted_at",
+} as const;
+
+/**
+ * Builds a SELECT query for uniqueness entries beside the nodes that own them.
+ * An entry whose node is gone has a row with no node columns.
+ */
+export function buildFindUniqueHolders(
+  tables: Tables,
+  params: Bindable<
+    Pick<FindUniqueHoldersParams, "graphId" | "constraintName">
+  > &
+    Pick<FindUniqueHoldersParams, "includeDeleted"> &
+    Readonly<{ nodeKinds: BoundIds; keys: BoundIds }>,
+): SQL {
+  const { uniques, nodes } = tables;
+  const alias = UNIQUE_HOLDER_CLAIM_COLUMNS;
+  const live =
+    params.includeDeleted ? sql`` : sql` AND ${uniques.deletedAt} IS NULL`;
+
+  return sql`
+    SELECT ${uniques.nodeKind} AS ${sql.identifier(alias.node_kind)},
+      ${uniques.key} AS ${sql.identifier(alias.key)},
+      ${uniques.nodeId} AS ${sql.identifier(alias.node_id)},
+      ${uniques.concreteKind} AS ${sql.identifier(alias.concrete_kind)},
+      ${uniques.deletedAt} AS ${sql.identifier(alias.deleted_at)},
+      ${nodes}.*
+    FROM ${uniques}
+    LEFT JOIN ${nodes}
+      ON ${nodes.graphId} = ${uniques.graphId}
+      AND ${nodes.kind} = ${uniques.concreteKind}
+      AND ${nodes.id} = ${uniques.nodeId}
+    WHERE ${uniques.graphId} = ${params.graphId}
+      AND ${isOneOfIds(uniques.nodeKind, params.nodeKinds)}
+      AND ${uniques.constraintName} = ${params.constraintName}
+      AND ${isOneOfIds(uniques.key, params.keys)}${live}
   `;
 }
 

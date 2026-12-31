@@ -33,6 +33,7 @@ import {
   type Tables,
 } from "../../src/backend/drizzle/operations/shared";
 import { NODE_ROW_LOCK_CLAUSES } from "../../src/backend/drizzle/operations/strategy";
+import { buildFindUniqueHolders } from "../../src/backend/drizzle/operations/uniques";
 import { createPostgresTables } from "../../src/backend/drizzle/schema/postgres";
 import { createSqliteTables } from "../../src/backend/drizzle/schema/sqlite";
 import { classifyDispatchSql } from "../../src/backend/transaction-gate";
@@ -116,12 +117,16 @@ const LOCKS = ["edgeEndpoint", "delete", "update"] as const;
 type Inputs = Readonly<{
   graphId: string;
   kind: string;
+  kinds: readonly string[];
+  includeDeleted: boolean;
   ids: readonly string[];
   params: FindEdgesByKindParams;
 }>;
 const inputsArb: fc.Arbitrary<Inputs> = fc.record({
   graphId: textArb,
   kind: textArb,
+  kinds: idsArb,
+  includeDeleted: fc.boolean(),
   ids: idsArb,
   params: paramsArb,
 });
@@ -150,6 +155,13 @@ function cachedQueries(
     reads.buildFindEdgesByKind(params),
     reads.buildCountNodesByKind(params),
     reads.buildCountEdgesByKind(params),
+    reads.buildFindUniqueHolders({
+      graphId,
+      constraintName: kind,
+      nodeKinds: inputs.kinds,
+      keys: ids,
+      includeDeleted: inputs.includeDeleted,
+    }),
   ];
 }
 
@@ -178,6 +190,13 @@ function portableQueries(
     buildFindEdgesByKind(tables, params),
     buildCountNodesByKind(tables, params),
     buildCountEdgesByKind(tables, params),
+    buildFindUniqueHolders(tables, {
+      graphId,
+      constraintName: kind,
+      nodeKinds: bindIds(inputs.kinds, dialect),
+      keys: bindIds(ids, dialect),
+      includeDeleted: inputs.includeDeleted,
+    }),
   ];
 }
 

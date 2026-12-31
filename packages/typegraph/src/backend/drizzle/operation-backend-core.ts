@@ -155,6 +155,7 @@ import type {
   FindEdgesConnectedToParams,
   FindNodesByKindParams,
   FindRowsAcrossKindsParams,
+  FindUniqueHoldersParams,
   GraphBackend,
   GraphCommand,
   GraphCommandResult,
@@ -186,6 +187,7 @@ import type {
   SchemaWriteFenceParams,
   SetActiveVersionParams,
   TransactionBackend,
+  UniqueHolder,
   UniqueRow,
   UpdateEdgeParams,
   UpdateNodeParams,
@@ -226,6 +228,7 @@ import {
   resolveNodeInsertBuilders,
   type TableExistenceCacheOptions,
 } from "./operations/strategy";
+import { UNIQUE_HOLDER_CLAIM_COLUMNS } from "./operations/uniques";
 
 /**
  * What a claim statement costs beyond its rows: the schema fence's graph id
@@ -749,6 +752,7 @@ export type CommonOperationBackend = Pick<
   TransactionBackend,
   | "checkUnique"
   | "checkUniqueBatch"
+  | "findUniqueHolders"
   | "clearGraph"
   | "clearGraphPreservingContributionMaterializations"
   | "compareAndSetNode"
@@ -920,7 +924,8 @@ type CommonOperationFamilyKeys = Readonly<{
     | "purgeEdgeClaims"
     | "readConstraintFenceViolations"
     | "checkUnique"
-    | "checkUniqueBatch";
+    | "checkUniqueBatch"
+    | "findUniqueHolders";
   schema:
     | "getActiveSchema"
     | "getSchemaVersion"
@@ -2171,7 +2176,7 @@ export function createCommonOperationFamilies(
     operationStrategy,
     rowMappers,
   } = options;
-  const { buildLockEdges } = operationStrategy;
+  const { buildFindUniqueHolders, buildLockEdges } = operationStrategy;
   const nowIso = options.nowIso ?? defaultNowIso;
   let insertBuilders: ReturnType<typeof resolveNodeInsertBuilders> | undefined;
   function nodeInserts() {
@@ -7192,6 +7197,53 @@ export function createCommonOperationFamilies(
         }
         return allRows;
       },
+
+      ...(buildFindUniqueHolders !== undefined && {
+        async findUniqueHolders(
+          params: FindUniqueHoldersParams,
+        ): Promise<readonly UniqueHolder[]> {
+          const { graphId, constraintName, nodeKinds, keys } = params;
+          // `checkUniqueBatch` binds one kind beside its keys.
+          const maxIds = batchConfig.checkUniqueBatchChunkSize + 1;
+          const holders: UniqueHolder[] = [];
+          for (const kinds of chunkArray(
+            nodeKinds,
+            Math.max(1, Math.floor(maxIds / 2)),
+          )) {
+            for (const chunk of chunkArray(
+              keys,
+              Math.max(1, maxIds - kinds.length),
+            )) {
+              const rows = await execution.execAll<Record<string, unknown>>(
+                buildFindUniqueHolders({
+                  ...params,
+                  nodeKinds: kinds,
+                  keys: chunk,
+                }),
+              );
+              for (const row of rows) {
+                const claim = Object.fromEntries(
+                  Object.entries(UNIQUE_HOLDER_CLAIM_COLUMNS).map(
+                    ([column, alias]) => [column, row[alias]],
+                  ),
+                );
+                holders.push({
+                  claim: rowMappers.toUniqueRow({
+                    ...claim,
+                    graph_id: graphId,
+                    constraint_name: constraintName,
+                  }),
+                  node:
+                    row["id"] === null || row["id"] === undefined ?
+                      undefined
+                    : rowMappers.toNodeRow(row),
+                });
+              }
+            }
+          }
+          return holders;
+        },
+      }),
     }),
     schema: (): CommonOperationFamily<"schema"> => ({
       getActiveSchema(graphId: string): Promise<SchemaVersionRow | undefined> {

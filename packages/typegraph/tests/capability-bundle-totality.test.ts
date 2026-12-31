@@ -29,11 +29,11 @@ function bundledMembers(): readonly string[] {
 }
 
 describe("capability bundle totality (T9)", () => {
-  it("16 pilot + 95 unbundled = 111, with no member counted twice", () => {
+  it("17 pilot + 95 unbundled = 112, with no member counted twice", () => {
     const bundled = bundledMembers();
     const bundledSet = new Set(bundled);
     expect(bundled.length).toBe(bundledSet.size);
-    expect(bundledSet.size).toBe(16);
+    expect(bundledSet.size).toBe(17);
 
     const unbundledNames = Object.keys(UNBUNDLED_OPTIONAL_MEMBERS);
     // Node bulkHardDelete (#460) adds `hardDeleteNodesBatch` (deferred) and
@@ -44,7 +44,7 @@ describe("capability bundle totality (T9)", () => {
     const overlap = unbundledNames.filter((name) => bundledSet.has(name));
     expect(overlap).toEqual([]);
 
-    expect(bundledSet.size + unbundledNames.length).toBe(111);
+    expect(bundledSet.size + unbundledNames.length).toBe(112);
   });
 
   it("pairwise bundle member sets are disjoint", () => {

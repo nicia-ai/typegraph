@@ -29,7 +29,7 @@
  * answers, and no tombstone is revived over it. The last cases seed a live
  * row naming a missing node ahead of the real holder, and beside a released
  * row whose tombstone would otherwise qualify — on every lookup route, since
- * the batched lookup reads claim rows two different ways, and through the find
+ * the lookup reads claim rows three different ways, and through the find
  * lookups, which resolve their live rows by the same rule.
  */
 import { describe, expect, it } from "vitest";
@@ -42,11 +42,16 @@ import {
   subClassOf,
   UniquenessError,
 } from "../../../src";
+import { type OptionalGraphBackendMember } from "../../../src/backend/capabilities/bundle-registry";
 import { projectBackendWithout } from "../../../src/backend/derive-backend";
-import { type GraphBackend } from "../../../src/backend/types";
+import {
+  type GraphBackend,
+  type UniqueHolder,
+} from "../../../src/backend/types";
 import { computeUniqueKey } from "../../../src/constraints";
 import { buildKindRegistry } from "../../../src/registry";
 import { uniquenessClaimAxis } from "../../../src/store/claims/axis";
+import { compareCodePoints } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
 import {
   type InspectableStore,
@@ -280,12 +285,40 @@ const ghostGraph = defineGraph({
   ],
 });
 
+/**
+ * Every way a lookup can read its claims. The bundled backends read the claims
+ * beside their owners' nodes; a backend without that read, or without the batch
+ * probe under it, must come to the same answer. `without` names the reads the
+ * route takes away.
+ */
 const GHOST_ROUTES = [
-  "single",
-  "bulk",
-  "bulk without checkUniqueBatch",
-] as const;
+  { calls: "single", without: [] },
+  { calls: "single", without: ["findUniqueHolders"] },
+  { calls: "single", without: ["findUniqueHolders", "checkUniqueBatch"] },
+  { calls: "bulk", without: [] },
+  { calls: "bulk", without: ["findUniqueHolders"] },
+  { calls: "bulk", without: ["findUniqueHolders", "checkUniqueBatch"] },
+] as const satisfies readonly Readonly<{
+  calls: "single" | "bulk";
+  without: readonly OptionalGraphBackendMember[];
+}>[];
 type GhostRoute = (typeof GHOST_ROUTES)[number];
+
+function ghostRouteName({ calls, without }: GhostRoute): string {
+  return without.length === 0 ?
+      calls
+    : `${calls} without ${without.join(" and ")}`;
+}
+
+/** The store the route calls: the same rows, behind the reads it keeps. */
+function ghostRouteStore(
+  store: InspectableStore<typeof ghostGraph>,
+  { without }: GhostRoute,
+): Pick<InspectableStore<typeof ghostGraph>, "nodes"> {
+  return without.length === 0 ?
+      store
+    : createStore(ghostGraph, projectBackendWithout(store.backend, without));
+}
 
 /**
  * Seeds a released `GhostZebra` row whose tombstone still holds the key — a
@@ -356,20 +389,14 @@ async function ghostGetOrCreate(
   route: GhostRoute,
   value: string,
 ): Promise<Readonly<{ action: string; id: string }>> {
-  if (route === "single") {
-    const result = await store.nodes.GhostAxis.getOrCreateByConstraint(
+  const target = ghostRouteStore(store, route);
+  if (route.calls === "single") {
+    const result = await target.nodes.GhostAxis.getOrCreateByConstraint(
       GHOST_KEY_CONSTRAINT,
       { key: value },
     );
     return { action: result.action, id: result.node.id };
   }
-  const target =
-    route === "bulk" ? store : (
-      createStore(
-        ghostGraph,
-        projectBackendWithout(store.backend, ["checkUniqueBatch"]),
-      )
-    );
   const [result] = await target.nodes.GhostAxis.bulkGetOrCreateByConstraint(
     GHOST_KEY_CONSTRAINT,
     [{ props: { key: value } }],
@@ -382,20 +409,14 @@ async function ghostFind(
   route: GhostRoute,
   value: string,
 ): Promise<string | undefined> {
-  if (route === "single") {
-    const found = await store.nodes.GhostAxis.findByConstraint(
+  const target = ghostRouteStore(store, route);
+  if (route.calls === "single") {
+    const found = await target.nodes.GhostAxis.findByConstraint(
       GHOST_KEY_CONSTRAINT,
       { key: value },
     );
     return found?.id;
   }
-  const target =
-    route === "bulk" ? store : (
-      createStore(
-        ghostGraph,
-        projectBackendWithout(store.backend, ["checkUniqueBatch"]),
-      )
-    );
   const [found] = await target.nodes.GhostAxis.bulkFindByConstraint(
     GHOST_KEY_CONSTRAINT,
     [{ props: { key: value } }],
@@ -409,6 +430,15 @@ async function isStillDeleted(
 ): Promise<boolean> {
   const row = await backend.getNode(ghostGraph.id, "GhostZebra", id);
   return row?.deleted_at !== undefined;
+}
+
+/** In one order, whatever order the read answered in. */
+function byClaim(holders: readonly UniqueHolder[]): readonly UniqueHolder[] {
+  const place = ({ claim }: UniqueHolder) =>
+    JSON.stringify([claim.key, claim.node_kind]);
+  return holders.toSorted((left, right) =>
+    compareCodePoints(place(left), place(right)),
+  );
 }
 
 function createLookupStore(context: IntegrationTestContext) {
@@ -537,11 +567,65 @@ export function registerClaimLookupPreferenceIntegrationTests(
     });
   });
 
+  describe("claims read with their nodes", () => {
+    it.each([true, false])(
+      "are the ones the batch probe finds, each with its owner's node (released claims: %s)",
+      async (includeDeleted) => {
+        const store = await context.createStore(ghostGraph);
+        const { backend } = store;
+        const graphId = ghostGraph.id;
+        const nodeKinds = ["GhostAxis", "GhostCat", "GhostZebra"];
+        const values = ["ghost", "held", "nobody"].map(
+          (name) => `holders-${includeDeleted}-${name}`,
+        );
+        const [ghost, held] = values.map((value) => requireDefined(value));
+        // A live claim without a node, a released one, and a live legacy one.
+        await seedGhostOverTombstone(store, requireDefined(ghost));
+        await seedLegacyHolderBehindGhost(store, requireDefined(ghost));
+        await store.nodes.GhostAxis.create({ key: requireDefined(held) });
+        const keys = values.map((value) =>
+          computeUniqueKey({ key: value }, ["key"], "binary"),
+        );
+        const lookup = {
+          graphId,
+          constraintName: GHOST_KEY_CONSTRAINT,
+          keys,
+          includeDeleted,
+        };
+
+        const expected: UniqueHolder[] = [];
+        for (const nodeKind of nodeKinds) {
+          const claims = await requireDefined(backend.checkUniqueBatch)({
+            ...lookup,
+            nodeKind,
+          });
+          for (const claim of claims)
+            expected.push({
+              claim,
+              node: await backend.getNode(
+                graphId,
+                claim.concrete_kind,
+                claim.node_id,
+              ),
+            });
+        }
+        const holders = await requireDefined(backend.findUniqueHolders)({
+          ...lookup,
+          nodeKinds,
+        });
+
+        expect(expected).toHaveLength(includeDeleted ? 4 : 3);
+        expect(byClaim(holders)).toEqual(byClaim(expected));
+      },
+    );
+  });
+
   describe("a live claim outranks every released claim", () => {
     for (const route of GHOST_ROUTES) {
-      it(`finds the live holder behind a live row naming a missing node (${route})`, async () => {
+      const name = ghostRouteName(route);
+      it(`finds the live holder behind a live row naming a missing node (${name})`, async () => {
         const store = await context.createStore(ghostGraph);
-        const value = `behind-ghost-${route.replaceAll(" ", "-")}`;
+        const value = `behind-ghost-${name.replaceAll(" ", "-")}`;
         const tombstoneId = await seedGhostOverTombstone(store, value);
         const holderId = await seedLegacyHolderBehindGhost(store, value);
 
@@ -551,18 +635,31 @@ export function registerClaimLookupPreferenceIntegrationTests(
         expect(await isStillDeleted(store.backend, tombstoneId)).toBe(true);
       });
 
-      it(`finds the live holder behind a live row naming a missing node through the find lookup (${route})`, async () => {
+      it(`finds the live holder behind a live row naming a missing node through the find lookup (${name})`, async () => {
         const store = await context.createStore(ghostGraph);
-        const value = `find-behind-ghost-${route.replaceAll(" ", "-")}`;
+        const value = `find-behind-ghost-${name.replaceAll(" ", "-")}`;
         await seedGhostOverTombstone(store, value);
         const holderId = await seedLegacyHolderBehindGhost(store, value);
 
         expect(await ghostFind(store, route, value)).toBe(holderId);
       });
 
-      it(`revives no tombstone over a live row naming a missing node (${route})`, async () => {
+      it(`takes the holder at the axis when a legacy row is live too (${name})`, async () => {
         const store = await context.createStore(ghostGraph);
-        const value = `ghost-only-${route.replaceAll(" ", "-")}`;
+        const value = `two-live-${name.replaceAll(" ", "-")}`;
+        const holder = await store.nodes.GhostAxis.create({ key: value });
+        await seedLegacyHolder(store, "GhostCat", value);
+
+        expect(await ghostFind(store, route, value)).toBe(holder.id);
+        expect(await ghostGetOrCreate(store, route, value)).toEqual({
+          action: "found",
+          id: holder.id,
+        });
+      });
+
+      it(`revives no tombstone over a live row naming a missing node (${name})`, async () => {
+        const store = await context.createStore(ghostGraph);
+        const value = `ghost-only-${name.replaceAll(" ", "-")}`;
         const tombstoneId = await seedGhostOverTombstone(store, value);
 
         await expect(ghostGetOrCreate(store, route, value)).rejects.toThrow(
