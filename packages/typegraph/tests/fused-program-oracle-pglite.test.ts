@@ -238,6 +238,7 @@ describe("fused atomic programs against their separate statements", () => {
       await send(
         buildAssertAtomicNodeMutationPostimages(
           tables,
+          "postgres",
           [],
           entries,
           TIMESTAMP,
@@ -248,6 +249,7 @@ describe("fused atomic programs against their separate statements", () => {
         await send(
           buildReadAtomicNodeMutationPostimages(
             tables,
+            "postgres",
             graph.id,
             "Person",
             entries.map((entry) => entry.id),

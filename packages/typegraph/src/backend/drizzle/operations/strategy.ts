@@ -970,7 +970,7 @@ function bindTableOperationBuilders<TBuilders extends TableOperationBuilderMap>(
   ) as BoundTableOperationBuilderMap<TBuilders>;
 }
 
-/** The builders whose statement reads its rows as `givenRowsQuery` decides. */
+/** The builders whose statement binds its rows or ids as the dialect takes them. */
 const DIALECT_OPERATION_BUILDERS = {
   buildInsertNodesBatch,
   buildInsertNodesBatchReturning,
@@ -982,6 +982,8 @@ const DIALECT_OPERATION_BUILDERS = {
   buildInsertEdgesDurableBatchReturning,
   buildAtomicNodeClaimGatePredicateWithSchemaFence,
   buildAtomicNodeClaimCleanupWithSchemaFence,
+  buildAssertAtomicNodeMutationPostimages,
+  buildReadAtomicNodeMutationPostimages,
 } as const satisfies Readonly<Record<string, DialectOperationBuilder>>;
 
 const COMMON_TABLE_OPERATION_BUILDERS = {
@@ -994,9 +996,7 @@ const COMMON_TABLE_OPERATION_BUILDERS = {
   buildUpdateNode,
   buildAtomicNodeResolvedUpdateBatch,
   buildResolvedNodeUpdateBatch,
-  buildAssertAtomicNodeMutationPostimages,
   buildAssertAtomicNodeProjectionEvidence,
-  buildReadAtomicNodeMutationPostimages,
   buildHardDeleteNodesBatch,
   buildInsertEdgeNoReturn,
   buildGetEdge,

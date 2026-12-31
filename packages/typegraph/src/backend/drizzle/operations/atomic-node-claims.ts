@@ -18,10 +18,9 @@ import type {
   SqlDialect,
 } from "../../types";
 import {
-  castBoundValueForColumn,
   existingColumn as existingColumnFor,
-  givenRowsQuery,
   quotedColumn,
+  rowsOf,
   type Tables,
 } from "./shared";
 
@@ -249,30 +248,6 @@ function paramsOf(
   return item.entry.params;
 }
 
-function claimInputValues(
-  tables: Tables,
-  entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
-): SQL {
-  const { uniques } = tables;
-  return sql.join(
-    entries.map((item) => {
-      const params = paramsOf(item);
-      const claim = claimOf(item);
-      return sql`
-        (
-                ${castBoundValueForColumn(uniques.graphId, params.graphId)},
-                ${castBoundValueForColumn(uniques.nodeKind, claim.axis)},
-                ${castBoundValueForColumn(uniques.constraintName, claim.constraintName)},
-                ${castBoundValueForColumn(uniques.key, claim.key)},
-                ${castBoundValueForColumn(uniques.nodeId, params.id)},
-                ${castBoundValueForColumn(uniques.concreteKind, params.kind)}
-              )
-      `;
-    }),
-    sql`, `,
-  );
-}
-
 function claimInputCte(
   tables: Tables,
   dialect: SqlDialect,
@@ -284,7 +259,7 @@ function claimInputCte(
     CLAIM_INPUT_COLUMNS.map((column) => sql.identifier(column)),
     sql`, `,
   );
-  const given = givenRowsQuery(
+  const rows = rowsOf(
     {
       table: uniques,
       columns: [
@@ -310,7 +285,7 @@ function claimInputCte(
     },
     dialect,
   );
-  return sql`${sql.identifier(alias)} (${columns}) AS (${given ?? sql`VALUES ${claimInputValues(tables, entries)}`})`;
+  return sql`${sql.identifier(alias)} (${columns}) AS (${rows})`;
 }
 
 export function schemaFenceCte(

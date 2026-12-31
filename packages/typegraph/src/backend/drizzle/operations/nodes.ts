@@ -6,7 +6,6 @@ import {
   sql as portableSql,
   type SqlFragment,
 } from "../../../query/sql-fragment";
-import { groupBy } from "../../../utils/array";
 import { resolveStampedValidityLowerBound } from "../../../utils/date";
 import type { JsonRowColumn } from "../../../utils/json-rows";
 import type {
@@ -40,6 +39,7 @@ import {
   verifiedWriteStatement,
 } from "./fused-program-statements";
 import {
+  bindIds,
   type BoundIds,
   castBoundValueForColumn,
   codePointOrderKey,
@@ -53,6 +53,7 @@ import {
   qualifiedColumn,
   quotedColumn,
   type RowLockClause,
+  rowsOf,
   type SetUpdateInput,
   setUpdateInput,
   sqlNull,
@@ -525,24 +526,6 @@ export function buildInsertNodesBatchWithSchemaFence(
     ),
     sql`, `,
   );
-  const boundRows = () =>
-    params.map((nodeParams) => {
-      const propsJson = JSON.stringify(nodeParams.props);
-      return sql`
-      (
-            ${castBoundValueForColumn(nodes.graphId, nodeParams.graphId)},
-            ${castBoundValueForColumn(nodes.kind, nodeParams.kind)},
-            ${castBoundValueForColumn(nodes.id, nodeParams.id)},
-            ${castBoundValueForColumn(nodes.props, propsJson)},
-            ${castBoundValueForColumn(nodes.version, 1)},
-            ${castBoundValueForColumn(nodes.validFrom, sqlNull(resolveStampedValidityLowerBound(nodeParams.validFrom, nodeParams.validTo, timestamp)))},
-            ${castBoundValueForColumn(nodes.validTo, sqlNull(nodeParams.validTo))},
-            ${castBoundValueForColumn(nodes.createdAt, timestamp)},
-            ${castBoundValueForColumn(nodes.updatedAt, timestamp)}
-          )
-    `;
-    });
-
   return sql`
     WITH "schema_fence" AS (
       SELECT ${schemaVersions.version}
@@ -552,16 +535,14 @@ export function buildInsertNodesBatchWithSchemaFence(
         AND ${schemaVersions.isActive} = TRUE
       ${schemaLockClause}
     ), "input_rows" (${inputColumnList}) AS (
-      ${
-        givenRowsQuery(
-          givenNodes(
-            nodes,
-            params.map((nodeParams) => ({ params: nodeParams })),
-            timestamp,
-          ),
-          dialect,
-        ) ?? sql`VALUES ${sql.join(boundRows(), sql`, `)}`
-      }
+      ${rowsOf(
+        givenNodes(
+          nodes,
+          params.map((nodeParams) => ({ params: nodeParams })),
+          timestamp,
+        ),
+        dialect,
+      )}
     )
     INSERT INTO ${nodes} (${columns})
     SELECT ${inputSelect}
@@ -638,23 +619,6 @@ function buildAtomicNodeWriteBatchWithSchemaFence(
     ),
     sql`, `,
   );
-  const boundRows = () =>
-    entries.map((entry) => {
-      const postimage = atomicNodeCreatePostimage(entry, timestamp);
-      return sql`
-      (
-        ${castBoundValueForColumn(nodes.graphId, postimage.graphId)},
-        ${castBoundValueForColumn(nodes.kind, postimage.kind)},
-        ${castBoundValueForColumn(nodes.id, postimage.id)},
-        ${castBoundValueForColumn(nodes.props, postimage.propsJson)},
-        ${castBoundValueForColumn(nodes.version, postimage.version)},
-        ${castBoundValueForColumn(nodes.validFrom, sqlNull(postimage.validFrom))},
-        ${castBoundValueForColumn(nodes.validTo, sqlNull(postimage.validTo))},
-        ${castBoundValueForColumn(nodes.createdAt, postimage.createdAt)},
-        ${castBoundValueForColumn(nodes.updatedAt, postimage.updatedAt)}
-      )
-    `;
-    });
   const resultClause =
     resultMode === "rows" ? sql`RETURNING *` : sql`RETURNING 1 AS "inserted"`;
   const targetAlias = "atomic_node_target";
@@ -717,7 +681,7 @@ function buildAtomicNodeWriteBatchWithSchemaFence(
         AND ${schemaVersions.isActive} = TRUE
       ${schemaLockClause}
     ), "input_rows" (${inputColumnList}) AS (
-      ${givenRowsQuery(givenNodes(nodes, entries, timestamp), dialect) ?? sql`VALUES ${sql.join(boundRows(), sql`, `)}`}
+      ${rowsOf(givenNodes(nodes, entries, timestamp), dialect)}
     )
     INSERT INTO ${nodes} AS ${sql.identifier(targetAlias)} (${columns})
     SELECT ${inputSelect}
@@ -1358,6 +1322,53 @@ export function buildResolvedNodeUpdateBatch(
   `;
 }
 
+/** What a node a write names has to hold after it. */
+type NodePostimage = Readonly<{
+  graphId: string;
+  kind: string;
+  id: string;
+  propsJson: string;
+  /** Not asserted when absent. */
+  version: number | undefined;
+  updatedAt: string;
+}>;
+
+/**
+ * `postimages` as a query of one row each. The assertion joins the table to
+ * it: spelled as one condition per node, PostgreSQL takes longer to plan the
+ * assertion than to run the write it checks.
+ *
+ * Every value the rows have in common is a column here too, not a constant
+ * compared with the table. PostgreSQL expects a timestamp that was just written
+ * to match one row, would start from it, and read this whole relation again for
+ * each row it finds.
+ */
+function nodePostimageRows(
+  nodes: Tables["nodes"],
+  dialect: SqlDialect,
+  postimages: readonly NodePostimage[],
+): Readonly<{ columns: SQL; query: SQL }> {
+  const columns = [
+    nodes.graphId,
+    nodes.kind,
+    nodes.id,
+    nodes.props,
+    nodes.version,
+    nodes.updatedAt,
+  ] as const;
+  const rows = postimages.map(
+    ({ graphId, kind, id, propsJson, version, updatedAt }) =>
+      [graphId, kind, id, propsJson, version, updatedAt] as const,
+  );
+  return {
+    columns: sql.join(
+      columns.map((column) => quotedColumn(column)),
+      sql`, `,
+    ),
+    query: rowsOf({ table: nodes, columns, rows }, dialect),
+  };
+}
+
 /**
  * Terminal database assertion for an atomic resolved node mutation set.
  *
@@ -1376,21 +1387,20 @@ export function buildResolvedNodeUpdateBatch(
  */
 export function buildAssertAtomicNodeMutationPostimages(
   tables: Tables,
+  dialect: SqlDialect,
   creates: readonly AtomicNodePostimageEntry[],
   updates: readonly AtomicNodeResolvedUpdateEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
 ): SQL {
   const { nodes, schemaVersions } = tables;
-  const entries = [
+  const entries: readonly NodePostimage[] = [
+    // A create may have revived a tombstone, whose version it does not know.
     ...creates.map((entry) => ({
       ...atomicNodeCreatePostimage(entry, timestamp),
-      assertsVersion: false,
+      version: undefined,
     })),
-    ...updates.map((entry) => ({
-      ...atomicNodeUpdatePostimage(entry, timestamp),
-      assertsVersion: true,
-    })),
+    ...updates.map((entry) => atomicNodeUpdatePostimage(entry, timestamp)),
   ];
   const first = entries[0];
   if (first === undefined) return sql`SELECT 1 WHERE FALSE`;
@@ -1399,25 +1409,10 @@ export function buildAssertAtomicNodeMutationPostimages(
       "An atomic node postimage assertion cannot span graph fences.",
     );
   }
-  const expectedKinds = [
-    ...groupBy(entries, (postimage) => postimage.kind),
-  ].map(([kind, postimages]) => {
-    const expectedRows = postimages.map(
-      (postimage) => sql`
-        (
-          ${nodes.id} = ${postimage.id}
-          AND ${nodes.props} = ${castBoundValueForColumn(nodes.props, postimage.propsJson)}
-          ${
-            postimage.assertsVersion ?
-              sql`AND ${nodes.version} = ${postimage.version}`
-            : sql.empty()
-          }
-          AND ${nodes.updatedAt} = ${postimage.updatedAt}
-        )
-      `,
-    );
-    return sql`(${nodes.kind} = ${kind} AND (${sql.join(expectedRows, sql` OR `)}))`;
-  });
+  const expected = sql`${sql.identifier("expected_postimages")}`;
+  const expectedColumn = (column: AnyColumn): SQL =>
+    sql`${expected}.${quotedColumn(column)}`;
+  const expectedRows = nodePostimageRows(nodes, dialect, entries);
 
   return refuseIncompleteNodeWrite(
     nodes,
@@ -1431,11 +1426,19 @@ export function buildAssertAtomicNodeMutationPostimages(
           AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
           AND ${schemaVersions.isActive} = TRUE
       ) OR (
+        WITH ${expected} (${expectedRows.columns}) AS MATERIALIZED (
+          ${expectedRows.query}
+        )
         SELECT COUNT(*)
         FROM ${nodes}
-        WHERE ${nodes.graphId} = ${schemaFence.graphId}
-          AND ${nodes.deletedAt} IS NULL
-          AND (${sql.join(expectedKinds, sql` OR `)})
+        JOIN ${expected}
+          ON ${nodes.graphId} = ${expectedColumn(nodes.graphId)}
+         AND ${nodes.kind} = ${expectedColumn(nodes.kind)}
+         AND ${nodes.id} = ${expectedColumn(nodes.id)}
+        WHERE ${nodes.deletedAt} IS NULL
+          AND ${nodes.props} = ${expectedColumn(nodes.props)}
+          AND (${expectedColumn(nodes.version)} IS NULL OR ${nodes.version} = ${expectedColumn(nodes.version)})
+          AND ${nodes.updatedAt} = ${expectedColumn(nodes.updatedAt)}
       ) <> ${entries.length}
     `,
   );
@@ -1604,6 +1607,7 @@ export function buildVerifiedNodeResolvedUpdate(
 /** Reads the asserted rows only while the same schema fence remains current. */
 export function buildReadAtomicNodeMutationPostimages(
   tables: Tables,
+  dialect: SqlDialect,
   graphId: string,
   kind: string,
   ids: readonly string[],
@@ -1616,10 +1620,7 @@ export function buildReadAtomicNodeMutationPostimages(
     CROSS JOIN ${schemaVersions}
     WHERE ${nodes.graphId} = ${graphId}
       AND ${nodes.kind} = ${kind}
-      AND ${nodes.id} IN (${sql.join(
-        ids.map((id) => sql`${id}`),
-        sql`, `,
-      )})
+      AND ${isOneOfIds(nodes.id, bindIds(ids, dialect))}
       AND ${schemaVersions.graphId} = ${schemaFence.graphId}
       AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
       AND ${schemaVersions.isActive} = TRUE

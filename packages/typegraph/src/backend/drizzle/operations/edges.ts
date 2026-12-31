@@ -59,6 +59,7 @@ import {
   quotedColumn,
   quotedTableName,
   type RowLockClause,
+  rowsOf,
   setUpdateInput,
   sqlNull,
   type Tables,
@@ -1587,23 +1588,10 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
     ]);
     return pgInputColumns.map((column) => values.get(column));
   });
-  const pgInput =
-    givenRowsQuery(
-      { table: edges, columns: pgInputColumns, rows: pgRows },
-      dialect,
-    ) ??
-    sql`VALUES ${sql.join(
-      pgRows.map(
-        (row) =>
-          sql`(${sql.join(
-            pgInputColumns.map((column, index) =>
-              castBoundValueForColumn(column, sqlNull(row[index])),
-            ),
-            sql`, `,
-          )})`,
-      ),
-      sql`, `,
-    )}`;
+  const pgInput = rowsOf(
+    { table: edges, columns: pgInputColumns, rows: pgRows },
+    dialect,
+  );
   const pgRowSelect = sql.join(
     inputColumns.map(
       (column) =>

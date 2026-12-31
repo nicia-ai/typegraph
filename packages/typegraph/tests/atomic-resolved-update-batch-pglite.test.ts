@@ -192,6 +192,7 @@ describe("resolved update sets on a real PostgreSQL engine", () => {
             ),
             buildAssertAtomicNodeMutationPostimages(
               tables,
+              "postgres",
               nodeCreates,
               nodeUpdates,
               timestamp,

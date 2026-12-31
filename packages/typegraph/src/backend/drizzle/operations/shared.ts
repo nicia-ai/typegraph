@@ -509,3 +509,26 @@ export function givenRowsQuery(
   );
   return sql`SELECT ${names} FROM json_populate_recordset((SELECT stored FROM ${table} AS stored WHERE FALSE), ${jsonRows(texts)}::json)`;
 }
+
+/**
+ * The query that reads `given`: from one JSON parameter where
+ * {@link givenRowsQuery} can, else from a `VALUES` list that binds each value
+ * with its column's type.
+ */
+export function rowsOf(given: GivenRows, dialect: SqlDialect): SQL {
+  return (
+    givenRowsQuery(given, dialect) ??
+    sql`VALUES ${sql.join(
+      given.rows.map(
+        (row) =>
+          sql`(${sql.join(
+            given.columns.map((column, index) =>
+              castBoundValueForColumn(column, row[index] ?? sql.raw("NULL")),
+            ),
+            sql`, `,
+          )})`,
+      ),
+      sql`, `,
+    )}`
+  );
+}

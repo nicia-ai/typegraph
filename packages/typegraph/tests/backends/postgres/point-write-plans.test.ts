@@ -304,4 +304,22 @@ describe.runIf(process.env["POSTGRES_URL"])("point operation plans", () => {
       Object.entries(reads).filter(([, read]) => read >= ROW_READ_CEILING),
     ).toEqual([]);
   });
+
+  it("creates a set of nodes with claims without reading the set once per node", async () => {
+    const { store, widestRead } = fixture;
+    const members = 80;
+
+    const read = await widestRead(() =>
+      store.nodes.Account.bulkCreate(
+        Array.from({ length: members }, (_, index) => ({
+          props: { email: `created ${index}` },
+        })),
+      ),
+    );
+
+    // One pass over both kinds of the table, or the claims of both, is allowed.
+    const onePass = 2 * ROWS + 2 * ROW_READ_CEILING;
+    expect(read).toBeLessThan(onePass);
+    expect(members * members).toBeGreaterThan(onePass);
+  });
 });
