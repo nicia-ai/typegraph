@@ -46,6 +46,7 @@ import {
 } from "./fused-program-statements";
 import { buildSchemaFenceProbe } from "./schema";
 import {
+  bindIds,
   type BoundIds,
   castBoundValueForColumn,
   codePointOrderKey,
@@ -62,6 +63,7 @@ import {
   sqlNull,
   type Tables,
 } from "./shared";
+import { statementRelationNames } from "./statement-relation-names";
 import { type Bindable } from "./statement-templates";
 
 // EdgeRow follows the public no-null convention, while the SQL predicate's
@@ -1745,6 +1747,84 @@ export function buildLockEdges(
   `;
 }
 
+/** The edges a write of several edges applies to. */
+type EdgeWriteTargets = Readonly<{
+  /** The relations the write's WITH list needs, if any. */
+  relations: readonly SQL[];
+  /** Whether the write's own target row is one of them. */
+  isTarget: SQL;
+}>;
+
+/**
+ * The edges matching `condition`, locked in id order when `rowLock` is given.
+ *
+ * An UPDATE or DELETE locks each row where its scan finds it. Two writes of the
+ * same edges could then each hold a row the other needs, so on an engine with
+ * row locks every write that can reach more than one edge takes its rows from
+ * this relation, in the order {@link buildLockEdges} uses.
+ * `specs/LockOrder.tla` models the order.
+ *
+ * `condition` may name only what no write of a stored edge changes. PostgreSQL
+ * READ COMMITTED checks the write's own predicates again after a wait, so
+ * everything else belongs beside `isTarget`. A statement that locks the schema
+ * row states that as `schemaFence`, so it holds that row before any edge.
+ */
+function edgeWriteTargets(
+  tables: Tables,
+  dialect: SqlDialect,
+  condition: SQL,
+  rowLock: RowLockClause | undefined,
+  schemaFence: SQL = sql.empty(),
+): EdgeWriteTargets {
+  if (rowLock === undefined) return { relations: [], isTarget: condition };
+  const { edges } = tables;
+  const locked = sql.identifier(
+    statementRelationNames(tables, ["tg_locked_edges"]).tg_locked_edges,
+  );
+  return {
+    relations: [
+      sql`
+        ${locked} AS (
+          SELECT ${edges.graphId}, ${edges.id} FROM ${edges}
+          WHERE ${condition}${schemaFence}
+          ORDER BY ${codePointOrderKey(portableSql.identifier(edges.id.name), dialect)}
+          ${rowLock()}
+        )
+      `,
+    ],
+    isTarget: sql`(${edges.graphId}, ${edges.id}) IN (SELECT ${quotedColumn(edges.graphId)}, ${quotedColumn(edges.id)} FROM ${locked})`,
+  };
+}
+
+/** {@link edgeWriteTargets} for the edges `ids`; one edge needs no order. */
+function edgeWriteTargetsByIds(
+  tables: Tables,
+  dialect: SqlDialect,
+  graphId: string,
+  ids: readonly string[],
+  rowLock: RowLockClause | undefined,
+  schemaFence?: SQL,
+): EdgeWriteTargets {
+  const { edges } = tables;
+  return edgeWriteTargets(
+    tables,
+    dialect,
+    sql`
+      ${edges.graphId} = ${graphId}
+            AND ${isOneOfIds(edges.id, bindIds(ids, dialect))}
+    `,
+    ids.length > 1 ? rowLock : undefined,
+    schemaFence,
+  );
+}
+
+/** `relations` as a statement's own WITH list. */
+function withRelations(relations: readonly SQL[]): SQL {
+  return relations.length === 0 ?
+      sql.empty()
+    : sql`WITH ${sql.join([...relations], sql`, `)}`;
+}
+
 type ExpectedEdgeIdentity = Readonly<{
   [Component in "kind" | "fromKind" | "fromId" | "toKind" | "toId"]?:
     UpdateEdgeParams[Component] | Placeholder | undefined;
@@ -2093,10 +2173,12 @@ export function buildUpdateEdgePropsBatch(
 
 function guardedEdgeUpdate(
   tables: Tables,
+  dialect: SqlDialect,
   entries: readonly AtomicEdgeResolvedUpdateEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
+  rowLock: RowLockClause | undefined,
 ): GuardedEdgeUpdate | undefined {
   const { edges, schemaVersions } = tables;
   const first = entries[0];
@@ -2124,6 +2206,14 @@ function guardedEdgeUpdate(
           ${schemaLockClause}
         )
   `;
+  const targets = edgeWriteTargetsByIds(
+    tables,
+    dialect,
+    first.existing.graph_id,
+    entries.map((entry) => entry.existing.id),
+    rowLock,
+    sql` AND EXISTS (SELECT 1 FROM "schema_fence")`,
+  );
   const plannedRows = entries.map((entry) =>
     isPlannedEdgeRow(tables, plannedEdgeRow(entry.existing)),
   );
@@ -2131,18 +2221,15 @@ function guardedEdgeUpdate(
     UPDATE ${edges}
     SET ${quotedColumn(edges.props)} = ${propsOf(sql`${edges.id}`)},
         ${quotedColumn(edges.updatedAt)} = ${timestamp}
-    WHERE ${edges.graphId} = ${first.existing.graph_id}
+    WHERE ${targets.isTarget}
       AND ${edges.kind} = ${first.existing.kind}
       AND ${edges.deletedAt} IS NULL
-      AND ${edges.id} IN (${sql.join(
-        entries.map((entry) => sql`${entry.existing.id}`),
-        sql`, `,
-      )})
       AND (${sql.join(plannedRows, sql` OR `)})
       AND EXISTS (SELECT 1 FROM "schema_fence")
     RETURNING *
   `;
-  return { relations: [inputDefinition, fence], update, propsOf };
+  const relations = [inputDefinition, fence, ...targets.relations];
+  return { relations, update, propsOf };
 }
 
 /**
@@ -2157,17 +2244,21 @@ function guardedEdgeUpdate(
  */
 export function buildAtomicEdgeResolvedUpdateBatch(
   tables: Tables,
+  dialect: SqlDialect,
   entries: readonly AtomicEdgeResolvedUpdateEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
+  rowLock?: RowLockClause,
 ): SQL {
   const guarded = guardedEdgeUpdate(
     tables,
+    dialect,
     entries,
     timestamp,
     schemaFence,
     schemaLockClause,
+    rowLock,
   );
   if (guarded === undefined) return sql`SELECT 1 WHERE FALSE`;
   return sql`WITH ${sql.join([...guarded.relations], sql`, `)} ${guarded.update}`;
@@ -2279,14 +2370,17 @@ export function buildVerifiedEdgeResolvedUpdate(
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
+  rowLock?: RowLockClause,
 ): SQL | undefined {
   if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
   const guarded = guardedEdgeUpdate(
     tables,
+    dialect,
     entries,
     timestamp,
     schemaFence,
     schemaLockClause,
+    rowLock,
   );
   if (guarded === undefined) return undefined;
   const { relations, update, propsOf } = guarded;
@@ -2352,19 +2446,25 @@ export function buildDeleteEdge(
  */
 export function buildDeleteEdgesBatch(
   tables: Tables,
+  dialect: SqlDialect,
   params: DeleteEdgesBatchParams,
   timestamp: string,
+  rowLock?: RowLockClause,
 ): SQL {
   const { edges } = tables;
+  const targets = edgeWriteTargetsByIds(
+    tables,
+    dialect,
+    params.graphId,
+    params.ids,
+    rowLock,
+  );
 
   return sql`
+    ${withRelations(targets.relations)}
     UPDATE ${edges}
     SET ${quotedColumn(edges.deletedAt)} = ${timestamp}
-    WHERE ${edges.graphId} = ${params.graphId}
-      AND ${edges.id} IN (${sql.join(
-        params.ids.map((id) => sql`${id}`),
-        sql`, `,
-      )})${expectedIdentityPredicate(tables, { kind: params.kind })}
+    WHERE ${targets.isTarget}${expectedIdentityPredicate(tables, { kind: params.kind })}
       AND ${edges.deletedAt} IS NULL
   `;
 }
@@ -2378,11 +2478,21 @@ export function buildDeleteEdgesBatch(
  */
 export function buildAtomicEdgeDeleteBatchWithSchemaFence(
   tables: Tables,
+  dialect: SqlDialect,
   input: AtomicEdgeDeleteBatchInput,
   timestamp: string,
   schemaLockClause: SQL,
+  rowLock?: RowLockClause,
 ): SQL {
   const { edges, schemaVersions } = tables;
+  const targets = edgeWriteTargetsByIds(
+    tables,
+    dialect,
+    input.graphId,
+    input.ids,
+    rowLock,
+    sql` AND EXISTS (SELECT 1 FROM "schema_fence")`,
+  );
 
   return sql`
     WITH "schema_fence" AS (
@@ -2392,7 +2502,10 @@ export function buildAtomicEdgeDeleteBatchWithSchemaFence(
         AND ${schemaVersions.version} = ${input.schemaFence.expectedVersion}
         AND ${schemaVersions.isActive} = TRUE
       ${schemaLockClause}
-    )
+    )${sql.join(
+      targets.relations.map((relation) => sql`, ${relation}`),
+      sql.empty(),
+    )}
     UPDATE ${edges}
     SET ${quotedColumn(edges.deletedAt)} = CASE
           WHEN ${edges.kind} = ${input.expectedKind} THEN ${timestamp}
@@ -2402,11 +2515,7 @@ export function buildAtomicEdgeDeleteBatchWithSchemaFence(
           WHEN ${edges.kind} = ${input.expectedKind} THEN ${edges.kind}
           ELSE NULL
         END
-    WHERE ${edges.graphId} = ${input.graphId}
-      AND ${edges.id} IN (${sql.join(
-        input.ids.map((id) => sql`${id}`),
-        sql`, `,
-      )})
+    WHERE ${targets.isTarget}
       AND EXISTS (SELECT 1 FROM "schema_fence")
       AND (${edges.deletedAt} IS NULL OR ${edges.kind} <> ${input.expectedKind})
     RETURNING ${edges.id}
@@ -2424,15 +2533,18 @@ export function buildFencedEdgeDelete(
   input: AtomicEdgeDeleteBatchInput,
   timestamp: string,
   schemaLockClause: SQL,
+  rowLock?: RowLockClause,
 ): SQL | undefined {
   if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
   return fencedDeleteStatement(
     tables,
     buildAtomicEdgeDeleteBatchWithSchemaFence(
       tables,
+      dialect,
       input,
       timestamp,
       schemaLockClause,
+      rowLock,
     ),
     buildSchemaFenceProbe(tables, input.schemaFence, schemaLockClause),
   );
@@ -2445,17 +2557,23 @@ export function buildFencedEdgeDelete(
  */
 export function buildHardDeleteEdgesBatch(
   tables: Tables,
+  dialect: SqlDialect,
   params: DeleteEdgesBatchParams,
+  rowLock?: RowLockClause,
 ): SQL {
   const { edges } = tables;
+  const targets = edgeWriteTargetsByIds(
+    tables,
+    dialect,
+    params.graphId,
+    params.ids,
+    rowLock,
+  );
 
   return sql`
+    ${withRelations(targets.relations)}
     DELETE FROM ${edges}
-    WHERE ${edges.graphId} = ${params.graphId}
-      AND ${edges.id} IN (${sql.join(
-        params.ids.map((id) => sql`${id}`),
-        sql`, `,
-      )})${expectedIdentityPredicate(tables, { kind: params.kind })}
+    WHERE ${targets.isTarget}${expectedIdentityPredicate(tables, { kind: params.kind })}
     RETURNING ${edges.id}
   `;
 }
@@ -2486,15 +2604,40 @@ export function buildHardDeleteEdge(
  */
 export function buildHardDeleteEdgesByNode(
   tables: Tables,
+  dialect: SqlDialect,
   graphId: string,
   nodeKind: string,
   nodeId: string,
+  rowLock?: RowLockClause,
+): SQL {
+  return hardDeleteEdgesWhere(
+    tables,
+    dialect,
+    edgeAtEitherEndpoint(tables.edges, {
+      graphId,
+      kind: nodeKind,
+      id: nodeId,
+    }),
+    rowLock,
+  );
+}
+
+/**
+ * Removes the edges matching `condition`, whose endpoints never change, and
+ * returns their ids.
+ */
+function hardDeleteEdgesWhere(
+  tables: Tables,
+  dialect: SqlDialect,
+  condition: SQL,
+  rowLock: RowLockClause | undefined,
 ): SQL {
   const { edges } = tables;
-
+  const targets = edgeWriteTargets(tables, dialect, condition, rowLock);
   return sql`
+    ${withRelations(targets.relations)}
     DELETE FROM ${edges}
-    WHERE ${edgeAtEitherEndpoint(edges, { graphId, kind: nodeKind, id: nodeId })}
+    WHERE ${targets.isTarget}
     RETURNING ${edges.id}
   `;
 }
@@ -2530,17 +2673,18 @@ function edgeAtEitherEndpointOfNodes(
  */
 export function buildHardDeleteEdgesByNodes(
   tables: Tables,
+  dialect: SqlDialect,
   graphId: string,
   nodeKind: string,
   nodeIds: readonly string[],
+  rowLock?: RowLockClause,
 ): SQL {
-  const { edges } = tables;
-
-  return sql`
-    DELETE FROM ${edges}
-    WHERE ${edgeAtEitherEndpointOfNodes(edges, graphId, nodeKind, nodeIds)}
-    RETURNING ${edges.id}
-  `;
+  return hardDeleteEdgesWhere(
+    tables,
+    dialect,
+    edgeAtEitherEndpointOfNodes(tables.edges, graphId, nodeKind, nodeIds),
+    rowLock,
+  );
 }
 
 /**

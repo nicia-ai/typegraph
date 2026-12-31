@@ -159,6 +159,7 @@ describe("edge lookups by endpoint on the SQLite delete path", () => {
         plan(
           buildHardDeleteEdgesByNode(
             tables,
+            "sqlite",
             "edge_endpoint_delete_plan",
             "Item",
             "n7",
