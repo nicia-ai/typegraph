@@ -45,18 +45,6 @@ export type DialectRecursiveQueryStrategy = "recursive_cte";
 export type DialectVectorPredicateStrategy = "native" | "unsupported";
 
 /**
- * Strategy for computing subgraph reachable-node membership.
- *
- * `"materialized-ids"` fetches the traversal closure's (kind, id) pairs in one
- * extra round trip and filters the node/edge fetches against those
- * materialized arrays. `"inline-cte"` embeds the recursive traversal CTE directly in each
- * fetch statement instead. This is a control-flow and prepared-plan choice,
- * not SQL text a token could express identically on both engines.
- */
-export type DialectSubgraphMembershipStrategy =
-  "materialized-ids" | "inline-cte";
-
-/**
  * Capability and strategy profile for a SQL dialect.
  */
 export type DialectCapabilities = Readonly<{
@@ -114,12 +102,6 @@ export type DialectCapabilities = Readonly<{
    * Whether the dialect supports fulltext MATCH predicates.
    */
   supportsFulltext: boolean;
-
-  /**
-   * Subgraph reachable-node membership strategy — see
-   * {@link DialectSubgraphMembershipStrategy}.
-   */
-  subgraphMembershipStrategy: DialectSubgraphMembershipStrategy;
 
   /** Maximum recursive stages, historical identity reconstructions, and combined subgraph plans in batchOnce. */
   maxRecursiveBatchPlans?: number;

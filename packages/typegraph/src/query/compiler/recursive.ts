@@ -181,26 +181,11 @@ function compilePathToken(
  * The composite `kind || SEP || id` path token for a node table alias, which
  * keeps same-id nodes of different kinds distinct on a recursive walk's path.
  */
-export function compileKindQualifiedPathToken(tableAlias: string): SqlFragment {
-  return compileKindQualifiedToken(
-    sql.raw(`${tableAlias}.kind`),
-    sql.raw(`${tableAlias}.id`),
-  );
-}
-
-/**
- * The composite `kind || SEP || id` token over explicit kind and id columns:
- * the SQL spelling of `kindQualifiedToken` (`utils/path.ts`), so a row's
- * token compares equal to the one JavaScript builds for the same (kind, id).
- */
-export function compileKindQualifiedToken(
-  kindColumn: SqlFragment,
-  idColumn: SqlFragment,
-): SqlFragment {
+function compileKindQualifiedPathToken(tableAlias: string): SqlFragment {
   // Parenthesized so dialect path builders that splice this fragment into a
   // larger `||` chain keep it one text operand — PostgreSQL's `text[] || x`
   // would otherwise re-associate and coerce the separator as an array literal.
-  return sql`(${kindColumn} || ${KIND_QUALIFIED_PATH_TOKEN_SEPARATOR} || ${idColumn})`;
+  return sql`(${sql.raw(`${tableAlias}.kind`)} || ${KIND_QUALIFIED_PATH_TOKEN_SEPARATOR} || ${sql.raw(`${tableAlias}.id`)})`;
 }
 
 type RecursiveQueryPassState = Readonly<{

@@ -28,6 +28,7 @@ import {
   type SubgraphOptions,
   type SubgraphResult,
 } from "../../../src/store-entry";
+import { requireDefined } from "../../../src/utils/presence";
 import type { InspectableStore, IntegrationTestContext } from "./test-context";
 
 const Show = defineNode("Show", { schema: z.object({}) });
@@ -178,6 +179,52 @@ async function seedSharedRootId(store: SharedIdStore): Promise<void> {
   await store.edges.linked.create(showA, clipK, {});
 }
 
+const LAYER_COUNT = 12;
+const LAYER_WIDTH = 5;
+
+/**
+ * A root and {@link LAYER_COUNT} layers of {@link LAYER_WIDTH} nodes, every
+ * node linked to the whole next layer: 61 nodes that 5^12 paths run through.
+ */
+async function seedLayers(store: SharedIdStore): Promise<void> {
+  const layers = [
+    ["root"],
+    ...Array.from({ length: LAYER_COUNT }, (_layer, layer) =>
+      Array.from({ length: LAYER_WIDTH }, (_node, node) => `${layer}-${node}`),
+    ),
+  ].map((ids) => ids.map((id) => ({ kind: "Show" as const, id })));
+  await store.nodes.Show.bulkCreate(
+    layers.flat().map(({ id }) => ({ id, props: {} })),
+  );
+  await store.edges.linked.bulkCreate(
+    layers
+      .slice(1)
+      .flatMap((targets, index) =>
+        requireDefined(layers[index]).flatMap((from) =>
+          targets.map((to) => ({ from, to, props: {} })),
+        ),
+      ),
+  );
+}
+
+/** `Show:a → Show:b → Show:c → Show:a`, with `Show:b → Show:b` beside it. */
+async function seedCycle(store: SharedIdStore): Promise<void> {
+  const [a, b, c] = await store.nodes.Show.bulkCreate(
+    ["a", "b", "c"].map((id) => ({ id, props: {} })),
+  );
+  for (const [from, to] of [
+    [a, b],
+    [b, c],
+    [c, a],
+    [b, b],
+  ])
+    await store.edges.linked.create(
+      requireDefined(from),
+      requireDefined(to),
+      {},
+    );
+}
+
 export function registerSubgraphSharedIdIntegrationTests(
   context: IntegrationTestContext,
 ): void {
@@ -189,6 +236,46 @@ export function registerSubgraphSharedIdIntegrationTests(
     });
 
     describe.each(READ_FORMS)("$name", (form) => {
+      // A walk that keeps a row per path does not finish.
+      it.each(["out", "both"] as const)(
+        "walks %s a graph with far more paths than nodes",
+        async (direction) => {
+          await seedLayers(store);
+
+          const result = await form.read(store, ref("Show", "root"), {
+            ...LINKED,
+            direction,
+            maxDepth: LAYER_COUNT,
+          });
+          expect(result.nodes).toHaveLength(1 + LAYER_COUNT * LAYER_WIDTH);
+          expect(result.edges).toHaveLength(
+            LAYER_WIDTH + (LAYER_COUNT - 1) * LAYER_WIDTH ** 2,
+          );
+        },
+      );
+
+      it.each(["out", "both"] as const)(
+        "returns the same nodes of a cycle %s under either cycle policy",
+        async (direction) => {
+          await seedCycle(store);
+          const reach = {
+            out: [["a"], ["a", "b"], ["a", "b", "c"], ["a", "b", "c"]],
+            both: [["a"], ["a", "b", "c"], ["a", "b", "c"], ["a", "b", "c"]],
+          }[direction];
+
+          for (const cyclePolicy of ["prevent", "allow"] as const)
+            for (const [maxDepth, ids] of reach.entries()) {
+              const result = await form.read(store, ref("Show", "a"), {
+                ...LINKED,
+                direction,
+                maxDepth,
+                cyclePolicy,
+              });
+              expect(result.nodes.map((node) => node.id)).toEqual(ids);
+            }
+        },
+      );
+
       it("does not follow the edges of an unreached node that shares an id", async () => {
         await seedUnreachableSharedId(store);
 

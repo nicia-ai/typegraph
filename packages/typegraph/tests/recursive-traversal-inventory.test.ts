@@ -1,7 +1,7 @@
 /**
  * THE INVENTORY RATCHET for `WITH RECURSIVE` emission in `src/**` (I1).
  *
- * The invariant it enforces: **exactly ten `WITH RECURSIVE` emission sites
+ * The invariant it enforces: **exactly nine `WITH RECURSIVE` emission sites
  * exist in `src/**`, in both directions** — a site in the tree with no
  * matching entry fails, and an entry matching no site in the tree fails —
  * **and exactly one `assumeRecursiveTraversalSupported` call site exists**,
@@ -21,7 +21,7 @@
  * and `query/compiler/emitter/recursive.ts:13`, sit in files that also hold
  * a real site, so they do not change the file-set count.) A ratchet keyed
  * on the file set would have failed on arrival at 8. The fix is to key on
- * `(file, line)` after parsing comments out, so the ten emission sites are
+ * `(file, line)` after parsing comments out, so the nine emission sites are
  * counted and the four comment occurrences are not.
  *
  * ## Honest statement of its limits
@@ -87,7 +87,7 @@
  *
  * Comment stripping is done by parsing with `ts.createSourceFile` and walking
  * the resulting AST (`ts.forEachChild`), not with a bare `ts.createScanner`
- * token loop or a regex: every one of the ten sites lives inside a tagged
+ * token loop or a regex: every one of the nine sites lives inside a tagged
  * template with `${...}` interpolations, and a scanner that re-enters a
  * template body after a `}` re-lexes it as ordinary source — which mis-lexes
  * apostrophes and `--` inside the embedded SQL and can blank or swallow real
@@ -117,7 +117,7 @@ const RECURSION_PHRASE = "WITH RECURSIVE";
  * case. A same-case single-space `String.prototype.indexOf` would miss a
  * hand-written `with\n  recursive` (an actual line break) inside a tagged
  * template in BOTH ratchet directions (no `undeclared` row because the
- * phrase never matches, and no `stale` row because the ten declared sites
+ * phrase never matches, and no `stale` row because the nine declared sites
  * are unaffected); the `\n`/`\r`/`\t` alternation closes the same gap for
  * the escape-sequence spelling of the same shape (`` `WITH\n  RECURSIVE` ``
  * written literally, not a real newline), which a whitespace-only pattern
@@ -141,7 +141,7 @@ type FoundSite = Readonly<{
   line: string;
 }>;
 
-/** A declared site: where it is, which of the ten/one it is, and why. */
+/** A declared site: where it is, which of the nine/one it is, and why. */
 type InventoryEntry = Readonly<{
   /** Path relative to `packages/typegraph/src`. */
   file: string;
@@ -154,11 +154,10 @@ type InventoryEntry = Readonly<{
 }>;
 
 /**
- * The ten `WITH RECURSIVE` emission sites, measured on this branch (reproduced from `grep -rn "WITH RECURSIVE" src
- * --include=*.ts`) — sites G onward were added after that batch: site H (the
- * composition closure's exhaustive, set-semantics walk) in place of the
- * hop-bounded directed builder it replaced, site I (the acyclicity probe),
- * and site J (the graph-storage distinct graph id walk).
+ * The nine `WITH RECURSIVE` emission sites, measured on this branch (reproduced from `grep -rn "WITH RECURSIVE" src
+ * --include=*.ts`) — sites G onward were added after that batch: site I (the acyclicity probe)
+ * and site J (the graph-storage distinct graph id walk). There is no site H:
+ * the composition closure is an entry of site B's or G's list.
  */
 const EMISSION_SITES: readonly InventoryEntry[] = [
   {
@@ -170,17 +169,10 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "store/recursive-cte.ts",
-    line: "return sql`WITH RECURSIVE reachable AS (${prepared.baseCase} UNION ALL ${recursiveCase})`;",
+    line: "return sql`WITH RECURSIVE reachable AS (${prepared.baseCase} UNION ${recursiveCase})`;",
     site: "B",
     reason:
       "buildReachableCte compiles a fixed/variable-length traversal into a bounded reachable set.",
-  },
-  {
-    file: "store/recursive-cte.ts",
-    line: "return sql`WITH RECURSIVE reachable(id, kind) AS (${prepared.baseCase} UNION ${recursiveCase})`;",
-    site: "H",
-    reason:
-      "buildExhaustiveDirectedReachableCte compiles the composition closure subgraph({ composition: true }) reads as a SET-SEMANTICS walk: `UNION` over an (id, kind) frontier, bounded by its visited set with no hop ceiling, because a truncated prefix of a part tree is not an owned unit. Shares its node and kind filters with the hop-bounded builders via prepareReachableFilters, and reads its edge rows by composition membership rather than the read's validity window.",
   },
   {
     file: "identity/service-read.ts",
@@ -212,7 +204,7 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "store/recursive-cte.ts",
-    line: "return sql`WITH RECURSIVE ${sql.raw(WINDOWED_EDGES_CTE)} AS (${windowedEdges}), reachable AS (${prepared.baseCase} UNION ALL ${recursiveCase})`;",
+    line: "return sql`WITH RECURSIVE ${sql.raw(WINDOWED_EDGES_CTE)} AS (${windowedEdges}), reachable AS (${prepared.baseCase} UNION ${recursiveCase})`;",
     site: "G",
     reason:
       "buildReachableCte ranks each requested edge kind before expanding the bounded reachable set.",
@@ -570,7 +562,7 @@ describe("recursion inventory ratchet", () => {
     // test guards against) matches none of these four lines, so a new
     // eleventh emission site written in any of these shapes would be
     // invisible in BOTH ratchet directions: no `undeclared` row (the
-    // phrase never matches) and no `stale` row (the ten declared sites are
+    // phrase never matches) and no `stale` row (the nine declared sites are
     // unaffected). The fourth shape — `\n` typed literally as two source
     // characters (backslash, then `n`), never a real line break — is the
     // escape-sequence bypass the checkpoint measured as still invisible

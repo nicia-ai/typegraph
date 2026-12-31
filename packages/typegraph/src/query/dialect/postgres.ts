@@ -253,7 +253,6 @@ export const postgresDialect: BuiltinDialectAdapter = {
     // Fluent recursion measured ~25/100/531 MiB at 25/100/500 stages (#839).
     // One allowance covers all recursive plans, including identity reconstruction.
     maxRecursiveBatchPlans: 25,
-    subgraphMembershipStrategy: "materialized-ids",
     textIndexOrderIsBinary: false,
     textAdmitsNul: false,
     jsonIntegersReadAsInt64: false,
