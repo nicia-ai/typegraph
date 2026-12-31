@@ -169,19 +169,6 @@ describe("schema-fenced edge batches on a real PostgreSQL engine", () => {
       ).rejects.toMatchObject({
         details: { endpoint: "to", nodeId: "missing-company" },
       });
-      // This id exists, but only as a node of another kind.
-      const personId = asNodeId<typeof Company>(from.id);
-      await expect(
-        store.edges.worksAt.bulkInsert([
-          {
-            from,
-            to: { kind: "Company", id: personId },
-            props: { role: "Unknown" },
-          },
-        ]),
-      ).rejects.toMatchObject({
-        details: { endpoint: "to", nodeId: from.id },
-      });
       await expect(store.edges.worksAt.count()).resolves.toBe(2);
     } finally {
       await backend.close();
@@ -275,26 +262,29 @@ describe("schema-fenced edge batches on a real PostgreSQL engine", () => {
       const staleResult = await client.query(stale.sql, stale.params);
       expect(staleResult.rows).toEqual([]);
 
-      const missing = compile(
-        buildInsertEdgesBatchWithSchemaFence(
-          tables,
-          "postgres",
-          [
-            {
-              ...params[0],
-              id: "missing-edge",
-              toId: "missing-company",
-            },
-          ],
-          timestamp,
-          schemaFence,
-          drizzleSql`FOR SHARE`,
-          NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint,
-        ),
-      );
-      await expect(client.query(missing.sql, missing.params)).rejects.toThrow(
-        /not-null constraint|null value/i,
-      );
+      // An id no node has, and one only a node of another kind has.
+      for (const missingId of ["missing-company", from.id]) {
+        const missing = compile(
+          buildInsertEdgesBatchWithSchemaFence(
+            tables,
+            "postgres",
+            [
+              {
+                ...params[0],
+                id: "missing-edge",
+                toId: missingId,
+              },
+            ],
+            timestamp,
+            schemaFence,
+            drizzleSql`FOR SHARE`,
+            NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint,
+          ),
+        );
+        await expect(client.query(missing.sql, missing.params)).rejects.toThrow(
+          /not-null constraint|null value/i,
+        );
+      }
       await expect(store.edges.worksAt.count()).resolves.toBe(2);
     } finally {
       await backend.close();
