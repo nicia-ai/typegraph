@@ -190,6 +190,27 @@ const EACH_ANSWER: readonly Step[] = [
   { action: "compareAndSet", expected: { step: 1 }, patch: { step: 3 } },
 ];
 
+/**
+ * Leaves a released claim on the key the task had before its delete. The
+ * transaction claims every key anew and drops it; the one statement writes only
+ * the claims that change.
+ */
+const LEAVES_A_RELEASED_CLAIM: readonly Step[] = [
+  { action: "delete" },
+  { action: "create", props: { due: DAYS[1], slug: "one" } },
+  {
+    action: "compareAndSet",
+    expected: { due: DAYS[1] },
+    patch: { title: undefined },
+  },
+];
+
+/** A released claim of a live node holds nothing and answers no lookup. */
+const WITHOUT_INERT_CLAIMS = `AND NOT (deleted_at IS NOT NULL AND EXISTS (
+  SELECT 1 FROM typegraph_nodes AS owner
+  WHERE owner.graph_id = stored.graph_id AND owner.kind = stored.concrete_kind
+    AND owner.id = stored.node_id AND owner.deleted_at IS NULL))`;
+
 describe("recorded compare-and-set", () => {
   let paths: RecordedPaths<typeof fusedGraph, typeof portableGraph>;
 
@@ -207,7 +228,7 @@ describe("recorded compare-and-set", () => {
       const { rows } = await paths.client.query<{
         row: Record<string, unknown>;
       }>(
-        `SELECT to_jsonb(stored) - 'graph_id' AS row FROM typegraph_${table} AS stored WHERE graph_id = $1`,
+        `SELECT to_jsonb(stored) - 'graph_id' AS row FROM typegraph_${table} AS stored WHERE graph_id = $1 ${table === "node_uniques" ? WITHOUT_INERT_CLAIMS : ""}`,
         [store.graphId],
       );
       const kept = rows.map(({ row }) =>
@@ -257,7 +278,7 @@ describe("recorded compare-and-set", () => {
       ),
       {
         numRuns: propertyRuns({ ci: 60, local: 40 }),
-        examples: [[[...EACH_ANSWER]]],
+        examples: [[[...EACH_ANSWER]], [[...LEAVES_A_RELEASED_CLAIM]]],
       },
     );
     expect(answers).toEqual(new Set([true, false, "refused"]));
