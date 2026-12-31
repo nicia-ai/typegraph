@@ -168,6 +168,13 @@ const POSTGRES_DRIVERS: ReadonlySet<IntegrationLaneDriver> = new Set([
   "postgres-js",
 ]);
 
+/** Whether `statement` is TypeGraph planting its transaction marker. */
+function isMarkerPlant(statement: Readonly<{ text: string }>): boolean {
+  return /^set local typegraph\.transaction_marker\b/iu.test(
+    statement.text.trim(),
+  );
+}
+
 /**
  * A member's disposition: a read (refused inside a unit, and in flight until
  * it settles), a call (refused inside a unit), a call that is synchronous by
@@ -1941,7 +1948,9 @@ export function registerTransactionRootAdmissionTests(
       // statements is refused before it issues any, and the member settles as
       // it does alone. The pause is the traced driver's: the other call starts
       // synchronously when the member's second statement (its first, if it
-      // issues one) reaches the driver.
+      // issues one) reaches the driver. A member whose only traced statement is
+      // the transaction's marker is skipped: its own statement failed in the
+      // driver before it was sent, so nothing of it is open to start between.
       it("refuses a unit and a read started between a member's statements, and the member settles as it does alone", async () => {
         const lane = await openLane();
         const observed: Record<string, unknown> = {};
@@ -1964,10 +1973,13 @@ export function registerTransactionRootAdmissionTests(
                 return {
                   outcome: outcomeLine(invocation),
                   statements: lane.connection.statements().length,
+                  sentItsOwn: lane.connection
+                    .statements()
+                    .some((statement) => !isMarkerPlant(statement)),
                 };
               },
             );
-            if (alone === undefined || alone.statements === 0) continue;
+            if (alone?.sentItsOwn !== true) continue;
             await inCallerTransaction(lane, async (overCaller, fixture) => {
               const args = argumentsOf(call.path, fixture);
               let unitRan = false;

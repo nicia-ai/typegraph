@@ -526,9 +526,7 @@ describe("projectBackendWithout narrows off the source's own keys", () => {
     expect("executeRaw" in narrowed).toBe(false);
     expect(narrowed.transactionWithNative).toBeInstanceOf(Function);
     expect(narrowed.adoptTransaction).toBeInstanceOf(Function);
-    expect(
-      sharesSerializedTransactionResource(narrowed as GraphBackend, adapter),
-    ).toBe(true);
+    expect(sharesSerializedTransactionResource(narrowed, adapter)).toBe(true);
   });
 
   it("retains members a class-implemented backend keeps on its prototype", () => {

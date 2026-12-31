@@ -36,7 +36,7 @@ const Task = defineNode("Task", {
     })
     // Only the whole row can be judged by it.
     .refine(({ owner, step }) => step !== 3 || owner !== undefined, {
-      message: "step 3 needs an owner",
+      error: "step 3 needs an owner",
     }),
 });
 

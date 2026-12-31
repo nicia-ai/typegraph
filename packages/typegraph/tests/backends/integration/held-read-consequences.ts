@@ -80,7 +80,7 @@ const HrRange = defineNode("HrRange", {
       max: z.number().optional(),
     })
     .refine((range) => range.max === undefined || range.min <= range.max, {
-      message: "min must not exceed max",
+      error: "min must not exceed max",
     }),
 });
 

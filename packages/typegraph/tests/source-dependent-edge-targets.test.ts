@@ -326,7 +326,8 @@ describe("Source-dependent edge targets (Issue #603)", () => {
       ).rejects.toThrow(EndpointPairError);
 
       const thrownError = await store.edges.dependsOn
-        .create(task1, course1 as unknown as NodeRef<typeof Task>)
+        // @ts-expect-error -- the wrong target kind is the subject
+        .create(task1, course1)
         .catch((error: unknown) => error);
       expect(thrownError).toBeInstanceOf(EndpointPairError);
       const pairError = thrownError as EndpointPairError;
@@ -1007,7 +1008,7 @@ describe("Source-dependent edge targets (Issue #603)", () => {
       });
 
       expect(isEdgeTargetMap(edge.to)).toBe(true);
-      expect(Object.hasOwn(edge.to as object, PROTO_KEY)).toBe(true);
+      expect(Object.hasOwn(edge.to, PROTO_KEY)).toBe(true);
 
       const protoGraph = defineGraph({
         id: "proto_graph",

@@ -1662,6 +1662,15 @@ async function run(): Promise<void> {
       } as const;
     },
   );
+  // The extractor bundles its own compiler, and TypeScript 6 no longer loads
+  // every installed `@types` package unless it is named. The declarations use
+  // Node globals such as `AbortSignal`.
+  const overrideTsconfig = {
+    extends: path.join(PACKAGE_FOLDER, "tsconfig.json"),
+    compilerOptions: { types: ["node"] },
+    include: [],
+    files: reports.map((report) => report.mainEntryPointFilePath),
+  };
   const expectedReportFiles: ReadonlySet<string> = new Set<string>(
     reports.map((report) => report.reportFileName),
   );
@@ -1690,6 +1699,7 @@ async function run(): Promise<void> {
       configObject: {
         ...baseConfig,
         mainEntryPointFilePath: report.mainEntryPointFilePath,
+        compiler: { ...baseConfig.compiler, overrideTsconfig },
         apiReport: {
           ...baseConfig.apiReport,
           enabled: apiReport.enabled,

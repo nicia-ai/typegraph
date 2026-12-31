@@ -18,12 +18,9 @@ SQLite is ideal for development, testing, single-server deployments, and embedde
 ### Quick Setup
 
 For local Node.js applications that do not need the underlying connection, use
-the managed SQLite Store. The npm override keeps Drizzle's optional postgres-js
-peer on the supported 3.x line without installing the driver. For existing
-projects, see [npm peer resolution](/troubleshooting#npm-reports-eresolve-for-postgres).
+the managed SQLite Store.
 
 ```bash
-npm pkg set 'overrides.drizzle-orm.postgres=^3.4.0'
 npm install @nicia-ai/typegraph zod drizzle-orm better-sqlite3
 ```
 
@@ -436,7 +433,7 @@ default for Node serverless platforms and Bun. Fully tested against TypeGraph's 
 and integration suites.
 
 ```bash
-npm install postgres@^3.4.0 drizzle-orm
+npm install postgres drizzle-orm
 ```
 
 ```typescript
@@ -458,6 +455,12 @@ const [store] = await createStoreWithSchema(graph, backend);
 Transactions go through `sql.begin(fn)`; TypeGraph handles this automatically via
 Drizzle's `db.transaction()`. Isolation levels are honored the same way as with
 node-postgres.
+
+Both postgres-js 3 (3.4 and later) and postgres-js 4 are supported. They differ in one
+way inside a transaction: when a parameter cannot be serialized, for example a circular
+object sent as JSON, postgres-js 4 aborts the transaction on the server, while
+postgres-js 3 left it open to further statements. With either version TypeGraph rejects
+the transaction, even when your callback caught the error.
 
 ### Neon serverless (WebSockets)
 
@@ -2126,7 +2129,9 @@ it opened, whose callback returned normally, committed:
   transaction refuses (two statements, on such clients only). postgres-js does not expose the
   reply of the `COMMIT` that `sql.begin()` sends; instead it refuses to commit a
   transaction in which a statement failed, rolls back, and rejects with that
-  failure, which the backend reports as the rollback it is. A rolled-back
+  failure, which the backend reports as the rollback it is. postgres-js 4 also
+  rejects when that `COMMIT` is answered with `ROLLBACK`, which the backend
+  reports the same way; postgres-js 3 resolves. A rolled-back
   transaction rejects with `TransactionRolledBackError`; a statement TypeGraph
   sends before the `COMMIT` and that the aborted transaction refuses (`25P02`)
   is reported the same way. A clean transaction sends exactly what it sent
@@ -3378,7 +3383,7 @@ connection would refuse work that succeeds.
 | Default-size pools, `neon-http`, D1, RDS Data API, remote libSQL (`http` / `ws`)               | — deliberately not | Each statement gets an independent connection; refusing would refuse work that succeeds                          |
 | `expo-sqlite`, `op-sqlite`, `sqlite-proxy`, `pg-proxy`, a bespoke adapter                      | ✗ **declare it**   | Serialized in fact, but the client exposes no shape TypeGraph can attribute to a known driver                    |
 | Bun `SQL` (Postgres) at `{ max: 1 }`                                                           | ✗ **declare it**   | The cap is readable, but nothing identifies the driver, and a cap on an unknown client is not evidence           |
-| postgres-js with a non-numeric string cap other than one, e.g. `?max=5`                        | ✗ **declare it**   | Opens exactly one connection today only because postgres-js does not coerce the value — marking it would encode an upstream bug that will one day be fixed |
+| postgres-js 3 with a string cap other than one, e.g. `?max=5`                                  | ✗ **declare it**   | Opens exactly one connection, because version 3 does not turn the value into a number. Version 4 opens the five, and needs no declaration                  |
 
 For the rows marked **declare it**, tell TypeGraph what it cannot see. The
 option is on `createSqliteBackend` and `createPostgresBackend` — the two

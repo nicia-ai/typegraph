@@ -1484,7 +1484,7 @@ function registerInterleavedUpdateCases(context: IntegrationTestContext): void {
 
         expect({
           name: (updated as Record<string, unknown>)["name"],
-          stored: shape.storedText(updated as Record<string, unknown>),
+          stored: shape.storedText(updated),
           claims: await liveClaims(
             interleaver.backend,
             graphId,

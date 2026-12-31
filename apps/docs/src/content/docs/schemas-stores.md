@@ -2440,7 +2440,9 @@ answers the closing `COMMIT` of an aborted transaction with `ROLLBACK` instead o
 TypeGraph reads that reply (node-postgres, neon-serverless, PGlite) and rejects with a
 `TransactionRolledBackError` instead of resolving. postgres-js does not expose the reply; it
 refuses to commit a transaction in which a statement failed and rolls back instead, which TypeGraph
-reports as the same error. Work TypeGraph does after the callback returns (a history store's
+reports as the same error. postgres-js 4 also rejects when the reply to its `COMMIT` is `ROLLBACK`,
+and TypeGraph reports that too; postgres-js 3 resolves in that case, so on version 3 a rollback the
+driver did not notice stays unreported. Work TypeGraph does after the callback returns (a history store's
 capture flush, the revision clock) can meet the aborted transaction first; it is refused, and that
 too is reported as a `TransactionRolledBackError`.
 

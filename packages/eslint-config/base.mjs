@@ -70,6 +70,13 @@ export const baseTypeScriptRules = {
   "@typescript-eslint/no-non-null-assertion": "error",
   "@typescript-eslint/no-unnecessary-type-arguments": "off",
   "@typescript-eslint/no-unnecessary-type-parameters": "off",
+  // An annotation that repeats the inferred type still states a contract.
+  "@typescript-eslint/no-unnecessary-type-annotations": "off",
+  // Exhaustive switches return the `never` value they narrowed to.
+  "@typescript-eslint/no-unsafe-never": "off",
+  // Drizzle's table and database types are classes whose values it builds
+  // from factories and proxies.
+  "@typescript-eslint/no-unsafe-class-instance-assignment": "off",
   "@typescript-eslint/only-throw-error": "off",
   // typescript-eslint 8.70's strict config adds `no-generated-empty-object-type`
   // and widens `no-meaningless-void-operator` to flag `void identifier;`, the

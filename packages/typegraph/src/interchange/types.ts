@@ -57,7 +57,7 @@ const AcceptedFormatVersionSchema = z.enum(["1.0", "2.0", "3.0"]);
 const PortableTimestampSchema = z.iso
   .datetime()
   .refine((value) => isPortableTimestamp(value), {
-    message:
+    error:
       "Expected canonical UTC ISO 8601 (YYYY-MM-DDTHH:mm:ss.sssZ) in the years 0001 to 9999; convert with new Date(value).toISOString().",
   });
 
@@ -220,7 +220,7 @@ export const InterchangeIdentityTransitionSchema = z.object({
   recordedRevision: z
     .number()
     .refine((revision) => isRecordedRevision(revision), {
-      message: "recordedRevision is outside the recorded-revision range",
+      error: "recordedRevision is outside the recorded-revision range",
     }),
   recordedAt: PortableTimestampSchema,
   validAt: PortableTimestampSchema,

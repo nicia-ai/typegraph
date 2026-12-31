@@ -320,7 +320,7 @@ export function registerReadEntryPointIntegrationTests(
         "executeOn(other database's transaction, adopted here)": {
           run: (read) =>
             otherBackend.transactionWithNative((_transaction, native) =>
-              read.executeOn(backend.adoptTransaction(native as never)),
+              read.executeOn(backend.adoptTransaction(native)),
             ),
           rows: "other database",
         },

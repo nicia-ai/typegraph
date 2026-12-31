@@ -198,7 +198,7 @@ const indexWhereExpressionZod: z.ZodType<IndexWhereExpressionShape> = z.lazy(
 // without an `as unknown` cast at the parse boundary in `manager.ts`.
 const jsonPointerZod = z.custom<JsonPointer>(
   (value) => typeof value === "string",
-  { message: "Expected a JSON pointer string" },
+  { error: "Expected a JSON pointer string" },
 );
 
 const nodeIndexKeyZod = z.discriminatedUnion("type", [

@@ -7,7 +7,7 @@
  * Skipped automatically when `POSTGRES_URL` is unset.
  */
 import { drizzle } from "drizzle-orm/node-postgres";
-import { Pool, type PoolConfig } from "pg";
+import { Pool, type PoolConfig, types } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -28,7 +28,7 @@ const graph = defineGraph({
   edges: {},
 });
 
-const INT8_OID = 20;
+const INT8_OID = types.builtins.INT8;
 /** Fractions PostgreSQL shortens, omits, and that go past a millisecond. */
 const STORED = [
   "2026-12-30T09:51:00.120Z",

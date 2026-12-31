@@ -5,7 +5,7 @@
  */
 import { sql as drizzleSql } from "drizzle-orm";
 import { drizzle, type PostgresJsDatabase } from "drizzle-orm/postgres-js";
-import postgres, { type Sql } from "postgres";
+import type { Sql } from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { createPostgresTransactionSession } from "../../../src/backend/drizzle/execution/postgres-transaction-session";
@@ -13,6 +13,7 @@ import type { NativeHandle } from "../../../src/backend/native-transaction-handl
 import { CompilerInvariantError } from "../../../src/errors";
 import { requireDefined } from "../../../src/utils/presence";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
+import { POSTGRES_JS_VERSIONS } from "./postgres-js-versions";
 
 const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
 const OVERLAP_CODE = "OVERLAPPING_SAVEPOINT_SCOPES";
@@ -41,6 +42,10 @@ function adoptingSession(transaction: PostgresJsDatabase) {
 async function settle(scope: Promise<void>): Promise<unknown> {
   const [outcome] = await Promise.allSettled([scope]);
   return outcome.status === "rejected" ? outcome.reason : outcome.value;
+}
+
+function errorCodeOf(error: unknown): unknown {
+  return error instanceof Error ? Reflect.get(error, "code") : error;
 }
 
 async function labels(): Promise<readonly string[]> {
@@ -111,11 +116,11 @@ async function overlapThenWrite(label: string) {
   return { ...requireDefined(outcome), transactionFailure };
 }
 
-describe.runIf(process.env["POSTGRES_URL"])(
-  "postgres-js overlapping driver savepoint scopes",
-  () => {
+describe.runIf(process.env["POSTGRES_URL"]).each(POSTGRES_JS_VERSIONS)(
+  "$name overlapping driver savepoint scopes",
+  ({ connect, reportsServerRollback }) => {
     beforeAll(async () => {
-      client = postgres(TEST_DATABASE_URL, { max: 2 });
+      client = connect(TEST_DATABASE_URL, { max: 2 });
       db = drizzle(client);
       await db.execute(
         drizzleSql.raw(`CREATE TABLE IF NOT EXISTS ${TABLE} (label text)`),
@@ -140,9 +145,12 @@ describe.runIf(process.env["POSTGRES_URL"])(
       }
       // Rolling back to the destroyed inner savepoint aborts the transaction.
       // postgres-js 3 resolves after COMMIT even when the server replies
-      // ROLLBACK. The missing pre-savepoint row proves the actual outcome.
+      // ROLLBACK; version 4 rejects. The missing pre-savepoint row proves the
+      // actual outcome.
       expect(result.innerFailure).toMatchObject({ code: "3B001" });
-      expect(result.transactionFailure).toBeUndefined();
+      expect(errorCodeOf(result.transactionFailure)).toBe(
+        reportsServerRollback ? "TRANSACTION_ROLLED_BACK" : undefined,
+      );
       expect(await labels()).toEqual([]);
     });
 

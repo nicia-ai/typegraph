@@ -9,18 +9,10 @@ This guide covers common issues and their solutions when working with TypeGraph.
 
 ### npm reports ERESOLVE for postgres
 
-npm can select postgres-js 4 through Drizzle's optional peer even for a SQLite
-project. TypeGraph supports postgres-js 3.4 and later 3.x releases. In a new
-npm project, run the following command at the application root and retry the install.
-
-```bash
-npm pkg set 'overrides.drizzle-orm.postgres=^3.4.0'
-```
-
-This entry constrains Drizzle's optional peer without installing a PostgreSQL
-driver. In an existing project, merge it with any existing Drizzle overrides in
-the root `package.json`. If your application uses postgres-js directly, also
-install `postgres@^3.4.0`. Applications using `pg` can keep that driver.
+TypeGraph 0.76 and earlier accept only postgres-js 3, while npm selects postgres-js 4
+through Drizzle's optional peer, even for a SQLite project. Upgrade TypeGraph: later
+versions accept both majors. If you added `overrides.drizzle-orm.postgres` to work around
+this, remove it.
 
 ### "Cannot find module '@nicia-ai/typegraph'"
 
@@ -29,7 +21,6 @@ install `postgres@^3.4.0`. Applications using `pg` can keep that driver.
 **Solution:**
 
 ```bash
-npm pkg set 'overrides.drizzle-orm.postgres=^3.4.0'
 npm install @nicia-ai/typegraph zod drizzle-orm
 ```
 

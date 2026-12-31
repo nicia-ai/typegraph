@@ -30,7 +30,9 @@
  *   function private to `begin`, so its tag is not reachable. The driver
  *   itself tracks every statement of the transaction and, when one failed,
  *   rolls back and rejects with that failure instead of sending `COMMIT`.
- *   That refusal is the evidence on postgres-js ({@link attemptFailure}).
+ *   postgres-js 4 also reads the tag itself and rejects when it is not
+ *   `COMMIT`; postgres-js 3 resolves. Those rejections are the evidence on
+ *   postgres-js ({@link attemptFailure}).
  *
  * Tag `COMMIT`: committed. Tag `ROLLBACK`: {@link TransactionRolledBackError}
  * (`detectedBy: "commit-reply"`), whose `cause` is the first engine error the
@@ -107,6 +109,7 @@ import { sql } from "../../../query/sql-fragment";
 import {
   carriesEngineSqlState,
   errorChain,
+  isDriverRollbackReport,
   isPostgresFailedTransactionError,
   isTransactionOutcomeUnknown,
 } from "../../../utils/sql-errors";
@@ -1040,12 +1043,15 @@ async function createTransactionEvidence(
  * - the driver rolling back and rethrowing a failure the transaction's own
  *   statements met, rather than committing (postgres-js), is the rolled-back
  *   transaction it reports (`detectedBy: "driver"`);
+ * - the driver reporting, once the attempt was handed to it, that the server
+ *   answered its `COMMIT` with `ROLLBACK` (postgres-js 4) is that rolled-back
+ *   transaction (`detectedBy: "commit-reply"`);
  * - anything else propagates unchanged.
  *
  * After a port was handed out, no failure may reach a retry loop as
- * retryable: a refusal of an aborted transaction, the driver's substitution,
- * or a failure the backend's conflict classifier accepts is an unknown
- * outcome with that failure as its `cause`. Any other rejection is the
+ * retryable: a refusal of an aborted transaction, the driver's substitution or
+ * rollback report, or a failure the backend's conflict classifier accepts is
+ * an unknown outcome with that failure as its `cause`. Any other rejection is the
  * callback's own error, which no retry loop re-runs, and propagates
  * unchanged.
  */
@@ -1068,6 +1074,8 @@ function attemptFailure(
     typeof error === "object" &&
     error !== null &&
     evidence.failures.has(error);
+  const reportedByDriver =
+    evidence.handedToDriver && isDriverRollbackReport(error);
   const refusedAsAborted =
     isPostgresFailedTransactionError(error) ||
     isOwnEngineAbortRefusal(evidence, error);
@@ -1075,11 +1083,12 @@ function attemptFailure(
     if (refusedAsAborted) {
       return releasedAttemptFailed(evidence.firstEngineError ?? error);
     }
-    return substitutedByDriver || isConflict(error) ?
+    return substitutedByDriver || reportedByDriver || isConflict(error) ?
         releasedAttemptFailed(error)
       : error;
   }
   if (substitutedByDriver) return rolledBack(evidence, "driver");
+  if (reportedByDriver) return rolledBack(evidence, "commit-reply");
   if (refusedAsAborted) return rolledBack(evidence, "refused-statement");
   return error;
 }

@@ -34,16 +34,16 @@
     "release": "turbo run build --filter='!@nicia-ai/typegraph-docs' && changeset publish"
   },
   "devDependencies": {
-    "@changesets/changelog-github": "^1.0.1",
-    "@changesets/cli": "^3.0.3",
+    "@changesets/changelog-github": "^2.0.1",
+    "@changesets/cli": "^3.2.0",
     "@typegraph/eslint-config": "workspace:*",
-    "knip": "^6.38.0",
-    "markdownlint-cli2": "^0.23.3",
-    "npm-run-all2": "^9.0.3",
-    "prettier": "^3.9.9",
-    "prettier-plugin-astro": "^1.0.1",
-    "tsx": "^4.23.15",
-    "turbo": "^2.11.3",
+    "knip": "^6.59.0",
+    "markdownlint-cli2": "^0.25.0",
+    "npm-run-all2": "^9.1.0",
+    "prettier": "^3.10.3",
+    "prettier-plugin-astro": "^1.1.2",
+    "tsx": "^4.23.18",
+    "turbo": "^2.11.19",
     "typescript": "^5.9.3"
   }
 }

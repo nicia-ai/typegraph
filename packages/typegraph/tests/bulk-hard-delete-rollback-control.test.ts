@@ -12,7 +12,6 @@ import {
   deriveBackend,
   projectBackendWithout,
 } from "../src/backend/derive-backend";
-import type { TransactionBackend } from "../src/backend/types";
 import { createTestBackend } from "./test-utils";
 
 const Note = defineNode("Note", { schema: z.object({ text: z.string() }) });
@@ -29,12 +28,7 @@ describe("bulkHardDelete in a transaction whose target lacks executeStatement", 
     const backend = deriveBackend(root, {
       transaction(callback, options) {
         return root.transaction(
-          (raw) =>
-            callback(
-              projectBackendWithout(raw, [
-                "executeStatement",
-              ]) as unknown as TransactionBackend,
-            ),
+          (raw) => callback(projectBackendWithout(raw, ["executeStatement"])),
           options,
         );
       },
@@ -71,12 +65,7 @@ describe("bulkHardDelete in a transaction whose target lacks executeStatement", 
     const backend = deriveBackend(root, {
       transaction(callback, options) {
         return root.transaction(
-          (raw) =>
-            callback(
-              projectBackendWithout(raw, [
-                "executeStatement",
-              ]) as unknown as TransactionBackend,
-            ),
+          (raw) => callback(projectBackendWithout(raw, ["executeStatement"])),
           options,
         );
       },

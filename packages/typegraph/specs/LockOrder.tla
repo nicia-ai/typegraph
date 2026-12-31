@@ -614,8 +614,8 @@ Spec == Init /\ [][Next]_vars
 (* No set of transactions in which every member waits for another member:  *)
 (* the wait-for graph has no cycle.                                        *)
 DeadlockFree ==
-  \A waiting \in SUBSET Txs :
-    waiting = {} \/ \E t \in waiting : \A u \in waiting : ~WaitsFor(t, u)
+  \A blocked \in SUBSET Txs :
+    blocked = {} \/ \E t \in blocked : \A u \in blocked : ~WaitsFor(t, u)
 (* The disjoint control must not even block across its two families. *)
 NoCrossFamilyWaits ==
   \A t, u \in Txs : family[t] # family[u] => ~WaitsFor(t, u)

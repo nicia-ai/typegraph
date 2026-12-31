@@ -995,9 +995,9 @@ export function registerOntologyTypedSubsumptionIntegrationTests(
       });
       expect(polymorphic.slice(0, 2)).toEqual(exact);
       expect(polymorphic[2]?.title).toBe("charlie");
-      expect(polymorphic[2]?.tags ?? undefined).toBeUndefined();
-      expect(polymorphic[2]?.featured ?? undefined).toBeUndefined();
-      expect(polymorphic[2]?.info ?? undefined).toBeUndefined();
+      expect(polymorphic[2]?.tags).toBeUndefined();
+      expect(polymorphic[2]?.featured).toBeUndefined();
+      expect(polymorphic[2]?.info).toBeUndefined();
     });
 
     it("filters, orders and groups by a parent property a subclass omits or narrows", async () => {

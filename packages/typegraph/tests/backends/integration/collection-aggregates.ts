@@ -942,6 +942,7 @@ export function registerCollectionAggregateIntegrationTests(
               "dotted.key": fields.person.name,
               'quoted"key': expr.literal(true),
               ["__proto__"]: fields.person.name,
+              // eslint-disable-next-line @typescript-eslint/no-base-to-string -- a field that happens to be named after an Object member
               ["constructor"]: expr.literal(false),
               elementFields: fields.person.name,
               ...wideFields,

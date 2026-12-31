@@ -1087,6 +1087,20 @@ function typeGraphErrorCode(link: unknown): unknown {
 }
 
 /**
+ * Whether `error` is postgres-js 4 saying that the server answered the
+ * driver's `COMMIT` with `ROLLBACK`. The driver names it with the very code
+ * `TransactionRolledBackError` carries; a TypeGraph error has `details`, which
+ * the driver's plain `Error` does not.
+ */
+export function isDriverRollbackReport(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    Reflect.get(error, "code") === TRANSACTION_ROLLED_BACK_CODE &&
+    Reflect.get(error, "details") === undefined
+  );
+}
+
+/**
  * Whether `error` is a `TransactionOutcomeUnknownError`, from whichever copy
  * of this package raised it.
  */

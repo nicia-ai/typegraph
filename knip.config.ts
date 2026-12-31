@@ -12,7 +12,7 @@ const config: KnipConfig = {
         "test-d/**/*.test-d.ts",
         "type-smoke/**/*.ts",
         // workerd entry for the do-sqlite test lane: its default export
-        // is loaded by @cloudflare/vitest-pool-workers, not imported.
+        // is loaded by @cloudflare/vitest-plugin, not imported.
         "tests/do-sqlite/worker.ts",
         // Run in a child process by lazy-backend-heap.test.ts, so its heap
         // is measured apart from the test runner's; never imported.
@@ -20,9 +20,6 @@ const config: KnipConfig = {
         // The previous-release oracle loads this entry in an isolated process.
         "tests/oracles/workload/previous-child.ts",
       ],
-      // `cloudflare:test` / `cloudflare:workers` are workerd virtual
-      // modules provided by the pool at runtime, not npm packages.
-      ignoreDependencies: ["cloudflare"],
       project: [
         "src/**/*.ts",
         "tests/**/*.ts",
@@ -43,7 +40,11 @@ const config: KnipConfig = {
       ],
     },
     "apps/docs": {
-      entry: ["src/**/*.{astro,ts,tsx}"],
+      entry: [
+        "src/**/*.{astro,ts,tsx}",
+        // Run by path, by hand, to draw a post's cover; never imported.
+        "src/content/docs/blog/**/generate-images.mjs",
+      ],
       project: ["src/**/*.{astro,ts,tsx}"],
     },
     "packages/benchmarks": {

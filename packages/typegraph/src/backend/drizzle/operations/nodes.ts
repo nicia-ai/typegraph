@@ -171,7 +171,7 @@ export function nodeInsertValues(
     props,
     // prettier-ignore
     lowerBound: resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp),
-    validTo: params.validTo ?? undefined,
+    validTo: params.validTo,
     timestamp,
   };
 }

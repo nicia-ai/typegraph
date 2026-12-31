@@ -298,16 +298,14 @@ describe("shared statement templates across execution scopes", () => {
 
       expect(await names(store, "Bob")).toEqual(["Bob"]);
       for (const name of ["Alice", "Bob"])
-        expect(
-          await store.transaction((tx) => names(tx as never, name)),
-        ).toEqual([name]);
+        expect(await store.transaction((tx) => names(tx, name))).toEqual([
+          name,
+        ]);
       db.run(drizzleSql`BEGIN`);
       const adopted =
         "withTransaction" in store && !history ?
           await names(store.withTransaction(db), "Alice")
-        : await store.withRecordedTransaction(db, (tx) =>
-            names(tx as never, "Alice"),
-          );
+        : await store.withRecordedTransaction(db, (tx) => names(tx, "Alice"));
       expect(adopted).toMatchObject(
         history ? { result: ["Alice"] } : ["Alice"],
       );

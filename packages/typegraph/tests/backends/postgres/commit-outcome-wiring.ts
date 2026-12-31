@@ -40,7 +40,6 @@ import { drizzle as drizzleNodePg } from "drizzle-orm/node-postgres";
 import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { drizzle as drizzlePostgresJs } from "drizzle-orm/postgres-js";
 import { Pool, type PoolClient } from "pg";
-import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -73,6 +72,7 @@ import {
   asCompiledSelectSql,
 } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
+import type { PostgresJsVersion } from "./postgres-js-versions";
 
 const WiringNote = defineNode("WiringNote", {
   schema: z.object({ body: z.string() }),
@@ -397,6 +397,12 @@ export type DriverFixture = Readonly<{
    * statement on the client while the server may still be running it.
    */
   openWithQueryTimeout?: (milliseconds: number) => Promise<OpenedDriver>;
+  /**
+   * What a driver whose `COMMIT` reply TypeGraph cannot read does when the
+   * server answers it with `ROLLBACK`: postgres-js 4 rejects, 3 resolves.
+   * Absent where TypeGraph reads the reply.
+   */
+  unseenAbort?: "driver-reports" | "unreported";
   /** Whether the driver rolls back a scope whose statement failed. */
   driverTracksScopeFailures: boolean;
   /**
@@ -571,16 +577,21 @@ export function nodePostgresFixture(databaseUrl: string): DriverFixture {
   };
 }
 
-export function postgresJsFixture(databaseUrl: string): DriverFixture {
+export function postgresJsFixture(
+  databaseUrl: string,
+  version: PostgresJsVersion,
+): DriverFixture {
   return {
-    name: "postgres-js",
+    name: version.name,
+    unseenAbort:
+      version.reportsServerRollback ? "driver-reports" : "unreported",
     commitReplyReadable: false,
     fusesControl: false,
     enforcesStatementTimeout: true,
     driverTracksScopeFailures: true,
     independentConnections: true,
     async open(log) {
-      const client = postgres(databaseUrl, {
+      const client = version.connect(databaseUrl, {
         onnotice: () => {
           // Silence CREATE IF NOT EXISTS notices.
         },
@@ -802,6 +813,46 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
         fixture.commitReplyReadable ? "commit" : "rollback",
       ]);
     });
+
+    it.runIf(fixture.unseenAbort !== undefined)(
+      "reports an unknown outcome when a statement sent after the marker's check aborts the transaction, if the driver says so",
+      async () => {
+        const store = await requireDefined(storePromise);
+        const id = `${fixture.name}-late-failure`;
+        const late: Promise<unknown>[] = [];
+        const outcome = await store
+          .transaction(async (tx) => {
+            const native = nativeHandleOf(tx);
+            await tx.nodes.WiringNote.create({ body: "lost" }, { id });
+            // Fails while the COMMIT sent behind it already waits, so the
+            // driver learns of it only from the reply to that COMMIT.
+            statementLog.onStatement(
+              "select current_setting('typegraph",
+              () => {
+                late.push(
+                  native
+                    .execute(drizzleSql.raw(SLOW_FAILING_READ_SQL))
+                    .catch((error: unknown) => error),
+                );
+              },
+            );
+            return "resolved";
+          })
+          .catch((error: unknown) => error);
+
+        expect(await Promise.all(late)).toHaveLength(1);
+        expect(await noteBody(store, id)).toBeUndefined();
+        expect(
+          outcome instanceof TransactionOutcomeUnknownError ?
+            outcome.details.reason
+          : outcome,
+        ).toBe(
+          fixture.unseenAbort === "driver-reports" ?
+            "native-handle-released"
+          : "resolved",
+        );
+      },
+    );
 
     it("takes an engine-abort refusal as the rollback only of the transaction that earned it", async () => {
       await requireDefined(storePromise);

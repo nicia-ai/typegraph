@@ -289,7 +289,7 @@ function withoutHardDeleteBatch(
   }
   const derived: GraphBackend = deriveBackend(strip(backend) as GraphBackend, {
     transaction: (fn, options) =>
-      backend.transaction((tx) => fn(strip(tx) as TransactionBackend), options),
+      backend.transaction((tx) => fn(strip(tx)), options),
   });
   return { backend: derived, calls: () => calls };
 }

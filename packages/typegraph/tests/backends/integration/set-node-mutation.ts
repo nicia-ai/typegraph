@@ -472,7 +472,7 @@ export function registerSetNodeMutationIntegrationTests(
               account.plan !== "enterprise" || account.ownerId !== undefined,
             {
               path: ["ownerId"],
-              message: "enterprise accounts need an owner",
+              error: "enterprise accounts need an owner",
             },
           ),
       });

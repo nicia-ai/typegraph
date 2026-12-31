@@ -1511,11 +1511,7 @@ export function registerTransactionSessionHazardTests(
           transaction: (callback, options) =>
             root.transaction(
               (raw) =>
-                callback(
-                  projectBackendWithout(raw, [
-                    "executeStatement",
-                  ]) as unknown as TransactionBackend,
-                ),
+                callback(projectBackendWithout(raw, ["executeStatement"])),
               options,
             ),
         }),

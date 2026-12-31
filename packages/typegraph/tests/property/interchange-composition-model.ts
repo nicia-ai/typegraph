@@ -575,8 +575,8 @@ async function readCoordinate(
       .from(kind as never, "w")
       .parts("p")
       .select((ctx) => ({
-        whole: refLabel(ctx.w as NodeRef),
-        part: refLabel(ctx.p as NodeRef),
+        whole: refLabel(ctx.w),
+        part: refLabel(ctx.p),
       }))
       .execute();
     parts.push(...rows.map((row) => `${row.whole} > ${row.part}`));
@@ -589,8 +589,8 @@ async function readCoordinate(
       .from(kind as never, "p")
       .wholes("w")
       .select((ctx) => ({
-        part: refLabel(ctx.p as NodeRef),
-        whole: refLabel(ctx.w as NodeRef),
+        part: refLabel(ctx.p),
+        whole: refLabel(ctx.w),
       }))
       .execute();
     wholes.push(...rows.map((row) => `${row.part} < ${row.whole}`));

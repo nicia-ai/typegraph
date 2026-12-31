@@ -1332,7 +1332,7 @@ describe("compile-golden: metadata, dates, fragments, recursive outputs, aliases
       "canonical string operand": () =>
         scheduleBuilder()
           .from("Meeting", "m")
-          .whereNode("m", (m) => m.startsAt.gte(MIDNIGHT as unknown as Date))
+          .whereNode("m", (m) => m.startsAt.gte(MIDNIGHT))
           .select((ctx) => ctx.m.id),
     };
     for (const [label, query] of Object.entries(shapes)) {
