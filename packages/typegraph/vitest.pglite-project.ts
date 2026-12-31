@@ -63,6 +63,7 @@ export const PGLITE_TEST_FILES = [
   "tests/formal/transaction-session-conformance-pglite.test.ts",
   "tests/fused-edge-endpoints.test.ts",
   "tests/fused-program-oracle-pglite.test.ts",
+  "tests/given-rows-oracle-pglite.test.ts",
   "tests/graph-templates.test.ts",
   "tests/guarded-edge-cardinality-claim.test.ts",
   "tests/heterogeneous-node-upsert-batch-composition-pglite.test.ts",
