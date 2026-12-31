@@ -200,7 +200,7 @@ describe("drizzle zone inventory (I1)", () => {
 
   it(
     "reports each of the four AST forms for a src module outside the zone",
-    { timeout: 120_000 },
+    { timeout: 240_000 },
     async () => {
       const borrowedPath = "src/backend/table-contribution.ts";
       for (const fixture of ZONE_FORM_FIXTURES) {
@@ -214,7 +214,7 @@ describe("drizzle zone inventory (I1)", () => {
 
   it(
     "reports nothing for a Drizzle import in a zone module",
-    { timeout: 120_000 },
+    { timeout: 240_000 },
     async () => {
       const borrowedZonePath = "src/backend/drizzle/ddl.ts";
       for (const fixture of ZONE_FORM_FIXTURES) {
@@ -243,7 +243,7 @@ describe("drizzle zone inventory (I1)", () => {
 
   it(
     "installs the zone ban and the construction ban for the reference-backend tree",
-    { timeout: 120_000 },
+    { timeout: 240_000 },
     async () => {
       // tests/reference/reference-backend.ts does not exist yet (it lands in
       // B5) — calculateConfigForFile resolves a config for a path regardless

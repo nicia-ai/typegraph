@@ -210,10 +210,9 @@ describe("Postgres efSearch — SET LOCAL transaction scoping", () => {
           const [config, values] = args;
           // Drizzle passes the values beside the config, not in it.
           issued.push({
-            text:
-              typeof config === "string" ? config : (
-                (config as QueryConfig).text
-              ),
+            ...(typeof config === "string" ?
+              { text: config }
+            : (config as QueryConfig)),
             values: values as readonly unknown[],
           });
           return (original as (...a: readonly unknown[]) => unknown)(...args);
