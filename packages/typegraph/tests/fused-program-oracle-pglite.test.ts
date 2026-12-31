@@ -373,7 +373,21 @@ describe("fused atomic programs against their separate statements", () => {
         );
         expect(comparable(one)).toEqual(comparable(separate));
       }),
-      { numRuns: 60 },
+      {
+        numRuns: 60,
+        // Two edges as they are stored: the statement locks and updates both.
+        examples: [
+          [
+            {
+              fence: { graphId: graph.id, expectedVersion: 1 },
+              members: [
+                { id: "k0", value: "x", preimage: "current" },
+                { id: "k1", value: "y", preimage: "current" },
+              ],
+            },
+          ],
+        ],
+      },
     );
   });
 
