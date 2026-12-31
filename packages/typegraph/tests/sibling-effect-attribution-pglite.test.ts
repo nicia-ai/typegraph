@@ -7,6 +7,7 @@ import {
   withAtomicMutationProgramDispatchObserver,
 } from "../src/backend/capabilities/atomic-mutation-program";
 import { deriveBackend } from "../src/backend/derive-backend";
+import { givenRows } from "./helpers/given-rows";
 import { createTransactionFaultInjector } from "./transaction-fault-injector";
 
 const Note = defineNode("Note", { schema: z.object({ text: z.string() }) });
@@ -17,6 +18,13 @@ const graph = defineGraph({
   edges: {},
 });
 
+/** Whether a statement inserts the node `id`, bound apart or in given rows. */
+function namesId(params: readonly unknown[], id: string): boolean {
+  return (
+    params.includes(id) || givenRows(params).some((row) => row["id"] === id)
+  );
+}
+
 describe.each(["sqlite", "pglite"] as const)(
   "sibling attribution on %s",
   (engine) => {
@@ -26,7 +34,7 @@ describe.each(["sqlite", "pglite"] as const)(
         const injector = await createTransactionFaultInjector(engine, {
           shape: "message-only",
           capabilities: { maxBindParameters: 16 },
-          failAtStatementMatching: (_sql, params) => params.includes("b2"),
+          failAtStatementMatching: (_sql, params) => namesId(params, "b2"),
         });
         try {
           const [store] = await createStoreWithSchema(graph, injector.backend);
@@ -71,7 +79,7 @@ describe("sequential atomic program transactions", () => {
   it("does not leak failure attribution across cached sessions", async () => {
     const injector = await createTransactionFaultInjector("pglite", {
       shape: "23505",
-      failAtStatementMatching: (_sql, params) => params.includes("faulted"),
+      failAtStatementMatching: (_sql, params) => namesId(params, "faulted"),
     });
     try {
       const dispatched: string[][] = [];

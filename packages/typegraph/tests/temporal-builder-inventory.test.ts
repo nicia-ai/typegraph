@@ -65,9 +65,9 @@ const COLUMN_MENTION = /validFrom|valid_from/;
  */
 const WRITER_INVENTORY = {
   "drizzle/postgres.ts": { stamping: 1, stated: 0 },
-  "drizzle/operations/nodes.ts": { stamping: 9, stated: 0 },
+  "drizzle/operations/nodes.ts": { stamping: 8, stated: 0 },
   "drizzle/operations/node-projections.ts": { stamping: 1, stated: 0 },
-  "drizzle/operations/edges.ts": { stamping: 6, stated: 1 },
+  "drizzle/operations/edges.ts": { stamping: 7, stated: 1 },
   "drizzle/operations/edge-claims.ts": { stamping: 1, stated: 0 },
   "drizzle/trusted-import.ts": { stamping: 4, stated: 0 },
 } as const satisfies Readonly<
@@ -105,9 +105,9 @@ const LEAK_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
     // nodeUpdateShape's stamping owner above; its null/bound branch is also
     // the shape used by the compiled-statement cache.
     'sql`${quotedColumn(nodes.validFrom)} = ${shape.stampedLowerBound === undefined ? sql.raw("NULL") : (placeholders?.lowerBound ?? shape.stampedLowerBound)}`,',
-    // The atomic create postimage owns the stamped value; the VALUES tuple only
-    // forwards it into the physical column.
-    "${castBoundValueForColumn(nodes.validFrom, sqlNull(postimage.validFrom))},",
+    // The atomic create postimage owns the stamped value; a batch's given rows
+    // only forward it into the physical column.
+    "postimage.validFrom,",
     // The terminal assertion duplicates the already-written row solely to
     // trigger its dedicated created_at refusal sentinel.
     "${nodes.validFrom},",
@@ -132,6 +132,7 @@ const LEAK_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
     // The atomic create postimage owns the stamped value; the VALUES tuple only
     // forwards it into the physical column.
     "${castBoundValueForColumn(edges.validFrom, sqlNull(postimage.storedLowerBound))},",
+    "[edges.validFrom, postimage.storedLowerBound],",
     // When every batch postimage's stamped lower bound equals the batch
     // timestamp (decided by `atomicEdgeCreatePostimage`), PostgreSQL hoists the
     // shared timestamp from `"schema_fence"."ts"` instead of repeating it per
@@ -172,11 +173,11 @@ const BACKEND_COLUMN_FILES: Readonly<Record<string, string>> = {
   "drizzle/postgres.ts": "writer — exact-session heterogeneous node upsert CTE",
   "drizzle/operations/edge-claims.ts":
     "writer — fused cardinality claim and edge insert",
-  "drizzle/operations/nodes.ts": "writer — ten stamping sites",
+  "drizzle/operations/nodes.ts": "writer — eight stamping sites",
   "drizzle/operations/node-projections.ts":
     "writer — one planned node insert after unified admission gating",
   "drizzle/operations/edges.ts":
-    "writer — six stamping sites, one pass-through",
+    "writer — seven stamping sites, one pass-through",
   "drizzle/trusted-import.ts":
     "writer — four stamping sites (native per-dialect INSERT)",
   "drizzle/operations/shared.ts":

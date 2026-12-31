@@ -458,8 +458,12 @@ export type GivenRows = Readonly<{
   /** The table whose column types the values take. */
   table: Tables["nodes"] | Tables["edges"] | Tables["uniques"];
   columns: readonly Readonly<{ name: string; getSQLType: () => string }>[];
-  /** Each row's values in the order of `columns`; JSON columns as JSON text. */
-  rows: readonly (readonly (string | number | undefined)[])[];
+  /**
+   * Each row's values in the order of `columns`; JSON columns as JSON text.
+   * Called only by the form that binds them, so that no document is
+   * serialized for a form the dialect does not take.
+   */
+  rows: () => readonly (readonly (string | number | undefined)[])[];
 }>;
 
 const JSON_COLUMN_TYPES: ReadonlySet<string> = new Set(["json", "jsonb"]);
@@ -491,7 +495,7 @@ export function givenRowsQuery(
     name: column.name,
     isJson: JSON_COLUMN_TYPES.has(column.getSQLType()),
   }));
-  const texts = rows.map((row) =>
+  const texts = rows().map((row) =>
     jsonRow(
       members.map(({ name, isJson }, index) => {
         const value = row[index];
@@ -519,7 +523,7 @@ export function rowsOf(given: GivenRows, dialect: SqlDialect): SQL {
   return (
     givenRowsQuery(given, dialect) ??
     sql`VALUES ${sql.join(
-      given.rows.map(
+      given.rows().map(
         (row) =>
           sql`(${sql.join(
             given.columns.map((column, index) =>

@@ -104,20 +104,21 @@ function givenNodes(
       nodes.createdAt,
       nodes.updatedAt,
     ],
-    rows: entries.map((entry) => {
-      const postimage = atomicNodeCreatePostimage(entry, timestamp);
-      return [
-        postimage.graphId,
-        postimage.kind,
-        postimage.id,
-        postimage.propsJson,
-        postimage.version,
-        postimage.validFrom,
-        postimage.validTo,
-        postimage.createdAt,
-        postimage.updatedAt,
-      ];
-    }),
+    rows: () =>
+      entries.map((entry) => {
+        const postimage = atomicNodeCreatePostimage(entry, timestamp);
+        return [
+          postimage.graphId,
+          postimage.kind,
+          postimage.id,
+          postimage.propsJson,
+          postimage.version,
+          postimage.validFrom,
+          postimage.validTo,
+          postimage.createdAt,
+          postimage.updatedAt,
+        ];
+      }),
   };
 }
 
@@ -1365,7 +1366,7 @@ function nodePostimageRows(
       columns.map((column) => quotedColumn(column)),
       sql`, `,
     ),
-    query: rowsOf({ table: nodes, columns, rows }, dialect),
+    query: rowsOf({ table: nodes, columns, rows: () => rows }, dialect),
   };
 }
 

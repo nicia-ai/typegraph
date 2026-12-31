@@ -270,18 +270,19 @@ function claimInputCte(
         uniques.nodeId,
         uniques.concreteKind,
       ],
-      rows: entries.map((item) => {
-        const params = paramsOf(item);
-        const claim = claimOf(item);
-        return [
-          params.graphId,
-          claim.axis,
-          claim.constraintName,
-          claim.key,
-          params.id,
-          params.kind,
-        ];
-      }),
+      rows: () =>
+        entries.map((item) => {
+          const params = paramsOf(item);
+          const claim = claimOf(item);
+          return [
+            params.graphId,
+            claim.axis,
+            claim.constraintName,
+            claim.key,
+            params.id,
+            params.kind,
+          ];
+        }),
     },
     dialect,
   );

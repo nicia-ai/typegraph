@@ -1244,24 +1244,25 @@ function edgeRowsToInsert(
     {
       table: edges,
       columns: edgeInputColumns(edges),
-      rows: params.map((edgeParams) => [
-        edgeParams.graphId,
-        edgeParams.id,
-        edgeParams.kind,
-        edgeParams.fromKind,
-        edgeParams.fromId,
-        edgeParams.toKind,
-        edgeParams.toId,
-        JSON.stringify(edgeParams.props),
-        edgeParams.matchIdentity?.name,
-        edgeParams.matchIdentity?.key,
-        // The temporal inventory requires the owner and its input on one line.
-        // prettier-ignore
-        resolveStampedValidityLowerBound(edgeParams.validFrom, edgeParams.validTo, timestamp),
-        edgeParams.validTo,
-        timestamp,
-        timestamp,
-      ]),
+      rows: () =>
+        params.map((edgeParams) => [
+          edgeParams.graphId,
+          edgeParams.id,
+          edgeParams.kind,
+          edgeParams.fromKind,
+          edgeParams.fromId,
+          edgeParams.toKind,
+          edgeParams.toId,
+          JSON.stringify(edgeParams.props),
+          edgeParams.matchIdentity?.name,
+          edgeParams.matchIdentity?.key,
+          // The temporal inventory requires the owner and its input on one line.
+          // prettier-ignore
+          resolveStampedValidityLowerBound(edgeParams.validFrom, edgeParams.validTo, timestamp),
+          edgeParams.validTo,
+          timestamp,
+          timestamp,
+        ]),
     },
     dialect,
   );
@@ -1589,7 +1590,7 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
     return pgInputColumns.map((column) => values.get(column));
   });
   const pgInput = rowsOf(
-    { table: edges, columns: pgInputColumns, rows: pgRows },
+    { table: edges, columns: pgInputColumns, rows: () => pgRows },
     dialect,
   );
   const pgRowSelect = sql.join(

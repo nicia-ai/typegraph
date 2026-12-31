@@ -127,7 +127,7 @@ async function inserted(insert: SQL): Promise<readonly unknown[]> {
 }
 
 function boundApart({ columns, rows }: GivenRows): SQL {
-  const values = rows.map(
+  const values = rows().map(
     (row) =>
       sql`(${sql.join(
         columns.map((column, index) =>
@@ -166,7 +166,7 @@ describe("the rows of a batch insert on PostgreSQL", () => {
     );
     await fc.assert(
       fc.asyncProperty(claims, async (rows) => {
-        const given = { table: uniques, columns, rows };
+        const given = { table: uniques, columns, rows: () => rows };
         expect(
           await run(requireDefined(givenRowsQuery(given, "postgres"))),
         ).toEqual(await run(boundApart(given)));
@@ -197,9 +197,7 @@ describe("the rows of a batch insert on PostgreSQL", () => {
           buildInsertEdgesDurableBatchReturning,
         ]) {
           const outcome = (form: "postgres" | "sqlite") =>
-            inserted(build(tables, form, params, TIMESTAMP)).catch(
-              String,
-            );
+            inserted(build(tables, form, params, TIMESTAMP)).catch(String);
           const json = await outcome("postgres");
           const values = await outcome("sqlite");
           expect(json).toEqual(values);

@@ -282,15 +282,16 @@ export function buildInsertUniqueBatch(
         uniques.concreteKind,
         uniques.deletedAt,
       ],
-      rows: entries.map((params) => [
-        params.graphId,
-        params.nodeKind,
-        params.constraintName,
-        params.key,
-        params.nodeId,
-        params.concreteKind,
-        undefined,
-      ]),
+      rows: () =>
+        entries.map((params) => [
+          params.graphId,
+          params.nodeKind,
+          params.constraintName,
+          params.key,
+          params.nodeId,
+          params.concreteKind,
+          undefined,
+        ]),
     },
     dialect,
   );
