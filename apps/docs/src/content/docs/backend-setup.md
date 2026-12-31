@@ -3383,7 +3383,7 @@ connection would refuse work that succeeds.
 | Default-size pools, `neon-http`, D1, RDS Data API, remote libSQL (`http` / `ws`)               | — deliberately not | Each statement gets an independent connection; refusing would refuse work that succeeds                          |
 | `expo-sqlite`, `op-sqlite`, `sqlite-proxy`, `pg-proxy`, a bespoke adapter                      | ✗ **declare it**   | Serialized in fact, but the client exposes no shape TypeGraph can attribute to a known driver                    |
 | Bun `SQL` (Postgres) at `{ max: 1 }`                                                           | ✗ **declare it**   | The cap is readable, but nothing identifies the driver, and a cap on an unknown client is not evidence           |
-| postgres-js with a non-numeric string cap other than one, e.g. `?max=5`                        | ✗ **declare it**   | Opens exactly one connection today only because postgres-js does not coerce the value — marking it would encode an upstream bug that will one day be fixed |
+| postgres-js 3 with a string cap other than one, e.g. `?max=5`                                  | ✗ **declare it**   | Opens exactly one connection, because version 3 does not turn the value into a number. Version 4 opens the five, and needs no declaration                  |
 
 For the rows marked **declare it**, tell TypeGraph what it cannot see. The
 option is on `createSqliteBackend` and `createPostgresBackend` — the two

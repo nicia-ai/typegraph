@@ -226,8 +226,7 @@ function buildAliasPlans(
       }
     }
 
-    const idOutputName =
-      systemFields.find((f) => f.field === "id")?.outputName ?? undefined;
+    const idOutputName = systemFields.find((f) => f.field === "id")?.outputName;
 
     plans.push({
       alias,

@@ -254,10 +254,10 @@
     }
   },
   "dependencies": {
-    "nanoid": "^6.0.2"
+    "nanoid": "^6.0.1"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@cloudflare/vitest-plugin": "^1.13.2",
     "@electric-sql/pglite": "0.6.4",
     "@electric-sql/pglite-pgvector": "0.2.0",
     "@libsql/client": "^0.18.0",

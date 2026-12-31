@@ -36,6 +36,7 @@ import { countedDatabase, insertText } from "./lent-adapter-fixture";
 function unrecognizedSession<T extends object>(tx: T): T {
   const session: unknown = Reflect.get(tx, "session");
   const renamed: unknown = Object.create(session as object, {
+    // eslint-disable-next-line @typescript-eslint/no-base-to-string -- a property descriptor
     constructor: { value: { name: "UnrecognizedSyncSession" } },
   });
   return Object.create(tx, { session: { value: renamed } }) as T;

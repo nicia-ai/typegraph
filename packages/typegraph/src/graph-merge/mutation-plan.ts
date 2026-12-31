@@ -288,7 +288,7 @@ const mutationPropsSchema = z.record(z.string(), z.json());
 const mutationInstantSchema = z
   .string()
   .refine((value) => isPortableTimestamp(value), {
-    message:
+    error:
       "Expected canonical UTC ISO 8601 with fixed milliseconds in the years 0001 to 9999.",
   });
 const mutationCreateSchema = z

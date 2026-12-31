@@ -71,8 +71,8 @@ const propertyConflictPolicySchema = z.enum([
 const resolveConfigScalarSchema = z.object({
   threshold: z
     .number()
-    .min(0, { message: "threshold must be >= 0" })
-    .max(1, { message: "threshold must be <= 1" }),
+    .min(0, { error: "threshold must be >= 0" })
+    .max(1, { error: "threshold must be <= 1" }),
 });
 
 /**
@@ -96,19 +96,19 @@ const mergeOptionsScalarSchema = z.object({
     .default(MERGE_OPTION_DEFAULTS.persistProvenance),
   maxComparisonsPerKind: z
     .number()
-    .int({ message: "maxComparisonsPerKind must be an integer" })
-    .min(0, { message: "maxComparisonsPerKind must be >= 0" })
+    .int({ error: "maxComparisonsPerKind must be an integer" })
+    .min(0, { error: "maxComparisonsPerKind must be >= 0" })
     .optional(),
   clusterMaxDiameter: z
     .number()
-    .positive({ message: "clusterMaxDiameter must be positive" })
+    .positive({ error: "clusterMaxDiameter must be positive" })
     .optional(),
   candidateDiagnostics: z
     .object({
       limit: z
         .number()
-        .int({ message: "candidateDiagnostics.limit must be an integer" })
-        .min(0, { message: "candidateDiagnostics.limit must be >= 0" }),
+        .int({ error: "candidateDiagnostics.limit must be an integer" })
+        .min(0, { error: "candidateDiagnostics.limit must be >= 0" }),
     })
     .strict()
     .optional(),

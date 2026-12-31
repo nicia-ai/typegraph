@@ -3711,6 +3711,7 @@ function buildPostgresEngineProfileInternal(
       extensions: {
         ensureExtension: (name) =>
           ensureDatabaseExtension(capabilities, fencePlan, name),
+        // eslint-disable-next-line @typescript-eslint/no-deprecated -- the member callers written against 0.47 still probe
         ensureTrigramExtension(): Promise<void> {
           return ensureDatabaseExtension(capabilities, fencePlan, "pg_trgm");
         },
@@ -3991,17 +3992,18 @@ function isSingleConnectionCallablePgClient(client: unknown): boolean {
  * Whether a postgres-js `options.max` means ONE connection.
  *
  * postgres-js resolves `max` from the options object, the URL query string and
- * the `PGMAX` environment variable, and does not coerce it (`max` is absent from
- * its `ints` list, postgres@3.4.9 `src/index.js:447`). So `postgres(url +
- * "?max=1")` and `PGMAX=1` both yield the STRING `"1"`, which is one connection
- * and is marked, exactly as the numeric `postgres(url, { max: 1 })` is.
+ * the `PGMAX` environment variable. Version 4 coerces it to a number; version 3
+ * does not (`max` is absent from its `ints` list, postgres@3.4.9
+ * `src/index.js:447`). So `postgres(url + "?max=1")` and `PGMAX=1` yield `1` on
+ * version 4 and the STRING `"1"` on version 3. Both are one connection and are
+ * marked, exactly as the numeric `postgres(url, { max: 1 })` is.
  *
- * KNOWN, DELIBERATE GAP: `[...Array(options.max)]` (`src/index.js:65`) yields
- * length 1 for ANY non-numeric string, so `postgres(url + "?max=5")` also opens
- * exactly one connection today and can genuinely wedge a stream pair. It is NOT
- * marked, because marking on it means marking on an upstream bug: the moment
- * postgres-js coerces `max`, that configuration becomes a five-connection pool
- * and the mark would refuse legitimate concurrent work. This is why the decision
+ * KNOWN, DELIBERATE GAP: on version 3, `[...Array(options.max)]`
+ * (`src/index.js:65`) yields length 1 for ANY string, so `postgres(url +
+ * "?max=5")` also opens exactly one connection there and can genuinely wedge a
+ * stream pair. It is NOT marked, because that is a version 3 bug: on version 4
+ * the same configuration is a five-connection pool, and the mark would refuse
+ * legitimate concurrent work. This is why the decision
  * is separate from {@link isSingleConnectionPgPoolCap} — the two predicates read
  * the same value with two justifications, and it is those justifications, not
  * the bodies, that will diverge as either driver changes.

@@ -176,17 +176,17 @@
  *   here to derive the shape from rather than guess it. Remaining #434 scope:
  *   each needs its own positive shape, taken from the driver's own typings.
  * - `node:sqlite` `DatabaseSync`: UNREACHABLE through Drizzle today —
- *   drizzle-orm 0.45.2 ships `bun-sqlite`, `sql-js`, `durable-sqlite`,
+ *   drizzle-orm 0.45.4 ships `bun-sqlite`, `sql-js`, `durable-sqlite`,
  *   `expo-sqlite`, `op-sqlite`, `sqlite-proxy` and `better-sqlite3`, and no
  *   `node-sqlite` entrypoint, so no `createSqliteBackend` call can be handed
  *   one. Re-check when the Drizzle floor moves; nothing to mark until then.
- * - postgres-js given a NON-NUMERIC string cap other than one, e.g.
+ * - postgres-js 3 given a string cap other than one, e.g.
  *   `postgres(url + "?max=5")`: `[...Array(options.max)]` (postgres@3.4.9
  *   `src/index.js:65`) yields length 1 for any such string, so that client
- *   really does open exactly one connection today and really can wedge a stream
- *   pair. Unmarked on purpose — marking it would be marking on an upstream bug,
- *   and the day postgres-js coerces `max` the same configuration becomes a
- *   five-connection pool whose concurrent work we would then refuse. A caller on
+ *   really does open exactly one connection and really can wedge a stream
+ *   pair. Unmarked on purpose: postgres-js 4 coerces `max`, so there the same
+ *   configuration is a five-connection pool whose concurrent work a mark
+ *   would refuse. A caller on
  *   that shape materializes the export or imports into an independent backend,
  *   exactly as before this guard existed.
  * - Bun `SQL` (Postgres) built with `{ max: 1 }`: genuinely serialized, but

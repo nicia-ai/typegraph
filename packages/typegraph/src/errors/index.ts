@@ -1955,7 +1955,7 @@ export type TransactionRolledBackErrorDetails = Readonly<{
    * How TypeGraph learned that the database rolled the transaction back:
    *
    * - `"commit-reply"`: the database answered the closing `COMMIT` with
-   *   `ROLLBACK` (node-postgres, neon-serverless, PGlite);
+   *   `ROLLBACK` (node-postgres, neon-serverless, PGlite, postgres-js 4);
    * - `"refused-statement"`: a statement sent before the `COMMIT` — work of
    *   TypeGraph's own after the callback returned, or the callback's — was
    *   refused because the transaction was already aborted (`25P02`);

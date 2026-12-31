@@ -195,7 +195,7 @@ export function embedding<D extends number>(
       return value.every((n) => typeof n === "number" && Number.isFinite(n));
     },
     {
-      message: `Expected an array of ${dimensions} finite numbers`,
+      error: `Expected an array of ${dimensions} finite numbers`,
     },
   );
 

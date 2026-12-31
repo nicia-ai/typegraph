@@ -55,7 +55,7 @@ const nonEmptyStringSchema = z.string().min(1);
 const validityTimestampSchema = z.iso
   .datetime()
   .refine((value) => isPortableTimestamp(value), {
-    message:
+    error:
       "Expected canonical UTC ISO 8601 with fixed milliseconds in the years 0001 to 9999.",
   });
 const entityReferenceSchema = z.object({

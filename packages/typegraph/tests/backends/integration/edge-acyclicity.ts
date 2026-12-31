@@ -56,7 +56,7 @@ async function refusalNamesWithin(
 ): Promise<readonly unknown[]> {
   const refusals: unknown[] = [];
   await store.transaction(async (tx) => {
-    await write(tx.edges.dependsOn as never).catch((error: unknown) =>
+    await write(tx.edges.dependsOn).catch((error: unknown) =>
       refusals.push(error instanceof Error ? error.name : error),
     );
   });
@@ -363,7 +363,7 @@ export function registerEdgeAcyclicityIntegrationTests(
 
         const refusals: unknown[] = [];
         await store.transaction(async (tx) => {
-          await write(tx.edges.dependsOn as never, {
+          await write(tx.edges.dependsOn, {
             from: c,
             to: a,
             props: {},

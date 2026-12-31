@@ -795,7 +795,7 @@ const mergePlanReviewSchema = z
             (resolution.validTo === undefined) ===
             (resolution.clearValidTo === true),
           {
-            message:
+            error:
               'A validity end states exactly one of "validTo" or "clearValidTo"',
             path: ["clearValidTo"],
           },

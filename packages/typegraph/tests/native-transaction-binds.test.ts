@@ -415,7 +415,7 @@ describe("engine binds on better-sqlite3", () => {
     const before = observed.length;
     const opener = await requireDefined(backend.schemaWriteTransaction)(
       graph.id,
-      (target) => Promise.resolve(stateOf(target as TransactionBackend)),
+      (target) => Promise.resolve(stateOf(target)),
     );
     const statements = observed.slice(before);
     const begin = statements.findIndex(

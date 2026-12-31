@@ -275,6 +275,7 @@ describe("Postgres pg_trgm extension prerequisite", () => {
     const graph = trigramGraph("trigram_custom_hook");
     const events: string[] = [];
     const backend = await initializedCustomPostgresBackend(graph, {
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- the deprecated hook is the subject
       ensureTrigramExtension(): Promise<void> {
         events.push("ensure pg_trgm");
         return Promise.resolve();

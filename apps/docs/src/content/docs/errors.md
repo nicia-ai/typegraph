@@ -2083,8 +2083,8 @@ for which drivers are recognized as serialized.
 
 Recognition is a duck-type over the client object, so a serialized driver
 TypeGraph cannot identify (`expo-sqlite`, `op-sqlite`, `sqlite-proxy`,
-`pg-proxy`, Bun `SQL`, a postgres-js client capped through a string it does not
-coerce) is left unmarked and its stream pairs are not refused.
+`pg-proxy`, Bun `SQL`, a postgres-js 3 client capped through a string, which it
+does not turn into a number) is left unmarked and its stream pairs are not refused.
 `createSqliteBackend` and `createPostgresBackend` accept a `serializedResource`
 declaration for that gap — `{ mode: "shared", resource: client }` — and for the
 reverse case, `{ mode: "independent" }`, when the detection is wrong for your

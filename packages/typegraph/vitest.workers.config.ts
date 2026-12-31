@@ -1,16 +1,13 @@
 import { resolve } from "node:path";
 
-import {
-  cloudflarePool,
-  cloudflareTest,
-} from "@cloudflare/vitest-pool-workers";
+import { cloudflarePool, cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 /**
  * #140: Cloudflare Durable Objects SQLite (`do-sqlite`) test harness.
  *
- * Runs in a real `workerd` runtime via `@cloudflare/vitest-pool-workers`
- * (0.16.x Vitest-4 pool architecture: a Vite plugin + a pool runner
+ * Runs in a real `workerd` runtime via `@cloudflare/vitest-plugin`
+ * (a Vite plugin + a pool runner
  * initializer fed the same options) so the suite exercises genuine
  * `ctx.storage` transaction semantics — not a Node fake. Separate from
  * `vitest.config.ts` because the workers pool is incompatible with the

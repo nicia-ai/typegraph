@@ -125,7 +125,7 @@ function isIdenticalIdentityRow(
   return (
     left.id === right.id &&
     left.validFrom === right.validFrom &&
-    (left.validTo ?? undefined) === (right.validTo ?? undefined)
+    left.validTo === right.validTo
   );
 }
 

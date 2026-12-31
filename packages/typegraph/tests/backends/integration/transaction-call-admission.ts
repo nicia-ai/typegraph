@@ -516,6 +516,7 @@ const NO_STATEMENT = "compiles or describes the query; issues no statement";
 
 /** The members of a selected query, and the terminals of the shapes it builds. */
 const QUERY_MEMBERS: Readonly<Record<string, Disposition>> = {
+  // eslint-disable-next-line @typescript-eslint/no-base-to-string -- a member name, not this object's constructor
   constructor: { notACall: "the class" },
   toAst: { notACall: NO_STATEMENT },
   orderBy: { notACall: BUILDER_STEP },

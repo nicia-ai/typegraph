@@ -655,7 +655,7 @@ export function recordLibsqlClient(
   const batch = client.batch.bind(client);
   // The recorder forwards whatever mode its caller passed — Drizzle passes
   // none — so it must reach the overload that accepts none.
-  // eslint-disable-next-line @typescript-eslint/no-deprecated
+
   const transaction = client.transaction.bind(client);
   const executeMultiple = client.executeMultiple.bind(client);
   async function runFaultStatements(
@@ -719,7 +719,7 @@ export function recordLibsqlClient(
       }
     });
   };
-  // eslint-disable-next-line @typescript-eslint/no-deprecated
+
   client.transaction = async (mode?: TransactionMode) => {
     sink({
       source: "exchange",

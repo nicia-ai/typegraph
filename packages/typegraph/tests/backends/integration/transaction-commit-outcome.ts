@@ -961,7 +961,8 @@ export function registerTransactionCommitOutcomeIntegrationTests(
         async (target, id) => {
           if (id === "client-side") {
             // The driver cannot serialize the parameter, so the statement
-            // never runs and the transaction stays usable.
+            // never runs. The transaction stays usable, except on
+            // postgres-js 4.
             const clientSide = await failureOf(
               target.execute(
                 asCompiledSelectSql(
@@ -991,7 +992,21 @@ export function registerTransactionCommitOutcomeIntegrationTests(
           { retry: { attempts: 2 } },
         ),
       );
-      expect(outcome).toEqual({ kind: "committed", value: marked ? 2 : 1 });
+      // postgres-js 4 aborts the transaction on the server when it cannot
+      // serialize a parameter, so the conflicting statement is refused and no
+      // conflict happens: nothing to retry, and no engine error to report.
+      const abortedByDriver = {
+        kind: "rejected",
+        errorName: "TransactionRolledBackError",
+        engineCode: undefined,
+      };
+      const driverAborts = context.driver === "postgres-js";
+      expect(outcome).toEqual(
+        driverAborts ? abortedByDriver : (
+          { kind: "committed", value: marked ? 2 : 1 }
+        ),
+      );
+      expect(attempts).toBe(marked && !driverAborts ? 2 : 1);
       expect(clientSideCodes[0]).toBeUndefined();
 
       // With no attempt left, the cause beneath the rollback is the
@@ -1002,7 +1017,8 @@ export function registerTransactionCommitOutcomeIntegrationTests(
         }),
       );
       expect(exhausted).toEqual(
-        marked ?
+        driverAborts ? abortedByDriver
+        : marked ?
           {
             kind: "rejected",
             errorName: "TransactionConflictError",

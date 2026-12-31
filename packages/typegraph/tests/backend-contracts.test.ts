@@ -71,6 +71,7 @@ import {
 } from "../src/backend/types";
 import type { HookContext, QueryHookContext } from "../src/store-entry";
 import { requireDefined } from "../src/utils/presence";
+import { POSTGRES_JS_VERSIONS } from "./backends/postgres/postgres-js-versions";
 import { dumpObservableState } from "./state-snapshot";
 import { createTestBackend, makeUnauditedBackend } from "./test-utils";
 import {
@@ -441,7 +442,7 @@ function createCallableClient(
 /**
  * A postgres-js-shaped client: callable, with the `unsafe` raw executor and the
  * `begin` transaction starter the driver detection reads, plus the resolved
- * `options` postgres-js exposes on the callable (postgres@3.x).
+ * `options` postgres-js exposes on the callable.
  *
  * Hand-built for the ABSTENTION cases, whose point is a shape the real driver
  * would not hand us: a cap it never resolves, or a callable that is not
@@ -541,8 +542,14 @@ describe("serialized Postgres client detection", () => {
     url: string,
     options?: Readonly<{ max: number }>,
   ): ReturnType<typeof postgres> {
-    const client =
-      options === undefined ? postgres(url) : postgres(url, options);
+    return trackClient(
+      options === undefined ? postgres(url) : postgres(url, options),
+    );
+  }
+
+  function trackClient(
+    client: ReturnType<typeof postgres>,
+  ): ReturnType<typeof postgres> {
     openPostgresJsClients.push(client);
     return client;
   }
@@ -697,38 +704,44 @@ describe("serialized Postgres client detection", () => {
     }
   });
 
-  it("marks a real postgres-js client capped at one connection through its URL or PGMAX", () => {
-    // Both channels are the driver's OWN resolution, run here against the real
-    // `postgres` package: it takes `max` from the query string and from the
-    // environment, and coerces neither (`max` is absent from its `ints` list),
-    // so each resolves to the string "1" — one connection, and the same
-    // serialized resource as the numeric `{ max: 1 }` form.
-    const fromUrl = openPostgresJsClient(`${CONNECTION_STRING}?max=1`);
-    const fromEnvironment = withPgMax("1", () =>
-      openPostgresJsClient(CONNECTION_STRING),
-    );
-    const numeric = openPostgresJsClient(CONNECTION_STRING, { max: 1 });
+  it.each(POSTGRES_JS_VERSIONS)(
+    "marks a real $name client capped at one connection through its URL or PGMAX",
+    ({ connect, coercesMax }) => {
+      // Both channels are the driver's OWN resolution, run here against the
+      // real `postgres` package: it takes `max` from the query string and from
+      // the environment. Version 3 coerces neither, so each resolves to the
+      // string "1"; version 4 yields the number. One connection either way,
+      // and the same serialized resource as the numeric `{ max: 1 }` form.
+      const fromUrl = trackClient(connect(`${CONNECTION_STRING}?max=1`));
+      const fromEnvironment = withPgMax("1", () =>
+        trackClient(connect(CONNECTION_STRING)),
+      );
+      const numeric = trackClient(connect(CONNECTION_STRING, { max: 1 }));
 
-    expect(resolvedPostgresJsCap(fromUrl)).toBe("1");
-    expect(resolvedPostgresJsCap(fromEnvironment)).toBe("1");
-    expect(resolvedPostgresJsCap(numeric)).toBe(1);
-    expect(isSerializedPostgresClient(fromUrl)).toBe(true);
-    expect(isSerializedPostgresClient(fromEnvironment)).toBe(true);
-    expect(isSerializedPostgresClient(numeric)).toBe(true);
-  });
+      const resolvedCap = coercesMax ? 1 : "1";
+      expect(resolvedPostgresJsCap(fromUrl)).toBe(resolvedCap);
+      expect(resolvedPostgresJsCap(fromEnvironment)).toBe(resolvedCap);
+      expect(resolvedPostgresJsCap(numeric)).toBe(1);
+      expect(isSerializedPostgresClient(fromUrl)).toBe(true);
+      expect(isSerializedPostgresClient(fromEnvironment)).toBe(true);
+      expect(isSerializedPostgresClient(numeric)).toBe(true);
+    },
+  );
 
-  it("does not mark a postgres-js client whose string cap is not one, despite postgres-js really opening one there", () => {
-    // A KNOWN, DELIBERATE gap, and the second half of why the two drivers have
-    // two cap predicates: `[...Array("5")]` has length 1, so this client really
-    // does open a single connection today and really can wedge a stream pair.
-    // Marking it would be marking on an upstream bug — the day postgres-js
-    // coerces `max`, the same configuration becomes a five-connection pool whose
-    // concurrent work we would then refuse.
-    const client = openPostgresJsClient(`${CONNECTION_STRING}?max=5`);
+  it.each(POSTGRES_JS_VERSIONS)(
+    "does not mark a $name client whose cap from the URL is not one",
+    ({ connect, coercesMax }) => {
+      // Version 4 opens a five-connection pool here, so a mark would refuse
+      // concurrent work that succeeds. Version 3 keeps the string, and
+      // `[...Array("5")]` has length 1: it opens a single connection and can
+      // wedge a stream pair. That is a KNOWN, DELIBERATE gap, and the second
+      // half of why the two drivers have two cap predicates.
+      const client = trackClient(connect(`${CONNECTION_STRING}?max=5`));
 
-    expect(resolvedPostgresJsCap(client)).toBe("5");
-    expect(isSerializedPostgresClient(client)).toBe(false);
-  });
+      expect(resolvedPostgresJsCap(client)).toBe(coercesMax ? 5 : "5");
+      expect(isSerializedPostgresClient(client)).toBe(false);
+    },
+  );
 
   it("does not mark a real postgres-js client at its default size", () => {
     const client = openPostgresJsClient(CONNECTION_STRING);
