@@ -32,9 +32,9 @@
       "files": {
         "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
         "src/backend/drizzle/contribution-materializations.ts": "b992e6c78e1378ec46822f0f8912825dabe61c33a273210bb05e8f8d7b6769b1",
-        "src/backend/drizzle/operation-backend-core.ts": "6ecf25536a9acb29badd09a09c25c0c37475c8155ece1d8df702b44af65e5a0d",
+        "src/backend/drizzle/operation-backend-core.ts": "8e9eaba36ead0093dedd74f14f3a26d075892287c60c9374aceeb1f2cad5a3c8",
         "src/backend/drizzle/operations/atomic-node-claims.ts": "321d31d1942d89722d82cb8cba875240dd7fada09fb74a9499eb15a7590996ff",
-        "src/backend/drizzle/operations/edges.ts": "8566ff5232cfc2e63775ccdae4bf40a9a41498fe9de4c9fc902c7ad98a91eaa5",
+        "src/backend/drizzle/operations/edges.ts": "1e6c1fe5e8f0166b7c87bd6dc51ec197037ff0e3e1567d402f747c32ea119297",
         "src/backend/drizzle/operations/node-projections.ts": "1fa31701778e1d4bb4c24b0b41c80f00a22e33fc4f827fe732ca6fc41faac429",
         "src/backend/drizzle/operations/precompiled-edge-write.ts": "be569ce46d1aba1eb75d5dea6cd1c56ed6f2e282ed68b3b83231c4230a6ddfda",
         "src/backend/drizzle/operations/precompiled-read.ts": "786867b10f1b1ba2b2d9c4932ff847cfa75e04ccbbf3aeb75c77acbb04c6bdcc",

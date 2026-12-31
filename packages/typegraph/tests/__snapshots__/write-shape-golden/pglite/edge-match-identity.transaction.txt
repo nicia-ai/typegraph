@@ -288,8 +288,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[])
     ["<graph1>","{\"link-live\",\"link-dead\",\"link-missing\"}"]
 sql SAVEPOINT typegraph_frame_writes
-sql DELETE FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2, $3) AND "typegraph_edges"."kind" = $4 RETURNING "typegraph_edges"."id"
-    ["<graph1>","link-live","link-dead","link"]
+sql WITH "tg_locked_edges" AS ( SELECT "typegraph_edges"."graph_id", "typegraph_edges"."id" FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[]) ORDER BY "id" COLLATE "C" FOR UPDATE ) DELETE FROM "typegraph_edges" WHERE ("typegraph_edges"."graph_id", "typegraph_edges"."id") IN (SELECT "graph_id", "id" FROM "tg_locked_edges") AND "typegraph_edges"."kind" = $3 RETURNING "typegraph_edges"."id"
+    ["<graph1>","{\"link-dead\",\"link-live\"}","link"]
 sql RELEASE SAVEPOINT typegraph_frame_writes
 sql COMMIT
 => ok

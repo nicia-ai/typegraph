@@ -86,6 +86,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         for (const query of [
           buildAtomicEdgeResolvedUpdateBatch(
             tables,
+            "postgres",
             updates,
             timestamp,
             schemaFence,
