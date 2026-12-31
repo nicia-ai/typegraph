@@ -1,17 +1,8 @@
 #!/usr/bin/env node
-// PATTERN: field with a lit path (see .claude/skills/blog-cover/SKILL.md).
+// PATTERN: continuous across the seam (see .claude/skills/blog-cover/SKILL.md).
 //
-// Cover/social images for "Operational Identity". Two facts from the post
-// have to sit in one picture: nodes that share an id fold together on sight,
-// and a contradiction is refused twice — once by application validation and
-// again by a constraint the database itself enforces.
-//
-// The previous cover drew those as two separate diagrams stacked one above
-// the other, and the 2026-08 review called it exactly that: an odd split
-// that reads as two pictures sharing a frame. Here there is one picture. The
-// automatic folds are the field — many small pairs closing across the whole
-// canvas — and the refused pair is the subject, drawn large in the middle
-// with both barriers standing between its halves.
+// Two records that look like opposites, one the negative of the other. Every ridge
+// of the fingerprint carries across the seam, so they are the same person.
 //
 // Usage:
 //   node generate-images.mjs [--out-dir dir]
@@ -20,134 +11,74 @@ import process from "node:process";
 
 import {
   CANVAS_HEIGHT,
-  escapeXml,
-  layoutTitle,
-  MARGIN_X,
+  CANVAS_WIDTH,
+  INK,
   parseOutDirArgument,
-  renderIllustrationBackground,
-  renderLogoMark,
-  renderTitleLines,
-  svgDocument,
+  printDocument,
+  renderPrintMark,
+  renderPrintTitle,
+  SPOT,
   writeBlogImages,
 } from "#blog-art";
 
 const SLUG = "operational-identity";
-const TITLE = "Tracking Which Records Are the Same Person";
-
-const COLOR_PAIR = "#9db8dd";
-const COLOR_PAIR_LINK = "#6698d8";
-const COLOR_NODE = "#ffffff";
-const COLOR_NODE_STROKE = "#94a3b8";
-const COLOR_NODE_TEXT = "#334155";
-const COLOR_REFUSE = "#dc2626";
-const COLOR_MUTED_TEXT = "#64748b";
-
-const SANS = "system-ui, -apple-system, sans-serif";
-const MONO = "ui-monospace, SFMono-Regular, Menlo, monospace";
-
-// Pairs that fold automatically because both sides share an id. They occupy
-// the bands above and below the refused pair, so the subject keeps a clear
-// middle to stand in.
-const FOLDED_PAIRS = [
-  { x: 130, y: 212 },
-  { x: 320, y: 245 },
-  { x: 520, y: 205 },
-  { x: 700, y: 250 },
-  { x: 890, y: 212 },
-  { x: 175, y: 300 },
-  { x: 960, y: 305 },
-  { x: 140, y: 468 },
-  { x: 340, y: 505 },
-  { x: 545, y: 470 },
-  { x: 735, y: 508 },
-  { x: 930, y: 470 },
-];
-
-const PAIR_GAP = 46;
-
-const NODE_W = 205;
-const NODE_H = 54;
-const NODE_Y = 356;
-const LEFT_NODE_X = 155;
-const RIGHT_NODE_X = 840;
-
-const BARRIER_TOP = 318;
-const BARRIER_BOTTOM = 448;
-const BARRIER_ONE_X = 468;
-const BARRIER_TWO_X = 622;
 
 /**
+ * @param {{ seamX: number; centerY: number; ridges: number; pitch: number }} options
  * @returns {string}
  */
-function renderFoldedField() {
-  return FOLDED_PAIRS.map(
-    (pair) =>
-      `<line x1="${pair.x}" y1="${pair.y}" x2="${pair.x + PAIR_GAP}" y2="${pair.y}" stroke="${COLOR_PAIR_LINK}" stroke-width="2.5" opacity="0.85"/>
-    <circle cx="${pair.x}" cy="${pair.y}" r="8" fill="${COLOR_PAIR}" stroke="#ffffff" stroke-width="2"/>
-    <circle cx="${pair.x + PAIR_GAP}" cy="${pair.y}" r="8" fill="${COLOR_PAIR}" stroke="#ffffff" stroke-width="2"/>`,
-  ).join("\n    ");
-}
-
-/**
- * @param {{ x: number; label: string; id: string }} node
- * @returns {string}
- */
-function renderNode({ x, label, id }) {
-  return `<rect x="${x}" y="${NODE_Y}" width="${NODE_W}" height="${NODE_H}" rx="10" fill="${COLOR_NODE}" stroke="${COLOR_NODE_STROKE}" stroke-width="2.5"/>
-    <text x="${x + NODE_W / 2}" y="${NODE_Y + 24}" text-anchor="middle" font-family="${SANS}" font-size="18" font-weight="600" fill="${COLOR_NODE_TEXT}">${escapeXml(label)}</text>
-    <text x="${x + NODE_W / 2}" y="${NODE_Y + 44}" text-anchor="middle" font-family="${MONO}" font-size="15" fill="${COLOR_MUTED_TEXT}">${escapeXml(id)}</text>`;
-}
-
-/**
- * @param {{ x: number; label: string; labelY: number }} barrier
- * @returns {string}
- */
-function renderBarrier({ x, label, labelY }) {
-  return `<rect x="${x - 5}" y="${BARRIER_TOP}" width="10" height="${BARRIER_BOTTOM - BARRIER_TOP}" rx="5" fill="${COLOR_REFUSE}"/>
-    <line x1="${x}" y1="${BARRIER_BOTTOM}" x2="${x}" y2="${labelY - 15}" stroke="${COLOR_REFUSE}" stroke-width="1.5" opacity="0.5"/>
-    <text x="${x}" y="${labelY}" text-anchor="middle" font-family="${SANS}" font-size="16" font-weight="600" fill="${COLOR_REFUSE}">${escapeXml(label)}</text>`;
-}
-
-/**
- * @returns {string}
- */
-function renderDiagram() {
-  const attempt = `<line x1="${LEFT_NODE_X + NODE_W}" y1="${NODE_Y + NODE_H / 2}" x2="${RIGHT_NODE_X}" y2="${NODE_Y + NODE_H / 2}" stroke="${COLOR_REFUSE}" stroke-width="2.5" stroke-dasharray="8 6" opacity="0.65"/>`;
-
-  const barriers = `${renderBarrier({ x: BARRIER_ONE_X, label: "application", labelY: BARRIER_BOTTOM + 30 })}
-    ${renderBarrier({ x: BARRIER_TWO_X, label: "CHECK constraint", labelY: BARRIER_BOTTOM + 62 })}`;
-
-  const refusedLabel = `<text x="${(BARRIER_ONE_X + BARRIER_TWO_X) / 2}" y="${BARRIER_TOP - 18}" text-anchor="middle" font-family="${SANS}" font-size="19" font-weight="700" fill="${COLOR_REFUSE}">refused twice</text>`;
-
-  return `${renderFoldedField()}
-    ${attempt}
-    ${renderNode({ x: LEFT_NODE_X, label: "Person", id: "person-119" })}
-    ${renderNode({ x: RIGHT_NODE_X, label: "CaseSubject", id: "case-77" })}
-    ${barriers}
-    ${refusedLabel}`;
+function renderFingerprint({ seamX, centerY, ridges, pitch }) {
+  const lines = Array.from({ length: ridges }, (_, index) => {
+    const radius = (index + 0.5) * pitch;
+    // Ridges flare as they fall, the way a loop opens toward the wrist.
+    const flare = radius * 0.16;
+    const foot = CANVAS_HEIGHT + 20;
+    const knee = (centerY + foot) / 2;
+    return `<path d="M${seamX - radius - flare} ${foot}Q${seamX - radius} ${knee} ${seamX - radius} ${centerY}A${radius} ${radius * 1.08} 0 0 1 ${seamX + radius} ${centerY}Q${seamX + radius} ${knee} ${seamX + radius + flare} ${foot}"/>`;
+  }).join("");
+  const halves = [
+    { id: "left", x: 0, width: seamX, ink: INK },
+    {
+      id: "right",
+      x: seamX,
+      width: CANVAS_WIDTH - seamX,
+      ink: SPOT.correctness,
+    },
+  ]
+    .map(
+      ({ id, x, width, ink }) =>
+        `<clipPath id="${id}"><rect x="${x}" width="${width}" height="${CANVAS_HEIGHT}"/></clipPath><g clip-path="url(#${id})" fill="none" stroke="${ink}" stroke-width="${pitch * 0.52}">${lines}</g>`,
+    )
+    .join("\n  ");
+  return `<rect x="${seamX}" width="${CANVAS_WIDTH - seamX}" height="${CANVAS_HEIGHT}" fill="${INK}"/>
+  ${halves}`;
 }
 
 /**
  * @returns {string}
  */
 function generateCoverSvg() {
-  return svgDocument(`  ${renderIllustrationBackground()}
-  ${renderLogoMark()}
-  ${renderDiagram()}`);
+  return printDocument({
+    ground: SPOT.correctness,
+    body: renderFingerprint({
+      seamX: 600,
+      centerY: 330,
+      ridges: 16,
+      pitch: 44,
+    }),
+  });
 }
 
 /**
  * @returns {string}
  */
 function generateSocialSvg() {
-  const { lines, fontSize } = layoutTitle(TITLE, 300);
-
-  return svgDocument(`  ${renderIllustrationBackground()}
-  ${renderLogoMark()}
-  ${renderTitleLines(lines, fontSize, { x: MARGIN_X, centerY: CANVAS_HEIGHT / 2 })}
-  <g transform="translate(360, 140) scale(0.53)">
-    ${renderDiagram()}
-  </g>`);
+  return printDocument({
+    ground: SPOT.correctness,
+    body: `${renderPrintTitle({ lines: ["Tracking", "Which Records", "Are the Same", "Person"], x: 56, y: 128, size: 88 })}
+  ${renderPrintMark({ x: 56, y: 556 })}
+  ${renderFingerprint({ seamX: 930, centerY: 330, ridges: 7, pitch: 34 })}`,
+  });
 }
 
 function main() {

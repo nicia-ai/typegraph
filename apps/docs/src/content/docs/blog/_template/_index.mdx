@@ -26,19 +26,14 @@ tags:
 # featured: true
 # Two images, generated together by the co-located generate-images.mjs in
 # this same folder — see that file, and src/content.config.ts for why
-# cover/social are separate fields. Customize generate-images.mjs first
-# (either edit the generic-fallback call it starts with, or replace it with
-# a bespoke diagram — see the "Step 0" decision in the blog-cover skill),
-# then:
-#   node generate-images.mjs --out-dir /tmp/blog-images
-# rasterize both SVGs to 1200x630 PNGs (e.g. via the `browse` skill: `goto
-# file://<svg.html>` + `screenshot`), and copy the results to ./cover.png
-# and ./social.png next to this file.
+# cover/social are separate fields. Draw one huge shape in generate-images.mjs
+# (see "Patterns" in the blog-cover skill), then write both PNGs with:
+#   node scripts/rasterize-blog-images.mjs <slug>
 #
 # `cover` is a title-free illustration — shown on the blog index and at the
 # top of the post itself.
 cover:
-  alt: "Abstract illustration of a TypeGraph node graph"
+  alt: "What is drawn, not the post title"
   image: "./cover.png"
 # `social` bakes the title into the same illustration and is used ONLY for
 # the OG/Twitter share card (see src/components/starlight/Head.astro) — it
