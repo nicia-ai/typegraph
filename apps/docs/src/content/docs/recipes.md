@@ -631,7 +631,7 @@ async function cascadeDelete(documentId: NodeId<typeof Document>): Promise<void>
 ### Cross-Store Transactions (Drizzle + TypeGraph)
 
 Use an adapter Store to commit graph and application rows in one transaction.
-On node-postgres and postgres-js, open it with TypeGraph so the adapter can
+On node-postgres, postgres-js and Neon's serverless driver, open it with TypeGraph so the adapter can
 track the native handle from callback entry through settlement.
 
 ```typescript

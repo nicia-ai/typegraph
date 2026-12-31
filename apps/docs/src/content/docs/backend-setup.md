@@ -690,6 +690,14 @@ data, some FTS5 fulltext queries fall back to a plan that's roughly 30×
 slower. Autovacuum / background statistics collection will catch up
 eventually, but refreshing explicitly gives correct latencies immediately.
 
+A SQLite database does not start without statistics. TypeGraph declares typical ones for the
+node, edge and recorded relations when it creates the database, and for an existing
+database when `createStoreWithSchema()` or `store.materializeSystemIndexes()` next runs. They keep
+edge lookups such as `edges.findFrom` and `store.algorithms.shortestPath` on the endpoint indexes.
+`refreshStatistics()` or your own `ANALYZE` replaces them with measured ones, and TypeGraph never
+overwrites those. Cloudflare D1, Durable Objects, a remote libSQL server and a read-only database cannot store
+declared statistics and work without them.
+
 ```typescript
 for (const batch of batches) {
   await store.nodes.Document.bulkCreate(batch);
@@ -830,7 +838,7 @@ statement memory. For a high-cardinality stream of SQL text, use
 
 `store.withEvolvedTransaction(nativeTx, plan, callback, { waitBudgetMs })`
 requires an initialized adapter Store and a live native transaction. On
-node-postgres and postgres-js, obtain it from `backend.transactionWithNative`.
+node-postgres, postgres-js and Neon's serverless driver, obtain it from `backend.transactionWithNative`.
 Plan the extension outside that transaction with `store.planEvolution()`.
 For change plans, the default exclusive schema-fence wait budget is 5,000 ms; a `SchemaFenceTimeoutError`
 requires rollback and retry of the complete application transaction. Omit
@@ -1996,11 +2004,11 @@ can inspect the same object as `backend.capabilities`. The shape is:
 
 `recordedCommit` is a promise about your engine, and TypeGraph does not probe for it. `"atomic-clock"` needs an `UPDATE`
 that re-reads a row it waited for and supports `RETURNING`. `"single-statement"` also needs
-`INSERT` and `UPDATE` inside `WITH`, all reading the snapshot the statement started with, and
-`json_populate_recordset` over a table's row type. A backend built from
+`INSERT` and `UPDATE` inside `WITH`, all reading the snapshot the statement started with. A backend built from
 `createPostgresBackend()`, `buildPostgresEngineProfile()` or `POSTGRES_CAPABILITIES` inherits `"single-statement"`.
 If your PostgreSQL-compatible engine lacks those statements, declare `capabilities: { recordedCommit: "per-step" }`;
-otherwise history-enabled writes fail when they commit.
+otherwise history-enabled writes fail when they commit. The engine must also support `json_populate_recordset` over
+a table's row type, whatever you declare: batch inserts use it on every store.
 
 `expr.collect()` requires `orderedAggregates: true`. Bundled PostgreSQL supports it. Supported preparable synchronous
 SQLite clients and the dedicated async `createLibsqlBackend()` factory are probed when the backend
@@ -2164,6 +2172,11 @@ whether handing them out counts as a release (marker set, never retried):
 | `execute(query)`, `executeStatement(query)` | same; the query is a branded compiled fragment, which `sql.raw` can carry | No |
 | `executeTemporaryStatement(query)` | same; its input cannot be built through the public API | No |
 | `executeDdl(ddl)` | runs outside any transaction by contract | Not applicable |
+
+`commitOutcome` belongs to a backend that commits its own transactions. Leave it out when you forward a root
+backend's capabilities to `createPostgresBackend(tx)` or `createPostgresTransactionBackend(tx)`: only you observe
+that transaction's commit, so the declaration is refused with a `ConfigurationError` whose `details.code` is
+`TRANSACTION_SCOPED_COMMIT_OUTCOME`.
 
 A custom backend that declares no `commitOutcome` behaves exactly as it always
 has: TypeGraph commits whatever its callback returned on, apart from

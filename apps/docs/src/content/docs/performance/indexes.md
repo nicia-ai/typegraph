@@ -507,6 +507,10 @@ const profiler = new QueryProfiler({
   pass `materializeIndexes({ kinds })` to build the other kinds' indexes meanwhile. SQLite builds
   the same declaration. An array of dates indexed with `method: "gin"` is unaffected. See the
   [parity matrix](/backend-setup#sqlite--postgresql-parity).
+- A hand-built relational index declaration must pair every entry of `fields` with one of
+  `fieldValueTypes`, and every entry of `coveringFields` with one of `coveringFieldValueTypes`. A
+  declaration whose lengths differ is refused with a `ConfigurationError` (`details.code`
+  `INDEX_FIELD_VALUE_TYPES_MISMATCH`). `defineNodeIndex` and `defineEdgeIndex` always pair them.
 - GIN-family methods are PostgreSQL-only; `materializeIndexes()` reports them as `skipped` on
   SQLite, which has no equivalent for JSON containment acceleration (substring search on SQLite is
   served by FTS5 fulltext).

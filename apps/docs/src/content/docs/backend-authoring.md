@@ -565,6 +565,31 @@ bundled builder — changing a lock spelling, a capability declaration, a
 resource-audit verdict, or a runtime dependency bag — is the supported
 way to adapt a profile.
 
+## Dialect adapter members
+
+A custom `DialectAdapter` must supply every member of the interface. These four carry the sort keys of paged queries,
+so that a cursor resumes at exactly the row it was issued for:
+
+| Member | What it states |
+| --- | --- |
+| `capabilities.textAdmitsNul` | Whether text can hold a NUL character. Where it cannot, a cursor that carries one is refused before it reaches the database. |
+| `numberCursorKey` | `exactText` renders the exact text of a number key where a JavaScript number may differ from it, and `carries` says whether a cursor's number is that value. |
+| `relevanceCursorKey` | How a search's rank, distance or fused score is sorted (`value`), read into a cursor (`select`), bound from one (`bind`) and compared with it (`operand`). |
+| `batchExactDouble` | The exact text of a floating-point key, sent beside it in a `store.batchOnce()` page. Return a `NULL` expression when the engine's JSON already renders numbers exactly. |
+
+`transactionWorkingMemory(workingMemory)` returns the setting that an algorithm's `workingMemory` option changes, as
+`{ name, value }`, or `undefined` when the engine has none. TypeGraph applies the setting and restores the earlier value
+itself.
+
+## Optional members for faster plans and fewer locks
+
+- `catalog.ensureIndexStatistics()` declares starting planner statistics for relations that have none. Leave measured
+  statistics alone, and resolve normally when the database refuses to store any. Omit the member on an engine that
+  measures its tables by itself.
+- `lockSchemaVersionAndGraphWrite` can receive `acquireOnlyAt: "read_committed"`. At any other isolation level, take
+  no lock and resolve with the level the session reports. TypeGraph refuses the call either way, but if you ignore the option,
+  the caller's transaction keeps the locks until it ends.
+
 ## Write and delete port contracts
 
 The sections above derive a profile. A `GraphBackend` you write by hand, or
