@@ -1,7 +1,0 @@
----
-"@nicia-ai/typegraph": minor
----
-
-A create on a history store commits its row and its recorded history in one PostgreSQL statement. Commits of one graph are recorded one after another, and until now each held the graph's lock while the client and the server exchanged several messages. The statement takes the lock itself, so the network no longer sits inside it: with many clients writing to one graph, the rate no longer falls as the connection gets slower.
-
-This applies to a single node or edge `create()` outside `store.transaction()`, on a store opened with `createStoreWithSchema(..., { history: true })` over a bundled PostgreSQL backend. A node kind may have no disjointness and at most one uniqueness constraint, which must have the scope `"kind"`, and its graph no Operational Identity. An edge kind may declare no cardinality, acyclic relation, composition or match identity. The id can be generated or your own, but a kind with search fields or embeddings needs a generated one. An id that is taken is refused by a transaction, as before, and so are a uniqueness key that another node holds and an edge whose endpoint does not exist. Those refusals cost one more round trip than they did. Every other write, and the first write to a new graph, runs in a transaction as before. So does every create while a store that tracks revisions without history has installed its change journal in the same database. Recorded history is unchanged, and releases can be mixed during a rolling deployment.

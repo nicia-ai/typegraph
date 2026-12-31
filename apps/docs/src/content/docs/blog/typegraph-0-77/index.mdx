@@ -1,0 +1,184 @@
+---
+title: "TypeGraph 0.77: History Without the Queue"
+date: 2026-12-31
+excerpt: "Recording history used to make every writer of a graph wait for the one before it, network included. In 0.77 most writes and their history are one PostgreSQL statement. The release also makes bulk loads and reads faster, and refuses transactions it cannot vouch for."
+tags:
+  - announcements
+cover:
+  alt: "Rows of black dots pressed against a thick yellow wall: a single row passes through a slit, and ten rows stream through the opening below it"
+  image: "./cover.png"
+social:
+  alt: "TypeGraph 0.77: History Without the Queue"
+  image: "./social.png"
+---
+
+import NewsletterSignup from "../../../../components/landing/NewsletterSignup.astro";
+
+A store opened with `history: true` can answer "what did this graph look like
+last Tuesday?" To keep that answer exact, commits of one graph are recorded one
+after another, so each one takes a lock on the graph and holds it until it
+ends.
+
+On 0.76, creating one node with history on took 11 messages between your
+application and PostgreSQL, and most of them were sent while holding that lock.
+Every other writer of the graph waited for all of that traffic. Adding clients
+didn't help. With 32 of them creating nodes, the store managed 243 creates per
+second, about the same as the 252 it managed with one.
+
+In 0.77 that create is one statement. It takes the lock, writes the row,
+records the history and commits, and nothing crosses the network in between.
+
+## What changed in numbers
+
+These are medians for a single client on a store with history on:
+
+| Call                            | Messages, 0.76 → 0.77 | Time, 0.76 → 0.77 |
+| ------------------------------- | --------------------: | ----------------: |
+| Create a node                   |                11 → 1 |      3.5 → 0.5 ms |
+| Create a node with a unique key |                11 → 1 |      5.3 → 0.6 ms |
+| Update a node                   |                12 → 2 |      4.1 → 0.9 ms |
+| `compareAndSet()`               |                11 → 2 |      5.3 → 1.0 ms |
+| Create an edge                  |                11 → 1 |      4.1 → 0.6 ms |
+| Delete an edge                  |                13 → 2 |      4.0 → 0.9 ms |
+| Create 1,000 nodes in one call  |                29 → 1 |     1,248 → 63 ms |
+| Delete 1,000 nodes in one call  |             3,012 → 4 |    1,651 → 113 ms |
+
+And this is what 32 clients writing to one graph get through:
+
+| Writes per second, history on   | 0.76 |  0.77 |
+| ------------------------------- | ---: | ----: |
+| Create a node                   |  243 | 2,436 |
+| Create a node with a unique key |  140 | 2,354 |
+| Update a node                   |  223 | 1,620 |
+| Create an edge                  |  208 | 1,935 |
+
+These are medians of three rounds on local PostgreSQL over loopback, with no
+simulated network delay, and I have not measured them on separate machines. The message counts are
+the part that carries over to your setup: each message you no longer send saves
+one round trip, whatever yours costs.
+
+You don't have to change any code or migrate anything. Recorded history is the
+same, and 0.76 and 0.77 can write to the same graph during a rolling
+deployment. Some writes still open a transaction, for example on graphs with
+Operational Identity. The [performance guide](/performance/overview#history-stores-on-postgresql)
+lists which.
+
+## Without history, too
+
+Stores without history get smaller gains on single writes, because they had
+less to lose. An update takes 2 messages instead of 6, and creating a node with
+a unique key takes 1 instead of 4.
+
+Bulk writes gain more. A batch now travels as one JSON parameter instead of
+one parameter per value, so creating 1,000 nodes went from 634 ms to 38 ms, and
+upserting 1,000 stored edges went from 1,109 ms to 86 ms.
+
+One fix matters most if you load data into a new database. PostgreSQL has no
+statistics for a table it has not analyzed yet, and some of our lookups then read
+far more of the table than they needed. Loading 5,000 nodes with a unique key
+in calls of 100 took 7.4 seconds. It now takes 0.8.
+
+Not everything got faster. With history on, that same load takes about as long as
+it did on 0.76, and so does loading edges in calls of 100. If you load data into a
+history store, use larger calls: those did gain, as the first table shows.
+
+## Reads
+
+- `store.subgraph()` is one statement on every backend, and its cost follows the
+  size of the neighborhood instead of the number of paths through it.
+- Reads of the past through `store.asOfRecorded()` send one message instead of
+  three.
+- `store.query()` compiles its SQL once per query shape, even when you build the
+  query again on every call.
+- New SQLite databases start with planner statistics. On a graph of 50,000 nodes
+  and 100,000 edges that nobody had ever analyzed, `edges.findFrom` went from
+  about 45 ms to 0.1 ms, and `shortestPath` from about 300 ms to 3 ms.
+
+## A transaction that resolves has committed
+
+PostgreSQL has a sharp edge here. If a statement fails inside a transaction, the
+whole transaction is lost, even if your code catches the error. When you then
+send `COMMIT`, the server answers `ROLLBACK`, and most drivers report that as
+success:
+
+```typescript
+await store.transaction(async (tx) => {
+  await tx.nodes.Person.create({ name: "Alice" });
+  // Cancelled by the server's statement_timeout, and the failure is swallowed.
+  await tx.edges.knows.find({ limit: 100_000 }).catch(() => undefined);
+});
+// 0.76: resolves, and Alice does not exist.
+// 0.77: rejects with TransactionRolledBackError.
+```
+
+TypeGraph now reads the server's answer, which costs no extra statement. A few
+related cases are closed as well:
+
+- A write that failed partway can't be committed by catching its error. The
+  transaction is rolled back to before that write, or refused from then on with
+  `TransactionDoomedError`.
+- Calls that would run inside another call's savepoint are refused with
+  `TransactionCallRefusedError`. Before, `Promise.all` inside a transaction
+  could report success for a write that a savepoint then undid.
+- Two sessions that update the same node at the same time no longer lose one
+  another's changes. The second waits, then merges into what the first one
+  wrote.
+
+This is the part of the release most likely to surface something in your code.
+If a transaction that used to resolve now rejects, it was not saving your data
+before either.
+
+## New things to call
+
+**Graph algorithms.** `findCycles()` lists directed cycles, shortest first, with
+the edge used at each hop. `stronglyConnectedComponents()` finds the groups that
+can all reach each other, and `widestPathScores()` finds the best bottleneck from
+a source to every node it can reach.
+
+```typescript
+const { cycles, truncated } = await store.algorithms.findCycles({
+  edges: ["dependsOn"],
+  maxCycles: 50,
+});
+```
+
+**Replace a graph atomically.** `tx.clear()` wipes the graph inside your
+transaction, so readers see either the old graph or the new one:
+
+```typescript
+await store.transaction(async (tx) => {
+  await tx.clear();
+  await tx.nodes.Person.bulkInsert(people);
+});
+```
+
+**Whole graphs as values.** `materializeGraph()` loads a typed snapshot of the
+graph, `diffGraphs()` compares two exported documents without a database, and
+`openLocalSqliteStoreFromInterchange()` turns an export into an in-memory store
+you can query.
+
+**Several edge kinds in one step.** `traverse(["cites", "extends"], "link")`
+follows either kind.
+
+**Paged search.** `paginate()` and `stream()` now work on full-text, vector and
+hybrid queries, and return every row `execute()` returns exactly once.
+
+## Before you upgrade
+
+0.77 also accepts version 4 of the `postgres` driver and PGlite 0.6. The
+[release notes](https://github.com/nicia-ai/typegraph/releases) list every
+change. These are the ones to check first:
+
+- **Await calls inside a transaction one at a time** when one of them is
+  `bulkHardDelete()`, `updateWhere()` or `compareAndSet()`.
+- **Adopting your own PostgreSQL transaction** needs a handle that TypeGraph saw
+  open. On node-postgres, postgres-js and Neon's serverless driver, use
+  `store.transaction()` with `tx.sql`, or `backend.transactionWithNative()`.
+- **Delete `endpointExistence`** from your edge registrations. Nothing ever read
+  it, and stating it is now an error.
+- **Restart paged searches** without a cursor. Older search cursors are refused.
+- **Custom backends** must implement `releaseUniquesByOwner` and declare
+  `capabilities.nodeUpdatePrecondition`. See
+  [Backend authoring](/backend-authoring#write-and-delete-port-contracts).
+
+<NewsletterSignup />

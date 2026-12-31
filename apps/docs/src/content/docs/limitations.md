@@ -646,7 +646,9 @@ behavior.
 
 Direct `edges.bulkInsert()` and `edges.bulkCreate()` calls on those same roots
 use one schema-fenced native program when history and revision capture are
-disabled. Declared durable match identities and `one`, `unique`, or
+disabled. History stores on PostgreSQL have
+[one-statement writes of their own](/performance/overview#history-stores-on-postgresql)
+for single edges and for nodes. Declared durable match identities and `one`, `unique`, or
 `oneActive` cardinality are maintained inside that exchange; any endpoint,
 identity, or cardinality refusal rolls the whole call back. Transaction-scoped
 stores, derived backends, custom backends without the corresponding exact-root
@@ -817,7 +819,7 @@ handle of it) is identified by its connection: adoptions are checked as one tran
 handed the same Drizzle object or two Drizzle wrappers of that connection. Two connections to one
 database file run two transactions and are not joined.
 
-On node-postgres and postgres-js, adoption requires a native handle from a TypeGraph transaction
+On node-postgres, postgres-js and Neon's serverless driver, adoption requires a native handle from a TypeGraph transaction
 callback. A new Drizzle wrapper for an application-opened transaction or savepoint does not identify
 its lifetime. Adoption raises `ConfigurationError` with `details.code === "UNWITNESSED_POSTGRES_TRANSACTION"`.
 Use `store.transaction` for graph and application writes, or `backend.transactionWithNative`

@@ -474,7 +474,7 @@ outside it.
 
 Use `withEvolvedTransaction(nativeTx, plan, callback, { waitBudgetMs })` when
 the schema change, TypeGraph writes, and application SQL must commit together.
-On node-postgres and postgres-js, open the outer transaction with the writer
+On node-postgres, postgres-js and Neon's serverless driver, open the outer transaction with the writer
 backend’s `transactionWithNative` method. Enter this boundary before other TypeGraph callbacks on the
 same native transaction. It is refused with `TransactionCallRefusedError`
 (`details.reason: "adopted-under-savepoint"`) before the schema fence and before

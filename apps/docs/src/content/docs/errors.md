@@ -2394,7 +2394,7 @@ data check atomically:
 | `UNIQUE_CONSTRAINT_CHANGE_REQUIRES_ATOMIC_BACKEND` | The backend cannot verify that a kind is empty atomically with the schema-version compare-and-swap. A commit that adds or reshapes a unique constraint on a kind — a kind the commit adds included, since it may own rows a previous removal left behind — or moves a `kindWithSubClasses` claim, owes that check even when the kind is empty. Run the migration through a backend built by `createSqliteBackend` or `createPostgresBackend`, or implement `commitSchemaVersionWithPreflight`. |
 | `CONSTRAINT_FENCE_AUDIT_UNSUPPORTED` | The backend does not implement `readConstraintFenceViolations` at all, so neither `store.verifyConstraintFences()` nor a schema-tightening preflight can run. |
 | `CONSTRAINT_FENCE_AUDIT_FAMILY_UNSUPPORTED` | The backend ran the audit but did not answer the `edgeEndpointAssignability` family it was asked for (`misassignedEdgeEndpointRows` was left `undefined`). An empty report there would be indistinguishable from a clean database, so the audit refuses rather than reporting one. |
-| `UNWITNESSED_POSTGRES_TRANSACTION` | TypeGraph cannot establish the lifetime of the supplied node-postgres or postgres-js transaction handle. For graph and application writes use an adapter Store’s `transaction` callback and its `tx.sql`. For recorded or evolved adoption, pass the native handle from `backend.transactionWithNative`. |
+| `UNWITNESSED_POSTGRES_TRANSACTION` | TypeGraph cannot establish the lifetime of the supplied node-postgres, postgres-js or Neon serverless transaction handle. For graph and application writes use an adapter Store’s `transaction` callback and its `tx.sql`. For recorded or evolved adoption, pass the native handle from `backend.transactionWithNative`. |
 | `SCHEMA_WRITE_REQUIRES_READ_COMMITTED` | A PostgreSQL schema write took the advisory schema fence on a session that reports an isolation other than `read_committed` (`details.isolation`). Managed writers hold the schema row `FOR SHARE` without changing it, so only a fresh snapshot per statement lets the data check see what they committed while the schema write waited. TypeGraph opens its own schema-write transactions at `read_committed`, so this is raised for a caller-owned `REPEATABLE READ` or `SERIALIZABLE` transaction it cannot move: one handed to `adoptSchemaWriteTransaction`, or one under a transaction-scoped backend (`createPostgresTransactionBackend(tx)`), where every schema write — a commit, an activation, an identity schema transition, the provenance sidecar claim, removal materialization, a contribution rebuild — runs in a savepoint of the caller's transaction. Run the schema write in a `READ COMMITTED` transaction. The caller's transaction is left as it was: no lock held, no setting changed. |
 
 ### `BaseSchemaAdoptionTimeoutError`
@@ -2516,6 +2516,7 @@ statement of a member that has already applied its first.
 | `"savepoint-open"` | any call, read or write (each stream page is its own call) | another call's unit is open on the transaction. Refused before the call issues any statement. |
 | `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply; on a backend over the application's transaction, any call other than a read; a call through a context adopted on that transaction's handle | other calls, reads included, are still running on the transaction (on that backend, a read on the same handle; for a member of that backend, also a call of a context adopted on the handle; for a call of such a context, a member of that backend other than a read). Refused before the call's first statement. |
 | `"adopted-under-savepoint"` | `withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`; a backend's `adoptSchemaWriteTransaction`, and on a backend over the application's transaction its `adoptTransaction` | another call's unit is open on the native transaction being adopted. Refused before the adoption's callback runs. TypeGraph issues no statement for it; on better-sqlite3 the adapter's bind of the transaction has read the connection's compile options (`PRAGMA compile_options`), one read-only probe. |
+| `"recorded-capture-active"` | `withRecordedTransaction`, or another callback that records history for the same graph | such a callback is still running on the native transaction. Refused before the new callback records anything: await the first one. |
 
 A refused call that returns a promise rejects it; the refusal is never thrown synchronously. The
 synchronous adoptions throw it: a backend's `adoptTransaction`, and `withTransaction`, which is also
@@ -2532,7 +2533,7 @@ await store.transaction(async (tx) => {
     ]);
   } catch (error) {
     if (error instanceof TransactionCallRefusedError) {
-      console.log(error.details.reason); // "savepoint-open", "siblings-in-flight" or "adopted-under-savepoint"
+      console.log(error.details.reason); // for example "savepoint-open"
     }
     throw error;
   }
@@ -2705,14 +2706,15 @@ try {
   await store.transaction(async (tx) => {
     await tx.nodes.Person.create({ name: "Alice" });
     try {
-      await tx.edges.knows.create(alice, bob, {}, { id: existingEdgeId });
+      // Cancelled by the server's statement_timeout.
+      await tx.edges.knows.find({ limit: 100_000 });
     } catch {
       // Catching the error does not undo its effect on PostgreSQL.
     }
   });
 } catch (error) {
   if (error instanceof TransactionRolledBackError) {
-    console.log(error.cause); // the duplicate-key error; Alice was not saved
+    console.log(error.cause); // the cancelled statement; Alice was not saved
   }
 }
 ```

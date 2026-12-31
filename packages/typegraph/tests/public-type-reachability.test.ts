@@ -20,7 +20,7 @@
  *    entrypoint itself or by a covered entrypoint whose declarations that
  *    entrypoint loads (`scripts/declaration-loads.ts`).
  */
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import ts from "typescript";
@@ -1037,17 +1037,10 @@ describe("per-entrypoint declaration emit", () => {
     const expected = collapseWhitespace(
       renderAuthoringTypeSignatures(findAuthoringTypeSignatures()),
     );
-    // The changeset carries the same list until the release consumes it.
-    const changeset = "../../.changeset/declaration-emit-per-entrypoint.md";
-    const documents = [
-      "../../apps/docs/src/content/docs/project-structure.md",
-      ...(existsSync(path.join(PACKAGE_ROOT, changeset)) ? [changeset] : []),
-    ];
     expect(
-      documents.map((document) => ({
-        document,
-        list: documentedAuthoringTypeSignatures(document),
-      })),
-    ).toEqual(documents.map((document) => ({ document, list: expected })));
+      documentedAuthoringTypeSignatures(
+        "../../apps/docs/src/content/docs/project-structure.md",
+      ),
+    ).toEqual(expected);
   });
 });

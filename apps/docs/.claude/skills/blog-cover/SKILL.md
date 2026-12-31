@@ -79,6 +79,7 @@ A new pattern is welcome; add it here afterwards.
 | Moving as one | `schema-evolution-in-one-transaction` | Atomicity, transactions, rollback |
 | Held open | `durable-merge-branches` | Pauses, approvals, durability |
 | The field opens | `store-analysis-and-guarded-writes` | Inspection, observability |
+| The wider gate | `typegraph-0-77` | Throughput, contention, one rate against another |
 
 For measurements, plot one comparison to true scale and compute the lengths
 from the data in the generator. If the values do not fit on one scale, that is

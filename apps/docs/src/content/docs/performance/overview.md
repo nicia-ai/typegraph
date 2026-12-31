@@ -204,7 +204,8 @@ probe costs nine, and each legacy disjointness probe costs six. Custom
 executors should call the exported `atomicNodeClaimInputCost()` owner rather
 than reproduce this formula. A member beyond that complexity, identity-enabled and
 history/revision-tracked shapes, and other unsupported node work retain the
-existing transaction or fallback path. This per-member budget is distinct from
+existing transaction or fallback path. A history store on PostgreSQL has
+[one-statement writes of its own](#history-stores-on-postgresql). This per-member budget is distinct from
 the seven unique durable edge identities admitted by the convergence program
 above. A successful program needs no diagnostic reads. A refused claim first
 rolls the entire native batch back, then uses committed-state fence and claim
@@ -342,10 +343,38 @@ uniqueness constraint, with a generated ID and no search field, also sends one.
 This holds for a pool capped at one connection too.
 
 These are internal execution optimizations, not a public Store batch API.
-History/revision capture, ordinary derived or custom backends, dynamic
+Revision tracking without history, ordinary derived or custom backends, dynamic
 get-or-create convergence, and other unsupported shapes retain their
 transaction or fallback behavior. Eligible mixed sets inside a bundled
 PostgreSQL transaction are the narrow session-bound exception.
+
+### History stores on PostgreSQL
+
+Commits of one graph on a history store are recorded one after another: each holds the graph's lock until it
+ends. The time a commit spends waiting for the network therefore limits how many writes per second the graph
+can take. On a store opened with `createStoreWithSchema(..., { history: true })` over a bundled PostgreSQL
+backend, these calls send the row and its history in one statement that takes the lock itself, so no client
+round trip happens while the lock is held:
+
+| Call, outside `store.transaction()` | Messages | Runs in a transaction instead when |
+| --- | --- | --- |
+| node `create()` | 1 | the kind has a disjointness constraint, more than one uniqueness constraint or one whose scope is not `"kind"`; or you supply the ID of a kind with search fields or embeddings |
+| edge `create()` | 1 | the kind declares a cardinality, `acyclic`, composition or a match identity |
+| `update()` of a node or edge | 2: a read, then the write | the update states `validFrom`, `validTo` or `clearValidTo`, changes a unique key, removes an embedding, or changes a composition edge |
+| edge `delete()` | 2: a read, then the write | the edge is a composition edge whose removal can separate a required part from its whole |
+| `compareAndSet()` | 2, or 1 when it answers `false` | the call changes a unique key or removes an embedding |
+| node `bulkCreate()`, `bulkInsert()` | 1 for the batch | a kind has a uniqueness or disjointness constraint, search fields or embeddings; or the batch repeats an ID or creates composition edges |
+
+Node `delete()` and `bulkDelete()` take two statements in one transaction for up to 5,000 nodes. This applies to kinds
+with `onDelete: "restrict"` and no search field, embedding or composition edge.
+
+A graph with Operational Identity always uses a transaction. So does the first write to a new graph, and a call that
+finds an ID taken, a missing endpoint or a row that another writer changed after the read. Those calls cost one round
+trip more than a transaction alone. Many clients that update the same row still wait for each other.
+
+Every other write on a history store, `store.transaction()` included, saves the history of all rows it changed in one
+statement when it commits. Keep such transactions short, because the graph's lock is held from the first write to the
+commit.
 
 ### Single vs bulk operations
 

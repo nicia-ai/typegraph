@@ -786,8 +786,9 @@ rows to input order. Multiple claims, hierarchy-wide uniqueness scopes,
 generated/caller ID mixtures, and claim-plus-projection work share the program;
 compatibility probes preserve legacy claim-axis rows. Identity,
 history/revision capture, or a member beyond the executor's claim-input budget
-keep the existing transaction or fallback path. This is an internal
-implementation detail, not a general Store batch surface.
+keep the existing transaction or fallback path. On PostgreSQL, a history store
+has [one-statement writes of its own](/performance/overview#history-stores-on-postgresql).
+This is an internal implementation detail, not a general Store batch surface.
 
 The same bundled roots execute eligible node and edge `bulkDelete()` calls as
 closed schema-fenced mutation programs. Edge collection identity and node
@@ -2430,7 +2431,7 @@ await store.transaction(async (tx) => {
 
 When `store.transaction()` resolves, the transaction committed. TypeGraph guarantees that a
 transaction it opened never reports success after the database rolled it back, whatever caused
-the rollback. On PostgreSQL, a statement that fails inside a transaction (a duplicate id, a
+the rollback. On PostgreSQL, a statement that fails inside a transaction (a
 constraint violation, a read or a `tx.sql` statement the database refuses, a statement cancelled
 by `statement_timeout`) aborts the whole transaction. That holds whether or not the callback
 catches the error, and whether or not the client ever saw the failure: with a node-postgres
@@ -2461,10 +2462,11 @@ at `COMMIT` rejects with the constraint's own error, as before.
 try {
   await store.transaction(async (tx) => {
     await tx.nodes.Person.create({ name: "Alice" });
-    await tx.edges.knows.create(alice, bob, {}, { id: existingEdgeId }).catch(() => undefined);
+    // Cancelled by the server's statement_timeout, and the failure is swallowed.
+    await tx.edges.knows.find({ limit: 100_000 }).catch(() => undefined);
   });
 } catch (error) {
-  // PostgreSQL: TransactionRolledBackError, cause = the duplicate-key error. Alice was not saved.
+  // PostgreSQL: TransactionRolledBackError, cause = the cancelled statement. Alice was not saved.
 }
 ```
 
@@ -2676,7 +2678,7 @@ adoption with `TransactionClosedError` before it sends SQL. This applies to the 
 libSQL and PGlite handles whether TypeGraph or the application opened the transaction. The libSQL
 adapter has no schema-write adoption entry point.
 
-On node-postgres and postgres-js, pass a handle supplied by a TypeGraph transaction
+On node-postgres, postgres-js and Neon's serverless driver, pass a handle supplied by a TypeGraph transaction
 callback. A handle from an application-opened Drizzle transaction or savepoint raises
 `ConfigurationError` with `details.code === "UNWITNESSED_POSTGRES_TRANSACTION"`.
 
@@ -3546,7 +3548,7 @@ const [skills, employer, colleague] = await store.batch(
 | Independent embeddable reads that must use one statement | `store.batchOnce()` / `tx.batchOnce()` |
 | Mixed fluent and queued collection queries | `store.batch()` |
 | Load entity with all relationships (uniform) | `store.subgraph()` |
-| Fixing an N+1 / reducing round trips | `.traverse()` or `store.batchOnce()` (one statement), `store.subgraph()` (2–3), `getByIds()` (chunked) |
+| Fixing an N+1 / reducing round trips | `.traverse()`, `store.batchOnce()` or `store.subgraph()` (one statement each), `getByIds()` (chunked) |
 | Single query | `.execute()` directly |
 | Writes interleaved with fluent or set-oriented reads | `store.transaction()` |
 | Same-shape queries merged into one result | `.union()` / `.intersect()` / `.except()` |
