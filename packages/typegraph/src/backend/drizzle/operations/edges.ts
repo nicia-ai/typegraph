@@ -49,6 +49,7 @@ import {
   bindIds,
   type BoundIds,
   castBoundValueForColumn,
+  checkedOnRow,
   codePointOrderKey,
   edgeAtEitherEndpoint,
   edgeColumnList,
@@ -290,8 +291,8 @@ function resolveOrderedBatchEndpoints(
  *    `INSERT` mark the query `PROPARALLEL_UNSAFE`.
  * 3. `unnest(...) WITH ORDINALITY` emits array elements in strict subscript
  *    order `1..K`, `"schema_fence"` yields at most 1 row (locked `FOR SHARE`
- *    first), and each lateral invocation looks up at most 1 primary-key row
- *    via `Index Scan` + `LockRows` before advancing to key `i + 1`.
+ *    first), and each lateral invocation looks up and locks at most 1 row,
+ *    the live one with this kind and id, before advancing to key `i + 1`.
  *
  * The `LIMIT` repeats the array length the statement already states, and drops
  * nothing. Without it PostgreSQL estimates ten rows for an array it has not
@@ -305,6 +306,9 @@ function buildLockedBatchEndpointsCte(
   endpointLock: RowLockClause,
 ): SQL {
   const { nodes } = tables;
+  const isLiveEndpoint = checkedOnRow(
+    sql`${qualifiedColumn("endpoint", nodes.kind)} = "ek"."kind" AND ${qualifiedColumn("endpoint", nodes.deletedAt)} IS NULL`,
+  );
   if (endpoints.singleGraphId) {
     return sql`
       "locked_endpoints" AS MATERIALIZED (
@@ -328,9 +332,8 @@ function buildLockedBatchEndpointsCte(
             ${qualifiedColumn("endpoint", nodes.id)} AS "id"
           FROM ${nodes} AS "endpoint"
           WHERE ${qualifiedColumn("endpoint", nodes.graphId)} = "schema_fence"."graph_id"
-            AND ${qualifiedColumn("endpoint", nodes.kind)} = "ek"."kind"
             AND ${qualifiedColumn("endpoint", nodes.id)} = "ek"."id"
-            AND ${qualifiedColumn("endpoint", nodes.deletedAt)} IS NULL
+            AND ${isLiveEndpoint}
           ${endpointLock(["endpoint"])}
         ) AS "locked"
       )
@@ -359,9 +362,8 @@ function buildLockedBatchEndpointsCte(
           ${qualifiedColumn("endpoint", nodes.id)} AS "id"
         FROM ${nodes} AS "endpoint"
         WHERE ${qualifiedColumn("endpoint", nodes.graphId)} = "ek"."graph_id"
-          AND ${qualifiedColumn("endpoint", nodes.kind)} = "ek"."kind"
           AND ${qualifiedColumn("endpoint", nodes.id)} = "ek"."id"
-          AND ${qualifiedColumn("endpoint", nodes.deletedAt)} IS NULL
+          AND ${isLiveEndpoint}
           AND "schema_fence"."version" IS NOT NULL
         ${endpointLock(["endpoint"])}
       ) AS "locked"

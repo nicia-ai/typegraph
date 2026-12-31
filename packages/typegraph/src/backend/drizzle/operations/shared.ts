@@ -87,6 +87,29 @@ export function isOneOfIds(column: AnyColumn, ids: BoundIds): SQL {
       )})`;
 }
 
+/**
+ * `condition`, checked on each row an index finds rather than used to choose
+ * the index or to estimate how many rows there are. For a lookup by id that
+ * must find its row through the id index on a table without statistics, where
+ * PostgreSQL expects `deleted_at IS NULL` to hold for almost no row and picks
+ * a partial index of live rows that does not lead to the id.
+ */
+export function checkedOnRow(condition: SQL): SQL {
+  return sql`CASE WHEN ${condition} THEN TRUE ELSE FALSE END`;
+}
+
+/**
+ * {@link isOneOfIds} for a statement that is prepared once and run with many
+ * lists. PostgreSQL joins to the list as a relation. A cached plan compares an
+ * array element by element with every row an index returns, which on a table
+ * without statistics is every row of the kind.
+ */
+export function isListedId(column: AnyColumn, ids: BoundIds): SQL {
+  return "textArray" in ids ?
+      sql`${column} IN (SELECT unnest(${ids.textArray}::text[]))`
+    : isOneOfIds(column, ids);
+}
+
 /** One {@link RowLockClause} per node-row lock purpose (see `NodeRowLock`). */
 export type NodeRowLockClauses = Readonly<Record<NodeRowLock, RowLockClause>>;
 

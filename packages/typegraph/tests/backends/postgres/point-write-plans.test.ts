@@ -112,11 +112,11 @@ async function openFixture(pool: Pool, notices: string[]) {
     );
   }
 
-  /** The most rows a plan node of `run`, or of its statements naming `relation`, read. */
-  async function widestRead(
+  /** The plan nodes of the statements of `run` that name `relation`. */
+  async function plansOf(
     run: () => Promise<unknown>,
     relation = "",
-  ): Promise<number> {
+  ): Promise<readonly PlanNode[]> {
     await pool.query("LOAD 'auto_explain'");
     await pool.query("SET auto_explain.log_min_duration = 0");
     await pool.query("SET auto_explain.log_analyze = on");
@@ -134,12 +134,19 @@ async function openFixture(pool: Pool, notices: string[]) {
     });
     await pool.query("SET client_min_messages = notice");
     expect(plans.length).toBeGreaterThan(0);
-    return Math.max(
-      ...plans.flatMap((plan) => planNodes(plan).map((node) => rowsRead(node))),
-    );
+    return plans.flatMap((plan) => planNodes(plan));
   }
 
-  return { store, people, accounts, edges, widestRead };
+  /** The most rows a plan node of `run`, or of its statements naming `relation`, read. */
+  async function widestRead(
+    run: () => Promise<unknown>,
+    relation?: string,
+  ): Promise<number> {
+    const nodes = await plansOf(run, relation);
+    return Math.max(...nodes.map((node) => rowsRead(node)));
+  }
+
+  return { store, people, accounts, edges, plansOf, widestRead };
 }
 
 describe.runIf(process.env["POSTGRES_URL"])("point operation plans", () => {
@@ -223,6 +230,22 @@ describe.runIf(process.env["POSTGRES_URL"])("point operation plans", () => {
     expect(claimed).toBeLessThan(onePass);
   });
 
+  it("creates a set of claimed nodes without reading a table once per node before the first ANALYZE", async () => {
+    const { store, widestRead } = fixture;
+
+    const read = await widestRead(() =>
+      store.nodes.Account.bulkCreate(
+        Array.from({ length: 50 }, (_, index) => ({
+          id: `claimed-${index}`,
+          props: { email: `claimed${index}` },
+        })),
+      ),
+    );
+
+    // One pass over both kinds and the rows this test and its neighbours add.
+    expect(read).toBeLessThan(2 * ROWS + 2 * ROW_READ_CEILING);
+  });
+
   it("finds a node by its constraint without reading its kind before the first ANALYZE", async () => {
     const { store, accounts, widestRead } = fixture;
 
@@ -234,6 +257,37 @@ describe.runIf(process.env["POSTGRES_URL"])("point operation plans", () => {
     });
 
     expect(read).toBeLessThan(ROW_READ_CEILING);
+  });
+
+  it("locks the endpoints of a set of edges through the id index before the first ANALYZE", async () => {
+    const { store, people, plansOf } = fixture;
+    // Without statistics the planner goes by the size of the table alone, and
+    // a small one hides which index it would take.
+    await pool.query(
+      `INSERT INTO typegraph_nodes
+         (graph_id, kind, id, props, version, created_at, updated_at)
+       SELECT 'other_graph', 'Person', md5(number::text), '{}', 1, now(), now()
+       FROM generate_series(1, 40000) AS number`,
+    );
+
+    const nodes = await plansOf(
+      () =>
+        store.edges.knows.bulkInsert(
+          people.slice(100, 150).map((person) => ({
+            from: person,
+            to: requireDefined(people[99]),
+            props: { weight: 1 },
+          })),
+        ),
+      "locked_endpoints",
+    );
+
+    // An index that leads to the id only behind other columns reads the kind
+    // without reporting a row it read in vain, so the index itself is checked.
+    const indexes = nodes
+      .map((node) => node["Index Name"])
+      .filter((name) => name?.startsWith("typegraph_nodes_"));
+    expect(new Set(indexes)).toEqual(new Set(["typegraph_nodes_id_idx"]));
   });
 
   it("reads only the rows each operation names on analyzed tables", async () => {
