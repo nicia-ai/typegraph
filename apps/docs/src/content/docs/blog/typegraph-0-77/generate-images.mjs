@@ -26,7 +26,7 @@ import {
 const SLUG = "typegraph-0-77";
 
 /** Node creates per second on one history graph, 32 clients. */
-const CREATES_PER_SECOND = { before: 237, after: 2505 };
+const CREATES_PER_SECOND = { before: 243, after: 2436 };
 const OPEN_ROWS = Math.round(
   CREATES_PER_SECOND.after / CREATES_PER_SECOND.before,
 );
