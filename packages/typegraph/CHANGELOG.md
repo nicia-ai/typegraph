@@ -2,6 +2,35 @@
 
 ## 0.77.0
 
+### Highlights
+
+**History no longer makes writers queue behind the network.** On PostgreSQL, a store with `history: true` now writes a row and its history in one statement for most calls. The statement takes the graph's lock itself, so other writers no longer wait for a client's round trips. Creating a node takes 1 message instead of 11, and an update takes 2 instead of 12. In a local measurement with 32 clients writing to one graph, creates went from 243 to 2,436 per second. That was over loopback, not on separate machines. Recorded history is unchanged and no migration is needed.
+
+**Bulk loads are faster, above all into new databases.** The rows of a batch travel as one JSON parameter, upserts of stored edges are one statement per chunk, and lookups stay fast on tables PostgreSQL has not analyzed yet. On a store without history, loading 5,000 nodes with a unique key in calls of 100 went from 7.4 seconds to 0.8. Stores without history also send fewer messages for single writes.
+
+**Reads do less work.** `store.subgraph()` is one statement on every backend, recorded reads send one message instead of three, and `store.query()` compiles its SQL once per query shape. New SQLite databases start with planner statistics, so edge lookups and shortest paths no longer read every edge of a kind until someone runs `ANALYZE`.
+
+**A transaction that resolves has committed.** `store.transaction()` rejects when PostgreSQL rolled the transaction back, even if your code caught the error that caused it. A write that failed partway can no longer be committed, overlapping calls that a savepoint could undo are refused, and concurrent updates of one row no longer overwrite each other.
+
+**More to do with whole graphs.** New algorithms find cycles, strongly connected components and widest paths. `tx.clear()` replaces a graph atomically, `traverse()` follows several edge kinds in one step, and new helpers load, compare and open whole graphs. Full-text, vector and hybrid queries can be paged, and return the same rows through every terminal.
+
+**Current drivers.** postgres-js 4 and PGlite 0.6 are supported beside the versions before them, and a fresh install no longer needs an override.
+
+### Upgrade notes
+
+- **Await calls inside a transaction one after another** when one of them is `bulkHardDelete`, `updateWhere()`, `compareAndSet()` or `applyMergePlanInTransaction`. Overlaps are refused with `TransactionCallRefusedError`. On a store built over your own transaction, this holds for every write.
+- **Expect rejections where a rolled-back PostgreSQL transaction used to resolve.** To continue after an expected failure, run the failing statement in a savepoint, such as `tx.sql.transaction(...)`. Roll back a transaction you own after `TransactionDoomedError`.
+- **Adopt only PostgreSQL transactions that TypeGraph saw open.** On node-postgres, postgres-js and Neon's serverless driver, use `store.transaction()` with `tx.sql`, or `backend.transactionWithNative()`.
+- **Do not rely on `retry: { attempts }` for callbacks that use `tx.sql`.** They are never retried automatically. Catch `TransactionOutcomeUnknownError` and run them again yourself if they send no transaction control.
+- **Delete `endpointExistence` from edge registrations.** If a graph stated `"currentlyValid"` or `"ever"`, merge or discard its durable working copies before you upgrade.
+- **Upgrade every process that manages durable PostgreSQL working copies before any of them creates new ones.** With ledgers in more than one schema, list them all in `ledgerSchemas`.
+- **Restart paged searches without a cursor**, and use `traverse()` instead of `optionalTraverse()` where a search predicate should drop start rows without a match.
+- **Rename query aliases and output keys** that start with `__tg` or differ only in letter case.
+- **Give a unique constraint one scope across a kind hierarchy.** Overlapping scopes are refused with `UNIQUE_CONSTRAINT_SCOPE_CONFLICT`.
+- **Expect another row order on PostgreSQL** when you sort by a numeric enum field: it is numeric now.
+- **Load one TypeGraph version per process.** A store and a function from two versions refuse each other.
+- **Custom backends** must implement `releaseUniquesByOwner` and declare `capabilities.nodeUpdatePrecondition`. Custom dialect adapters must supply `transactionWorkingMemory`, `numberCursorKey`, `relevanceCursorKey`, `batchExactDouble` and `capabilities.textAdmitsNul`. PostgreSQL-compatible engines need `json_populate_recordset`.
+
 ### Minor Changes
 
 - [#1111](https://github.com/nicia-ai/typegraph/pull/1111) [`af9dd56`](https://github.com/nicia-ai/typegraph/commit/af9dd565836dd48706c519d6ea9c536d716747a6) Thanks [@pdlug](https://github.com/pdlug)! - Accept postgres-js 4. The `postgres` peer range is now `>=3.4.0 <5.0.0`, so a fresh `npm install @nicia-ai/typegraph drizzle-orm` no longer fails with `ERESOLVE`, and the `overrides.drizzle-orm.postgres` workaround can be removed ([#1048](https://github.com/nicia-ai/typegraph/issues/1048)).
