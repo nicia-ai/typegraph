@@ -193,6 +193,16 @@ const MUTANTS: readonly MutantExpectation[] = [
     config: "LockOrderEdgeUpdates.cfg",
   },
   {
+    mutant: "edge-deletes-in-scan-order",
+    rule: "a delete of several edges locks their rows in id order",
+    config: "LockOrderEdgeUpdates.cfg",
+  },
+  {
+    mutant: "connected-edges-in-scan-order",
+    rule: "a node delete locks the edges it removes in id order",
+    config: "LockOrderEdgeUpdates.cfg",
+  },
+  {
     mutant: "edge-row-before-its-endpoints",
     rule: "an edge update that may lock its endpoints locks them before the edge row",
     config: "LockOrderEdgeUpdates.cfg",
