@@ -67,6 +67,7 @@ import type {
   SchemaWriteFenceParams,
   SqlDialect,
   UpdateEdgeParams,
+  UpdateEdgePropsBatchParams,
   UpdateNodeParams,
   UpdateNodeSetParams,
   UpsertFulltextBatchParams,
@@ -149,6 +150,7 @@ import {
   buildInsertEdgesDurableBatchReturning,
   buildLockEdgeBatchEndpointsWithSchemaFence,
   buildReadAtomicEdgeMutationPostimages,
+  buildUpdateEdgePropsBatch,
   buildVerifiedEdgeResolvedUpdate,
 } from "./edges";
 import { buildFulltextSearch } from "./fulltext";
@@ -659,6 +661,11 @@ export type CommonOperationStrategy = Readonly<{
     schemaFence: SchemaWriteFenceParams,
   ) => SQL;
   buildDeleteEdge: (params: DeleteEdgeParams, timestamp: string) => SQL;
+  /** Absent, the store updates a set of edges one at a time. */
+  buildUpdateEdgePropsBatch?: (
+    params: UpdateEdgePropsBatchParams,
+    timestamp: string,
+  ) => SQL;
   buildDeleteEdgesBatch: (
     params: DeleteEdgesBatchParams,
     timestamp: string,
@@ -968,6 +975,7 @@ const COMMON_TABLE_OPERATION_BUILDERS = {
   buildGetEdge,
   buildAssertAtomicEdgeMutationPostimages,
   buildReadAtomicEdgeMutationPostimages,
+  buildUpdateEdgePropsBatch,
   buildCountEdgesAtEndpoint,
   buildEdgeExistsBetween,
   buildFindEdgesConnectedTo,

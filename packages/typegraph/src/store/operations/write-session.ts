@@ -78,6 +78,7 @@ import {
   type SqlCompilationBackend,
   type TombstonedNodeRow,
   type UniqueConstraintBackend,
+  type UpdateEdgePropsBatchParams,
   type VectorOperationBackend,
 } from "../../backend/types";
 import { type GraphDef } from "../../core/define-graph";
@@ -129,6 +130,7 @@ import {
   applyEdgeSoftDelete,
   applyEdgeSoftDeleteBatch,
   applyEdgeUpdate,
+  applyHeldEdgePropsUpdate,
   type EdgeDeleteWork,
   type EdgeHardDeleteWork,
   type EdgeUpdateWork,
@@ -543,6 +545,14 @@ export type EdgeWriteSession = Readonly<{
     work: EdgeUpdateWork,
     fences: EdgeUpdateFences,
   ) => Promise<EdgeRow>;
+  /**
+   * Replaces the props of a set of edges whose rows this transaction holds.
+   * `undefined` when the backend has no statement for it: nothing was written.
+   */
+  reviseHeldEdgeProps: (
+    kind: string,
+    entries: UpdateEdgePropsBatchParams["entries"],
+  ) => Promise<ReadonlyMap<string, EdgeRow> | undefined>;
   reviseRecordedEdge: (
     work: EdgeUpdateWork,
     existing: EdgeRow,
@@ -1399,6 +1409,18 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
     return applyEdgeUpdate(
       this.#writeContext,
       { ...work, ...draft },
+      this.#target,
+    );
+  }
+
+  reviseHeldEdgeProps(
+    kind: string,
+    entries: UpdateEdgePropsBatchParams["entries"],
+  ): Promise<ReadonlyMap<string, EdgeRow> | undefined> {
+    return applyHeldEdgePropsUpdate(
+      this.#writeContext,
+      kind,
+      entries,
       this.#target,
     );
   }

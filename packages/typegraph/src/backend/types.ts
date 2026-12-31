@@ -1230,6 +1230,16 @@ export type TrustedImportSession = Readonly<{
   insertEdges: (params: readonly InsertEdgeParams[]) => Promise<void>;
 }>;
 
+/** Parameters for {@link GraphBackend.updateEdgePropsBatch}. */
+export type UpdateEdgePropsBatchParams = Readonly<{
+  graphId: string;
+  kind: string;
+  entries: readonly Readonly<{
+    id: string;
+    props: Readonly<Record<string, unknown>>;
+  }>[];
+}>;
+
 /**
  * Parameters for updating an edge.
  */
@@ -2873,6 +2883,22 @@ export type GraphBackend = Readonly<{
     params: HardDeleteEdgeParams,
   ) => Promise<boolean>;
   /**
+   * Replaces the props of a set of live edges of one kind and returns the rows
+   * it wrote, in any order: {@link updateEdge} for entries that state new props
+   * and nothing else.
+   *
+   * The caller holds every row of the set (`lockEdges`, or an engine that
+   * admits one writer at a time) from the read it derived the props from until
+   * its transaction ends, so the statement checks no preimage. Ids are
+   * distinct. A row that is absent, tombstoned or of another kind is not
+   * written and not returned. Optional: without it the store issues one
+   * `updateEdge` per edge.
+   */
+  updateEdgePropsBatch?: (
+    this: void,
+    params: UpdateEdgePropsBatchParams,
+  ) => Promise<readonly EdgeRow[]>;
+  /**
    * Batched {@link deleteEdge}: one soft-delete statement per bind-budget
    * chunk instead of one per edge. Optional — cascade deletes fall back to
    * the per-edge form when unset. Same per-row semantics, including an
@@ -4358,6 +4384,7 @@ export type EdgeEntityWriteBackend = Pick<
   // Classified with the writes for the reason `lockNodes` is.
   | "lockEdges"
   | "updateEdge"
+  | "updateEdgePropsBatch"
   | "deleteEdge"
   | "deleteEdgesBatch"
   | "hardDeleteEdge"

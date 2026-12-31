@@ -45,6 +45,7 @@ const WRITE_MEMBERS = [
   "insertEdgesBatchReturning",
   "insertEdgesDurableBatchReturning",
   "updateEdge",
+  "updateEdgePropsBatch",
   "deleteEdge",
   "deleteEdgesBatch",
   "hardDeleteEdge",

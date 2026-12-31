@@ -46,6 +46,7 @@ export const GRAPH_BACKEND_PROJECTION_KEYS = [
   "insertEdgesBatchReturning",
   "insertEdgesDurableBatchReturning",
   "updateEdge",
+  "updateEdgePropsBatch",
   "deleteEdge",
   "hardDeleteEdge",
   "deleteEdgesBatch",

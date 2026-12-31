@@ -102,8 +102,10 @@ const REASONED_FLOOR = 135;
 // reads `compileSql` to see that the backend renders and to key its cache by
 // renderer, and relation, set-operation and scalar reads each choose between
 // the cached template and a fresh compile: 218 -> 222 live, 250 -> 254 declared.
-const DEFERRED_LIVE_TOTAL = 222;
-const DEFERRED_DECLARED_TOTAL = 254;
+// `updateEdgePropsBatch` is read by the edge write pipeline and the recorded
+// overlays, declared at its live count: 222 -> 226 live, 254 -> 258 declared.
+const DEFERRED_LIVE_TOTAL = 226;
+const DEFERRED_DECLARED_TOTAL = 258;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
 // twice (the read-set fence binds it for its key-delta filter): 387 -> 386.
@@ -116,8 +118,8 @@ const EXCLUDED_COUNT = 5;
 // members, removing 14 eager reads: 379 -> 365.
 // The shared query template cache adds four reads and the fused fences of a
 // recorded adoption one: 365 -> 370. An edge update's planning read selects
-// `lockEdges` once: 370 -> 371.
-const TOTAL_ROW_COUNT = 371;
+// `lockEdges` once: 370 -> 371. `updateEdgePropsBatch` adds four: 371 -> 375.
+const TOTAL_ROW_COUNT = 375;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",

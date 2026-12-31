@@ -190,6 +190,7 @@ import type {
   UniqueHolder,
   UniqueRow,
   UpdateEdgeParams,
+  UpdateEdgePropsBatchParams,
   UpdateNodeParams,
   UpdateNodeSetParams,
   UpdateNodeSetResult,
@@ -210,6 +211,10 @@ import {
   ATOMIC_EDGE_CLAIM_PROPOSED_COLUMN_COUNT,
   claimPredicateShapeKey,
 } from "./operations/edge-claims";
+import {
+  UPDATE_EDGE_PROPS_BATCH_FIXED_PARAM_COUNT,
+  UPDATE_EDGE_PROPS_BATCH_PARAMS_PER_ENTRY,
+} from "./operations/edges";
 import type { FencedDeleteRow } from "./operations/fused-program-statements";
 import {
   NODE_DELETE_RESTRICTION_FIXED_PARAM_COUNT,
@@ -810,6 +815,7 @@ export type CommonOperationBackend = Pick<
   | "insertUniqueBatch"
   | "purgeEdgeClaims"
   | "updateEdge"
+  | "updateEdgePropsBatch"
   | "updateNode"
   | "updateResolvedNodesBatch"
   | "updateNodeSet"
@@ -896,6 +902,7 @@ type CommonOperationFamilyKeys = Readonly<{
     | "updateEdge"
     | "deleteEdge"
     | "hardDeleteEdge"
+    | "updateEdgePropsBatch"
     | "deleteEdgesBatch"
     | "hardDeleteEdgesBatch"
     | "countEdgesAtEndpoint"
@@ -5891,6 +5898,7 @@ export function createCommonOperationFamilies(
   const buildFindNodesAcrossKinds = operationStrategy.buildFindNodesAcrossKinds;
   const buildFindEdgesAcrossKinds = operationStrategy.buildFindEdgesAcrossKinds;
   const buildHardDeleteNodesBatch = operationStrategy.buildHardDeleteNodesBatch;
+  const { buildUpdateEdgePropsBatch } = operationStrategy;
   const buildHardDeleteEdgesByNodes =
     operationStrategy.buildHardDeleteEdgesByNodes;
   const buildFindEdgesConnectedToNodes =
@@ -6685,6 +6693,32 @@ export function createCommonOperationFamilies(
           );
         return rowMappers.toEdgeRow(row);
       },
+
+      ...(buildUpdateEdgePropsBatch === undefined ?
+        {}
+      : {
+          async updateEdgePropsBatch(
+            params: UpdateEdgePropsBatchParams,
+          ): Promise<readonly EdgeRow[]> {
+            const timestamp = nowIso();
+            const chunkSize = Math.max(
+              1,
+              Math.floor(
+                (maxBindParameters -
+                  UPDATE_EDGE_PROPS_BATCH_FIXED_PARAM_COUNT) /
+                  UPDATE_EDGE_PROPS_BATCH_PARAMS_PER_ENTRY,
+              ),
+            );
+            const updated: EdgeRow[] = [];
+            for (const entries of chunkArray(params.entries, chunkSize)) {
+              const rows = await execution.execAll<Record<string, unknown>>(
+                buildUpdateEdgePropsBatch({ ...params, entries }, timestamp),
+              );
+              for (const row of rows) updated.push(rowMappers.toEdgeRow(row));
+            }
+            return updated;
+          },
+        }),
 
       async deleteEdge(params: DeleteEdgeParams): Promise<void> {
         const timestamp = nowIso();

@@ -41,6 +41,7 @@ export const WRITE_MEMBER_NAMES = [
   "insertEdgesBatchReturning",
   "insertEdgesDurableBatchReturning",
   "updateEdge",
+  "updateEdgePropsBatch",
   "deleteEdge",
   "deleteEdgesBatch",
   "hardDeleteEdge",
@@ -316,6 +317,7 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
       "insertEdge",
       "insertEdgesDurableBatchReturning",
       "updateEdge",
+      "updateEdgePropsBatch",
       "deleteEdge",
       "deleteEdgesBatch",
       "hardDeleteEdge",
@@ -351,6 +353,7 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
       "insertEdge",
       "insertEdgesDurableBatchReturning",
       "updateEdge",
+      "updateEdgePropsBatch",
       "deleteEdge",
       "deleteEdgesBatch",
       "hardDeleteEdge",
@@ -407,10 +410,11 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
   {
     path: "src/store/operations/edge-write-pipeline.ts",
     reason:
-      "The edge step bodies themselves (updateEdge, deleteEdge/deleteEdgesBatch, hardDeleteEdge/hardDeleteEdgesBatch, including the edge rows a node delete cascade removes), reachable only through the session.",
+      "The edge step bodies themselves (updateEdge/updateEdgePropsBatch, deleteEdge/deleteEdgesBatch, hardDeleteEdge/hardDeleteEdgesBatch, including the edge rows a node delete cascade removes), reachable only through the session.",
     permanent: true,
     allowedMembers: [
       "updateEdge",
+      "updateEdgePropsBatch",
       "deleteEdge",
       "deleteEdgesBatch",
       "hardDeleteEdge",

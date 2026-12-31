@@ -29,7 +29,7 @@ function bundledMembers(): readonly string[] {
 }
 
 describe("capability bundle totality (T9)", () => {
-  it("17 pilot + 95 unbundled = 112, with no member counted twice", () => {
+  it("17 pilot + 96 unbundled = 113, with no member counted twice", () => {
     const bundled = bundledMembers();
     const bundledSet = new Set(bundled);
     expect(bundled.length).toBe(bundledSet.size);
@@ -38,13 +38,14 @@ describe("capability bundle totality (T9)", () => {
     const unbundledNames = Object.keys(UNBUNDLED_OPTIONAL_MEMBERS);
     // Node bulkHardDelete (#460) adds `hardDeleteNodesBatch` (deferred) and
     // `findEdgesConnectedToNodes` (reasoned): 92 -> 94. An edge update's
-    // held planning read adds `lockEdges` (reasoned): 94 -> 95.
-    expect(unbundledNames.length).toBe(95);
+    // held planning read adds `lockEdges` (reasoned): 94 -> 95. Setting the
+    // props of an edge set adds `updateEdgePropsBatch` (deferred): 95 -> 96.
+    expect(unbundledNames.length).toBe(96);
 
     const overlap = unbundledNames.filter((name) => bundledSet.has(name));
     expect(overlap).toEqual([]);
 
-    expect(bundledSet.size + unbundledNames.length).toBe(112);
+    expect(bundledSet.size + unbundledNames.length).toBe(113);
   });
 
   it("pairwise bundle member sets are disjoint", () => {
@@ -111,12 +112,12 @@ describe("capability bundle totality (T9)", () => {
     }
   });
 
-  it("44 reasoned entries sum to 135 accesses; 51 deferred entries sum to 254", () => {
+  it("44 reasoned entries sum to 135 accesses; 52 deferred entries sum to 258", () => {
     const entries = Object.values(UNBUNDLED_OPTIONAL_MEMBERS);
     const reasoned = entries.filter((entry) => entry.kind === "reasoned");
     const deferred = entries.filter((entry) => entry.kind === "deferred");
     expect(reasoned.length).toBe(44);
-    expect(deferred.length).toBe(51);
+    expect(deferred.length).toBe(52);
     // B9's scanner corrected two grep-tier undercounts with type-aware
     // evidence: `tableNames` 22->23 (store/store.ts:1001 holds two accesses
     // on one physical line) and `ensureIdentityTables` 3->4
@@ -200,7 +201,8 @@ describe("capability bundle totality (T9)", () => {
     // Node bulkHardDelete's `hardDeleteNodesBatch` has five live access
     // sites: 245 -> 250.
     // The shared query template cache reads `compileSql` and `executeRaw` at
-    // two more sites each: 250 -> 254.
-    expect(deferred.reduce((sum, entry) => sum + entry.ceiling, 0)).toBe(254);
+    // two more sites each: 250 -> 254. `updateEdgePropsBatch` has four: the
+    // edge write pipeline and the recorded overlays: 254 -> 258.
+    expect(deferred.reduce((sum, entry) => sum + entry.ceiling, 0)).toBe(258);
   });
 });

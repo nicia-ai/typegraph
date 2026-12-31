@@ -474,6 +474,7 @@ export type {
   UniqueHolder,
   UniqueRow,
   UpdateEdgeParams,
+  UpdateEdgePropsBatchParams,
   UpdateNodeParams,
   UpdateNodeSetParams,
   UpdateNodeSetResult,

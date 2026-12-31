@@ -1,5 +1,6 @@
 import {
   type AnyColumn,
+  getTableColumns,
   getTableName,
   type Placeholder,
   type SQL,
@@ -36,6 +37,7 @@ import type {
   SchemaWriteFenceParams,
   SqlDialect,
   UpdateEdgeParams,
+  UpdateEdgePropsBatchParams,
 } from "../../types";
 import { rowPropsToJsonText } from "../../types";
 import {
@@ -2132,6 +2134,75 @@ type GuardedEdgeUpdate = Readonly<{
   propsOf: (id: SQL) => SQL;
 }>;
 
+/**
+ * The new documents of a set of edges as one relation, so that each is bound
+ * once however many clauses read it.
+ */
+function edgePropsInput(
+  tables: Tables,
+  entries: UpdateEdgePropsBatchParams["entries"],
+): Readonly<{ input: SQL; definition: SQL }> {
+  const { edges } = tables;
+  const input = sql`${sql.identifier("edge_postimages")}`;
+  const rows = entries.map(
+    ({ id, props }) =>
+      sql`(${castBoundValueForColumn(edges.id, id)}, ${castBoundValueForColumn(edges.props, JSON.stringify(props))})`,
+  );
+  const definition = sql`
+    ${input} ("id", "props") AS (
+          VALUES ${sql.join(rows, sql`, `)}
+        )
+  `;
+  return { input, definition };
+}
+
+/** The binds {@link buildUpdateEdgePropsBatch} spends besides its entries. */
+export const UPDATE_EDGE_PROPS_BATCH_FIXED_PARAM_COUNT = 3;
+export const UPDATE_EDGE_PROPS_BATCH_PARAMS_PER_ENTRY = 2;
+
+/**
+ * Replaces the props of the live edges `entries` names, whose rows the caller
+ * already holds. It joins the edges to their new documents, because looking
+ * each document up in a subquery would read the whole set once per edge.
+ *
+ * The graph and the kind reach the edges as columns of that relation, not as
+ * constants, for the reason `buildUpdateNodeSet` gives: on a table without
+ * fresh statistics PostgreSQL takes a constant graph for a few rows and scans
+ * all of it again for every entry.
+ */
+export function buildUpdateEdgePropsBatch(
+  tables: Tables,
+  params: UpdateEdgePropsBatchParams,
+  timestamp: string,
+): SQL {
+  const { edges } = tables;
+  const { input, definition } = edgePropsInput(tables, params.entries);
+  // Named one by one: `*` would also return the joined relation's columns.
+  const returned = Object.values(getTableColumns(edges)).map(
+    (column) => sql`${column}`,
+  );
+  const updates = sql`${sql.identifier("edge_updates")}`;
+  return sql`
+    WITH ${definition},
+    ${updates} AS MATERIALIZED (
+      SELECT ${castBoundValueForColumn(edges.graphId, params.graphId)} AS "graph_id",
+             ${castBoundValueForColumn(edges.kind, params.kind)} AS "kind",
+             "id",
+             "props"
+      FROM ${input}
+    )
+    UPDATE ${edges}
+    SET ${quotedColumn(edges.props)} = ${updates}."props",
+        ${quotedColumn(edges.updatedAt)} = ${timestamp}
+    FROM ${updates}
+    WHERE ${edges.graphId} = ${updates}."graph_id"
+      AND ${edges.id} = ${updates}."id"
+      AND ${edges.kind} = ${updates}."kind"
+      AND ${edges.deletedAt} IS NULL
+    RETURNING ${sql.join(returned, sql`, `)}
+  `;
+}
+
 function guardedEdgeUpdate(
   tables: Tables,
   dialect: SqlDialect,
@@ -2144,17 +2215,10 @@ function guardedEdgeUpdate(
   const { edges, schemaVersions } = tables;
   const first = entries[0];
   if (first === undefined) return undefined;
-  // Each new document is bound here once, however many clauses read it.
-  const input = sql`${sql.identifier("edge_postimages")}`;
-  const inputRows = entries.map(
-    (entry) =>
-      sql`(${castBoundValueForColumn(edges.id, entry.existing.id)}, ${castBoundValueForColumn(edges.props, JSON.stringify(entry.props))})`,
+  const { input, definition: inputDefinition } = edgePropsInput(
+    tables,
+    entries.map((entry) => ({ id: entry.existing.id, props: entry.props })),
   );
-  const inputDefinition = sql`
-    ${input} ("id", "props") AS (
-          VALUES ${sql.join(inputRows, sql`, `)}
-        )
-  `;
   const propsOf = (id: SQL): SQL =>
     sql`(SELECT ${input}."props" FROM ${input} WHERE ${input}."id" = ${id})`;
 

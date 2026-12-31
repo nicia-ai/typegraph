@@ -174,6 +174,25 @@ describe.runIf(process.env["POSTGRES_URL"])("point operation plans", () => {
     expect(read).toBeLessThan(ROW_READ_CEILING);
   });
 
+  it("updates a set of edges without reading their kind once per edge before the first ANALYZE", async () => {
+    const { store, edges, widestRead } = fixture;
+    const targets = edges.slice(500, 550);
+
+    const read = await widestRead(() =>
+      store.edges.knows.bulkUpsertById(
+        targets.map((edge) => ({
+          id: edge.id,
+          from: { kind: edge.fromKind, id: edge.fromId },
+          to: { kind: edge.toKind, id: edge.toId },
+          props: { weight: 3 },
+        })),
+      ),
+    );
+
+    // The reads of a set may take one pass over the kind without statistics.
+    expect(read).toBeLessThanOrEqual(ROWS);
+  });
+
   it("finds a node by its constraint without reading its kind before the first ANALYZE", async () => {
     const { store, accounts, widestRead } = fixture;
 
@@ -224,6 +243,15 @@ describe.runIf(process.env["POSTGRES_URL"])("point operation plans", () => {
       edgeCreate: () =>
         store.edges.knows.create(person(610), person(611), { weight: 1 }),
       edgeUpdate: () => store.edges.knows.update(edge(612).id, { weight: 2 }),
+      edgeSetUpdate: () =>
+        store.edges.knows.bulkUpsertById(
+          [edge(615), edge(616)].map((stored) => ({
+            id: stored.id,
+            from: { kind: stored.fromKind, id: stored.fromId },
+            to: { kind: stored.toKind, id: stored.toId },
+            props: { weight: 4 },
+          })),
+        ),
       edgeDelete: () => store.edges.knows.delete(edge(613).id),
       edgeFindFrom: () => store.edges.knows.findFrom(person(614)),
     };
