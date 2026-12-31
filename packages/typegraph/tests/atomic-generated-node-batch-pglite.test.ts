@@ -244,12 +244,14 @@ function programStatements(
   );
   const gate = buildAtomicNodeClaimGatePredicateWithSchemaFence(
     tables,
+    "postgres",
     entries,
     fence,
     lock,
   );
   const node = buildAtomicNodeBatchWithSchemaFence(
     tables,
+    "postgres",
     entries.map((item) => item.entry),
     timestamp,
     fence,
@@ -259,6 +261,7 @@ function programStatements(
   );
   const cleanup = buildAtomicNodeClaimCleanupWithSchemaFence(
     tables,
+    "postgres",
     entries,
     fence,
     lock,
@@ -710,6 +713,7 @@ describe("constrained generated-node atomic SQL on PGlite", () => {
     const cleanupStatement = compile(
       buildAtomicNodeClaimCleanupWithSchemaFence(
         tables,
+        "postgres",
         entries,
         schemaFence,
         drizzleSql`FOR SHARE`,

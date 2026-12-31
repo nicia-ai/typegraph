@@ -11,6 +11,7 @@ import {
 
 import { getDialect } from "../../../query/dialect";
 import type { SqlFragment } from "../../../query/sql-fragment";
+import { fitsOneStatement, jsonRow, jsonRows } from "../../../utils/json-rows";
 import { postgresTextArray } from "../../../utils/postgres-text-array";
 import type { PrimaryKeyRelation } from "../../../utils/sql-errors";
 import type { NodeRowLock, SqlDialect } from "../../types";
@@ -449,5 +450,89 @@ export function everyColumn(table: Tables["nodes"] | Tables["edges"]): SQL {
   return sql.join(
     Object.values(getTableColumns(table)).map((column) => sql`${column}`),
     sql`, `,
+  );
+}
+
+/** The rows of a set write: what each column of each row is given. */
+export type GivenRows = Readonly<{
+  /** The table whose column types the values take. */
+  table: Tables["nodes"] | Tables["edges"] | Tables["uniques"];
+  columns: readonly Readonly<{ name: string; getSQLType: () => string }>[];
+  /**
+   * Each row's values in the order of `columns`; JSON columns as JSON text.
+   * Called only by the form that binds them, so that no document is
+   * serialized for a form the dialect does not take.
+   */
+  rows: () => readonly (readonly (string | number | undefined)[])[];
+}>;
+
+const JSON_COLUMN_TYPES: ReadonlySet<string> = new Set(["json", "jsonb"]);
+
+const READS_ROWS_FROM_JSON = {
+  sqlite: false,
+  postgres: true,
+} as const satisfies Record<SqlDialect, boolean>;
+
+/**
+ * The query that reads `given` from one JSON parameter, or `undefined` where
+ * the rows have to be bound value by value: on SQLite, whose statements are
+ * compiled in the same process, and for more text than one parameter should
+ * carry.
+ *
+ * A `VALUES` list spells and binds every value of every row, so each call
+ * renders, sends, parses and plans a statement of its own as long as the set.
+ * This one has the same text for any number of rows.
+ *
+ * The row type is taken from a query that reads no row, not from a cast, so
+ * that a missing table is reported as one and not as an unknown type.
+ */
+export function givenRowsQuery(
+  { table, columns, rows }: GivenRows,
+  dialect: SqlDialect,
+): SQL | undefined {
+  if (!READS_ROWS_FROM_JSON[dialect]) return undefined;
+  const members = columns.map((column) => ({
+    name: column.name,
+    isJson: JSON_COLUMN_TYPES.has(column.getSQLType()),
+  }));
+  const texts = rows().map((row) =>
+    jsonRow(
+      members.map(({ name, isJson }, index) => {
+        const value = row[index];
+        return [
+          name,
+          isJson && typeof value === "string" ? { json: value } : value,
+        ];
+      }),
+    ),
+  );
+  if (!fitsOneStatement(texts)) return undefined;
+  const names = sql.join(
+    columns.map(({ name }) => sql.identifier(name)),
+    sql`, `,
+  );
+  return sql`SELECT ${names} FROM json_populate_recordset((SELECT stored FROM ${table} AS stored WHERE FALSE), ${jsonRows(texts)}::json)`;
+}
+
+/**
+ * The query that reads `given`: from one JSON parameter where
+ * {@link givenRowsQuery} can, else from a `VALUES` list that binds each value
+ * with its column's type.
+ */
+export function rowsOf(given: GivenRows, dialect: SqlDialect): SQL {
+  return (
+    givenRowsQuery(given, dialect) ??
+    sql`VALUES ${sql.join(
+      given.rows().map(
+        (row) =>
+          sql`(${sql.join(
+            given.columns.map((column, index) =>
+              castBoundValueForColumn(column, row[index] ?? sql.raw("NULL")),
+            ),
+            sql`, `,
+          )})`,
+      ),
+      sql`, `,
+    )}`
   );
 }

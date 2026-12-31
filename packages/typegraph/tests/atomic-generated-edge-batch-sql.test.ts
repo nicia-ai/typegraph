@@ -10,6 +10,7 @@ import {
 import { NODE_ROW_LOCK_CLAUSES } from "../src/backend/drizzle/operations/strategy";
 import { tables as postgresTables } from "../src/backend/drizzle/schema/postgres";
 import { tables as sqliteTables } from "../src/backend/drizzle/schema/sqlite";
+import { givenRows } from "./helpers/given-rows";
 
 const params = [
   {
@@ -67,9 +68,13 @@ describe("schema-fenced generated edge batch SQL", () => {
     expect(rendered.params).toContain("graph-1");
     expect(rendered.params).toContain('{"Company","Person","Person"}');
     expect(rendered.params).toContain('{"company-1","person-1","person-2"}');
-    expect(rendered.params).toContain("person-1");
-    expect(rendered.params).toContain("company-1");
-    expect(rendered.params).toContain('{"role":"Engineer"}');
+    expect(givenRows(rendered.params)).toContainEqual(
+      expect.objectContaining({
+        from_id: "person-1",
+        to_id: "company-1",
+        props: { role: "Engineer" },
+      }),
+    );
   });
 
   it("orders deduplicated PostgreSQL endpoint arrays by Unicode code point (matching COLLATE C, not UTF-16)", () => {

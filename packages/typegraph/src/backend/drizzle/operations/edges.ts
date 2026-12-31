@@ -54,11 +54,13 @@ import {
   edgeColumnList,
   everyColumn,
   expectedValidFromPredicate,
+  givenRowsQuery,
   isOneOfIds,
   qualifiedColumn,
   quotedColumn,
   quotedTableName,
   type RowLockClause,
+  rowsOf,
   setUpdateInput,
   sqlNull,
   type Tables,
@@ -1233,21 +1235,60 @@ function edgeInsertValues(
   return params.map((edgeParams) => edgeInsertValue(edgeParams, timestamp));
 }
 
+/** The rows of a plain batch insert, in the order of `edgeColumnList`. */
+function edgeRowsToInsert(
+  edges: Tables["edges"],
+  dialect: SqlDialect,
+  params: readonly InsertEdgeParams[],
+  timestamp: string,
+): SQL {
+  const given = givenRowsQuery(
+    {
+      table: edges,
+      columns: edgeInputColumns(edges),
+      rows: () =>
+        params.map((edgeParams) => [
+          edgeParams.graphId,
+          edgeParams.id,
+          edgeParams.kind,
+          edgeParams.fromKind,
+          edgeParams.fromId,
+          edgeParams.toKind,
+          edgeParams.toId,
+          JSON.stringify(edgeParams.props),
+          edgeParams.matchIdentity?.name,
+          edgeParams.matchIdentity?.key,
+          // The temporal inventory requires the owner and its input on one line.
+          // prettier-ignore
+          resolveStampedValidityLowerBound(edgeParams.validFrom, edgeParams.validTo, timestamp),
+          edgeParams.validTo,
+          timestamp,
+          timestamp,
+        ]),
+    },
+    dialect,
+  );
+  return (
+    given ??
+    sql`VALUES ${sql.join(edgeInsertValues(params, timestamp), sql`, `)}`
+  );
+}
+
 /**
  * Builds a batched INSERT query for edges without RETURNING payload.
  */
 export function buildInsertEdgesBatch(
   tables: Tables,
+  dialect: SqlDialect,
   params: readonly InsertEdgeParams[],
   timestamp: string,
 ): SQL {
   const { edges } = tables;
   const columns = edgeColumnList(edges);
-  const values = edgeInsertValues(params, timestamp);
 
   return sql`
     INSERT INTO ${edges} (${columns})
-    VALUES ${sql.join(values, sql`, `)}
+    ${edgeRowsToInsert(edges, dialect, params, timestamp)}
   `;
 }
 
@@ -1256,16 +1297,16 @@ export function buildInsertEdgesBatch(
  */
 export function buildInsertEdgesBatchReturning(
   tables: Tables,
+  dialect: SqlDialect,
   params: readonly InsertEdgeParams[],
   timestamp: string,
 ): SQL {
   const { edges } = tables;
   const columns = edgeColumnList(edges);
-  const values = edgeInsertValues(params, timestamp);
 
   return sql`
     INSERT INTO ${edges} (${columns})
-    VALUES ${sql.join(values, sql`, `)}
+    ${edgeRowsToInsert(edges, dialect, params, timestamp)}
     RETURNING *
   `;
 }
@@ -1533,50 +1574,27 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
       .map((column) => `"${column.name.replaceAll('"', '""')}"`)
       .join(", "),
   );
-  const pgValues = postimages.map((postimage) => {
-    const rowCells: SQL[] = [];
-    if (!orderedEndpoints.singleGraphId) {
-      rowCells.push(castBoundValueForColumn(edges.graphId, postimage.graphId));
-    }
-    rowCells.push(
-      castBoundValueForColumn(edges.id, postimage.id),
-      castBoundValueForColumn(edges.kind, postimage.kind),
-      castBoundValueForColumn(edges.fromKind, postimage.fromKind),
-      castBoundValueForColumn(edges.fromId, postimage.fromId),
-      castBoundValueForColumn(edges.toKind, postimage.toKind),
-      castBoundValueForColumn(edges.toId, postimage.toId),
-      castBoundValueForColumn(edges.props, postimage.propsJson),
-    );
-    if (hasDurable) {
-      rowCells.push(
-        castBoundValueForColumn(
-          edges.matchIdentityName,
-          sqlNull(postimage.matchIdentityName),
-        ),
-        castBoundValueForColumn(
-          edges.matchIdentityKey,
-          sqlNull(postimage.matchIdentityKey),
-        ),
-      );
-    }
-    if (!allDefaultLowerBound) {
-      rowCells.push(
-        castBoundValueForColumn(
-          edges.validFrom,
-          sqlNull(postimage.storedLowerBound),
-        ),
-      );
-    }
-    if (!allNullValidTo) {
-      rowCells.push(
-        castBoundValueForColumn(
-          edges.validTo,
-          sqlNull(postimage.storedUpperBound),
-        ),
-      );
-    }
-    return sql`(${sql.join(rowCells, sql`, `)})`;
+  const pgRows = postimages.map((postimage) => {
+    const values = new Map<object, string | undefined>([
+      [edges.graphId, postimage.graphId],
+      [edges.id, postimage.id],
+      [edges.kind, postimage.kind],
+      [edges.fromKind, postimage.fromKind],
+      [edges.fromId, postimage.fromId],
+      [edges.toKind, postimage.toKind],
+      [edges.toId, postimage.toId],
+      [edges.props, postimage.propsJson],
+      [edges.matchIdentityName, postimage.matchIdentityName],
+      [edges.matchIdentityKey, postimage.matchIdentityKey],
+      [edges.validFrom, postimage.storedLowerBound],
+      [edges.validTo, postimage.storedUpperBound],
+    ]);
+    return pgInputColumns.map((column) => values.get(column));
   });
+  const pgInput = rowsOf(
+    { table: edges, columns: pgInputColumns, rows: () => pgRows },
+    dialect,
+  );
   const pgRowSelect = sql.join(
     inputColumns.map(
       (column) =>
@@ -1597,7 +1615,7 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
     ${buildBatchEdgeSchemaFencePrefix(tables, timestamp, schemaFence, schemaLockClause)}
     ${buildLockedBatchEndpointsCte(tables, orderedEndpoints, endpointLock)},
     "input_rows" (${pgInputColumnList}) AS (
-      VALUES ${sql.join(pgValues, sql`, `)}
+      ${pgInput}
     )
     INSERT INTO ${edges} (${edgeColumnList(edges)})
     SELECT ${pgRowSelect}
@@ -1673,16 +1691,16 @@ export function buildInsertEdgesBatchReturningWithSchemaFence(
  */
 export function buildInsertEdgesDurableBatchReturning(
   tables: Tables,
+  dialect: SqlDialect,
   params: readonly InsertEdgeParams[],
   timestamp: string,
 ): SQL {
   const { edges } = tables;
   const columns = edgeColumnList(edges);
-  const values = edgeInsertValues(params, timestamp);
 
   return sql`
     INSERT INTO ${edges} (${columns})
-    VALUES ${sql.join(values, sql`, `)}
+    ${edgeRowsToInsert(edges, dialect, params, timestamp)}
     ON CONFLICT (
       ${sql.identifier(edges.graphId.name)},
       ${sql.identifier(edges.kind.name)},

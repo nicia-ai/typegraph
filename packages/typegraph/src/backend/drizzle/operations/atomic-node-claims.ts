@@ -18,9 +18,9 @@ import type {
   SqlDialect,
 } from "../../types";
 import {
-  castBoundValueForColumn,
   existingColumn as existingColumnFor,
   quotedColumn,
+  rowsOf,
   type Tables,
 } from "./shared";
 
@@ -248,40 +248,45 @@ function paramsOf(
   return item.entry.params;
 }
 
-function claimInputValues(
-  tables: Tables,
-  entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
-): SQL {
-  const { uniques } = tables;
-  return sql.join(
-    entries.map((item) => {
-      const params = paramsOf(item);
-      const claim = claimOf(item);
-      return sql`
-        (
-                ${castBoundValueForColumn(uniques.graphId, params.graphId)},
-                ${castBoundValueForColumn(uniques.nodeKind, claim.axis)},
-                ${castBoundValueForColumn(uniques.constraintName, claim.constraintName)},
-                ${castBoundValueForColumn(uniques.key, claim.key)},
-                ${castBoundValueForColumn(uniques.nodeId, params.id)},
-                ${castBoundValueForColumn(uniques.concreteKind, params.kind)}
-              )
-      `;
-    }),
-    sql`, `,
-  );
-}
-
 function claimInputCte(
   tables: Tables,
+  dialect: SqlDialect,
   entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
   alias: string,
 ): SQL {
+  const { uniques } = tables;
   const columns = sql.join(
     CLAIM_INPUT_COLUMNS.map((column) => sql.identifier(column)),
     sql`, `,
   );
-  return sql`${sql.identifier(alias)} (${columns}) AS (VALUES ${claimInputValues(tables, entries)})`;
+  const rows = rowsOf(
+    {
+      table: uniques,
+      columns: [
+        uniques.graphId,
+        uniques.nodeKind,
+        uniques.constraintName,
+        uniques.key,
+        uniques.nodeId,
+        uniques.concreteKind,
+      ],
+      rows: () =>
+        entries.map((item) => {
+          const params = paramsOf(item);
+          const claim = claimOf(item);
+          return [
+            params.graphId,
+            claim.axis,
+            claim.constraintName,
+            claim.key,
+            params.id,
+            params.kind,
+          ];
+        }),
+    },
+    dialect,
+  );
+  return sql`${sql.identifier(alias)} (${columns}) AS (${rows})`;
 }
 
 export function schemaFenceCte(
@@ -376,7 +381,7 @@ export function buildAtomicNodeClaimUpsertWithSchemaFence(
   return sql`
     WITH
       ${schemaFenceCte(tables, schemaFence, schemaLockClause)}${ownerRowCteList},
-      ${claimInputCte(tables, entries, CLAIM_INPUT_ALIAS)}
+      ${claimInputCte(tables, dialect, entries, CLAIM_INPUT_ALIAS)}
     INSERT INTO ${uniques} (${columns})
     SELECT
       ${inputColumn("graph_id")},
@@ -422,6 +427,7 @@ export function buildAtomicNodeClaimUpsertWithSchemaFence(
  */
 export function buildAtomicNodeClaimGatePredicateWithSchemaFence(
   tables: Tables,
+  dialect: SqlDialect,
   entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
@@ -444,7 +450,7 @@ export function buildAtomicNodeClaimGatePredicateWithSchemaFence(
     EXISTS (
       WITH
         ${schemaFenceCte(tables, schemaFence, schemaLockClause)},
-        ${claimInputCte(tables, entries, CLAIM_INPUT_ALIAS)}
+        ${claimInputCte(tables, dialect, entries, CLAIM_INPUT_ALIAS)}
       SELECT 1
       FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)}
       WHERE NOT EXISTS (
@@ -474,6 +480,7 @@ export function buildAtomicNodeClaimGatePredicateWithSchemaFence(
  */
 export function buildAtomicNodeClaimCleanupWithSchemaFence(
   tables: Tables,
+  dialect: SqlDialect,
   entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
@@ -490,7 +497,7 @@ export function buildAtomicNodeClaimCleanupWithSchemaFence(
   return sql`
     WITH
       ${schemaFenceCte(tables, schemaFence, schemaLockClause)},
-      ${claimInputCte(tables, entries, CLAIM_INPUT_ALIAS)}
+      ${claimInputCte(tables, dialect, entries, CLAIM_INPUT_ALIAS)}
     DELETE FROM ${uniques} AS ${target}
     WHERE EXISTS (SELECT 1 FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)})
       AND EXISTS (
@@ -583,6 +590,7 @@ const KEPT_CLAIM_ALIAS = "atomic_node_kept_claim";
  */
 export function buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
   tables: Tables,
+  dialect: SqlDialect,
   input: Readonly<{
     graphId: string;
     kind: string;
@@ -608,7 +616,7 @@ export function buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
   const keptCte =
     input.kept.length === 0 ?
       sql.empty()
-    : sql`, ${claimInputCte(tables, input.kept, KEPT_CLAIM_ALIAS)}`;
+    : sql`, ${claimInputCte(tables, dialect, input.kept, KEPT_CLAIM_ALIAS)}`;
   const keepsClaim =
     input.kept.length === 0 ?
       sql.empty()

@@ -40,6 +40,7 @@ import {
 } from "../src/store/claims/backing";
 import { nodeClaimSites } from "../src/store/claims/sites";
 import { nodeWriteNeedsConstraintFence } from "../src/store/constraints";
+import { givenRows } from "./helpers/given-rows";
 import {
   createRecordedPostgresStore,
   type LoggedStatement,
@@ -792,14 +793,8 @@ describe("a create issues each claim on the side of the row its placement names"
     expect(claims).toHaveLength(1);
     expect(claims[0] ?? -1).toBeLessThan(nodeInsertIndex(statements));
 
-    const claimParams = statements[claims[0] ?? 0]?.params ?? [];
-    const keys = claimParams.filter(
-      (parameter): parameter is string =>
-        typeof parameter === "string" &&
-        (parameter === "a" ||
-          parameter === "z" ||
-          parameter.includes("@example.com")),
-    );
+    const claimed = givenRows(statements[claims[0] ?? 0]?.params ?? []);
+    const keys = claimed.map((row) => row["key"]);
     // Constraint name outranks key in the canonical order, so both `alias`
     // claims precede both `email` claims and each pair is ordered by key —
     // whatever order the rows arrived in.

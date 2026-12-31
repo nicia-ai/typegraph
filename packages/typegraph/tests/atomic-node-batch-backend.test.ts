@@ -13,6 +13,7 @@ import { createPostgresBackend } from "../src/backend/drizzle/postgres";
 import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
 import { D1_MAX_BIND_PARAMETERS } from "../src/backend/types";
 import { CompilerInvariantError } from "../src/errors";
+import { givenRows } from "./helpers/given-rows";
 
 /** The distinct ids a node-delete statement names among its parameters. */
 function namedDeleteIds(params: readonly unknown[]): readonly string[] {
@@ -336,15 +337,7 @@ describe("bundled root atomic node batch", () => {
 
   it("keeps every PostgreSQL chunk within the configured bind limit", async () => {
     const { db, query, transaction } = makeNeonDatabase((_sqlText, params) =>
-      Array.from(
-        {
-          length: params.filter(
-            (parameter) =>
-              typeof parameter === "string" && parameter.startsWith("person-"),
-          ).length,
-        },
-        () => ({ inserted: 1 }),
-      ),
+      givenRows(params).map(() => ({ inserted: 1 })),
     );
     const backend = createPostgresBackend(db, {
       capabilities: { maxBindParameters: 100 },

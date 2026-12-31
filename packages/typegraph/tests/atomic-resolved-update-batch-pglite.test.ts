@@ -177,6 +177,7 @@ describe("resolved update sets on a real PostgreSQL engine", () => {
           for (const query of [
             buildAtomicNodeBatchWithSchemaFence(
               tables,
+              "postgres",
               nodeCreates,
               timestamp,
               schemaFence,
@@ -192,6 +193,7 @@ describe("resolved update sets on a real PostgreSQL engine", () => {
             ),
             buildAssertAtomicNodeMutationPostimages(
               tables,
+              "postgres",
               nodeCreates,
               nodeUpdates,
               timestamp,

@@ -3,22 +3,11 @@
 exports[`T2 — insertUnique builders (§4.1's zero-change proof) > batch, PostgreSQL > insertUnique batch postgres 1`] = `
 {
   "params": [
-    "graph-1",
-    "Person",
-    "email_unique",
-    "alice@example.com",
-    "node-1",
-    "Employee",
-    "graph-1",
-    "Person",
-    "email_unique",
-    "bob@example.com",
-    "node-2",
-    "Contractor",
+    "[{"graph_id":"graph-1","node_kind":"Person","constraint_name":"email_unique","key":"alice@example.com","node_id":"node-1","concrete_kind":"Employee"},{"graph_id":"graph-1","node_kind":"Person","constraint_name":"email_unique","key":"bob@example.com","node_id":"node-2","concrete_kind":"Contractor"}]",
   ],
   "sql": "
     INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at")
-    VALUES ($1, $2, $3, $4, $5, $6, NULL), ($7, $8, $9, $10, $11, $12, NULL)
+    SELECT "graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at" FROM json_populate_recordset((SELECT stored FROM "typegraph_node_uniques" AS stored WHERE FALSE), $1::json)
     ON CONFLICT ("graph_id", "node_kind", "constraint_name", "key")
     DO UPDATE SET
       "node_id" = CASE

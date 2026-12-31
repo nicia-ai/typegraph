@@ -18,6 +18,7 @@ import type {
 import {
   type BoundIds,
   existingColumn as existingColumnFor,
+  givenRowsQuery,
   isOneOfIds,
   quotedColumn,
   type Tables,
@@ -269,17 +270,44 @@ export function buildInsertUniqueBatch(
     ownerColumnNames(uniques),
   );
 
-  const valueRows = sql.join(
-    entries.map(
-      (params) =>
-        sql`(${params.graphId}, ${params.nodeKind}, ${params.constraintName}, ${params.key}, ${params.nodeId}, ${params.concreteKind}, ${sql.raw("NULL")})`,
-    ),
-    sql`, `,
+  const given = givenRowsQuery(
+    {
+      table: uniques,
+      columns: [
+        uniques.graphId,
+        uniques.nodeKind,
+        uniques.constraintName,
+        uniques.key,
+        uniques.nodeId,
+        uniques.concreteKind,
+        uniques.deletedAt,
+      ],
+      rows: () =>
+        entries.map((params) => [
+          params.graphId,
+          params.nodeKind,
+          params.constraintName,
+          params.key,
+          params.nodeId,
+          params.concreteKind,
+          undefined,
+        ]),
+    },
+    dialect,
   );
+  const rows =
+    given ??
+    sql`VALUES ${sql.join(
+      entries.map(
+        (params) =>
+          sql`(${params.graphId}, ${params.nodeKind}, ${params.constraintName}, ${params.key}, ${params.nodeId}, ${params.concreteKind}, ${sql.raw("NULL")})`,
+      ),
+      sql`, `,
+    )}`;
 
   return sql`
     INSERT INTO ${uniques} (${columns})
-    VALUES ${valueRows}
+    ${rows}
     ON CONFLICT (${conflictColumns})
     DO UPDATE SET
       ${quotedColumn(uniques.nodeId)} = CASE

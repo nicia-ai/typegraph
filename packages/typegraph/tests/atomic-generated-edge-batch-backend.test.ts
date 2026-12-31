@@ -18,6 +18,7 @@ import {
 } from "../src/backend/types";
 import type { ConstrainedCardinality } from "../src/store/claims/edge-claims";
 import { requireDefined } from "../src/utils/presence";
+import { givenRows } from "./helpers/given-rows";
 
 const schemaFence = { graphId: "graph-1", expectedVersion: 1 } as const;
 
@@ -272,15 +273,7 @@ describe("bundled root atomic edge batch", () => {
     const { db, query, transaction } = makeNeonDatabase((sqlText, params) =>
       returnsEndpointLockResult(sqlText) ?
         [{ locked: 1 }]
-      : Array.from(
-          {
-            length: params.filter(
-              (parameter) =>
-                typeof parameter === "string" && parameter.includes("-edge-"),
-            ).length,
-          },
-          () => ({ inserted: 1 }),
-        ),
+      : givenRows(params).map(() => ({ inserted: 1 })),
     );
     const backend = createPostgresBackend(db, {
       capabilities: { maxBindParameters: 100 },

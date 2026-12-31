@@ -112,7 +112,11 @@ async function openFixture(pool: Pool, notices: string[]) {
     );
   }
 
-  async function widestRead(run: () => Promise<unknown>): Promise<number> {
+  /** The most rows a plan node of `run`, or of its statements naming `relation`, read. */
+  async function widestRead(
+    run: () => Promise<unknown>,
+    relation = "",
+  ): Promise<number> {
     await pool.query("LOAD 'auto_explain'");
     await pool.query("SET auto_explain.log_min_duration = 0");
     await pool.query("SET auto_explain.log_analyze = on");
@@ -122,7 +126,7 @@ async function openFixture(pool: Pool, notices: string[]) {
     await run();
     const plans = notices.flatMap((notice) => {
       const start = notice.indexOf("plan:");
-      if (start === -1) return [];
+      if (start === -1 || !notice.includes(relation)) return [];
       const parsed = JSON.parse(
         notice.slice(notice.indexOf("{", start)),
       ) as Readonly<{ Plan: PlanNode }>;
@@ -303,5 +307,38 @@ describe.runIf(process.env["POSTGRES_URL"])("point operation plans", () => {
     expect(
       Object.entries(reads).filter(([, read]) => read >= ROW_READ_CEILING),
     ).toEqual([]);
+  });
+
+  it("checks a set of created nodes without reading the set once per node", async () => {
+    const { store, widestRead } = fixture;
+    const members = 80;
+    // After a bulk load every row has one of a few timestamps, so the planner
+    // expects a new timestamp to match no row and starts from there if it can.
+    await pool.query(
+      "UPDATE typegraph_nodes SET updated_at = '2026-01-01T00:00:00Z'",
+    );
+    await pool.query("ANALYZE typegraph_nodes");
+    // At this size a hash join costs the planner about as much as a nested
+    // loop. Without the alternatives, the test sees which side it loops over:
+    // the set, looking each node up, or the nodes, reading the set for each.
+    await pool.query("SET enable_hashjoin = off");
+    await pool.query("SET enable_mergejoin = off");
+
+    const read = await widestRead(
+      () =>
+        store.nodes.Account.bulkCreate(
+          Array.from({ length: members }, (_, index) => ({
+            props: { email: `created ${index}` },
+          })),
+        ),
+      "expected_postimages",
+    );
+    await pool.query("RESET enable_hashjoin");
+    await pool.query("RESET enable_mergejoin");
+
+    // One pass over both kinds of the table, or the claims of both, is allowed.
+    const onePass = 2 * ROWS + 2 * ROW_READ_CEILING;
+    expect(read).toBeLessThan(onePass);
+    expect(members * members).toBeGreaterThan(onePass);
   });
 });

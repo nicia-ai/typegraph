@@ -211,6 +211,7 @@ describe("schema-fenced edge batches on a real PostgreSQL engine", () => {
       const nodeBatch = compile(
         buildInsertNodesBatchWithSchemaFence(
           tables,
+          "postgres",
           [
             {
               graphId: graph.id,
@@ -407,7 +408,7 @@ describe("PostgreSQL operation-wide edge endpoint order", () => {
         ]);
         expect(statements[0]?.sql).not.toMatch(/\bINSERT\b/iu);
         expect(statements.map((statement) => statement.params.length)).toEqual([
-          5, 16_385, 12,
+          5, 6, 6,
         ]);
         await expect(store.edges.worksAt.count()).resolves.toBe(inputs.length);
       } finally {
