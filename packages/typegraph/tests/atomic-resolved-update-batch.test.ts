@@ -818,6 +818,7 @@ describe("atomic resolved update batches", () => {
     const statements: readonly SQL[] = [
       buildAtomicNodeBatchWithSchemaFence(
         sqliteTables,
+        "sqlite",
         nodeCreates,
         timestamp,
         schemaFence,

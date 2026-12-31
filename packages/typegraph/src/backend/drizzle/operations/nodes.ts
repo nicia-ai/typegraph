@@ -46,6 +46,8 @@ import {
   edgeAtEitherEndpoint,
   everyColumn,
   expectedValidFromPredicate,
+  type GivenRows,
+  givenRowsQuery,
   isOneOfIds,
   nodeColumnList,
   qualifiedColumn,
@@ -80,6 +82,42 @@ function atomicNodeCreatePostimage(
     createdAt: timestamp,
     updatedAt: timestamp,
   } as const;
+}
+
+/** The rows a batch insert of nodes writes, for `givenRowsQuery`. */
+function givenNodes(
+  nodes: Tables["nodes"],
+  entries: readonly Pick<AtomicNodePostimageEntry, "params">[],
+  timestamp: string,
+): GivenRows {
+  return {
+    table: nodes,
+    columns: [
+      nodes.graphId,
+      nodes.kind,
+      nodes.id,
+      nodes.props,
+      nodes.version,
+      nodes.validFrom,
+      nodes.validTo,
+      nodes.createdAt,
+      nodes.updatedAt,
+    ],
+    rows: entries.map((entry) => {
+      const postimage = atomicNodeCreatePostimage(entry, timestamp);
+      return [
+        postimage.graphId,
+        postimage.kind,
+        postimage.id,
+        postimage.propsJson,
+        postimage.version,
+        postimage.validFrom,
+        postimage.validTo,
+        postimage.createdAt,
+        postimage.updatedAt,
+      ];
+    }),
+  };
 }
 
 function atomicNodeUpdatePostimage(
@@ -391,24 +429,42 @@ export function buildInsertNodeNoReturn(
   `;
 }
 
+/** The rows of a plain batch insert, in the order of `nodeColumnList`. */
+function nodeRowsToInsert(
+  nodes: Tables["nodes"],
+  dialect: SqlDialect,
+  params: readonly InsertNodeParams[],
+  timestamp: string,
+): SQL {
+  const given = givenRowsQuery(
+    givenNodes(
+      nodes,
+      params.map((nodeParams) => ({ params: nodeParams })),
+      timestamp,
+    ),
+    dialect,
+  );
+  if (given !== undefined) return given;
+  const values = params.map((nodeParams) => {
+    const propsJson = JSON.stringify(nodeParams.props);
+    return sql`(${nodeParams.graphId}, ${nodeParams.kind}, ${nodeParams.id}, ${propsJson}, 1, ${sqlNull(resolveStampedValidityLowerBound(nodeParams.validFrom, nodeParams.validTo, timestamp))}, ${sqlNull(nodeParams.validTo)}, ${timestamp}, ${timestamp})`;
+  });
+  return sql`VALUES ${sql.join(values, sql`, `)}`;
+}
+
 /**
  * Builds a batched INSERT query for nodes without RETURNING payload.
  */
 export function buildInsertNodesBatch(
   tables: Tables,
+  dialect: SqlDialect,
   params: readonly InsertNodeParams[],
   timestamp: string,
 ): SQL {
   const { nodes } = tables;
-  const columns = nodeColumnList(nodes);
-  const values = params.map((nodeParams) => {
-    const propsJson = JSON.stringify(nodeParams.props);
-    return sql`(${nodeParams.graphId}, ${nodeParams.kind}, ${nodeParams.id}, ${propsJson}, 1, ${sqlNull(resolveStampedValidityLowerBound(nodeParams.validFrom, nodeParams.validTo, timestamp))}, ${sqlNull(nodeParams.validTo)}, ${timestamp}, ${timestamp})`;
-  });
-
   return sql`
-    INSERT INTO ${nodes} (${columns})
-    VALUES ${sql.join(values, sql`, `)}
+    INSERT INTO ${nodes} (${nodeColumnList(nodes)})
+    ${nodeRowsToInsert(nodes, dialect, params, timestamp)}
   `;
 }
 
@@ -417,19 +473,14 @@ export function buildInsertNodesBatch(
  */
 export function buildInsertNodesBatchReturning(
   tables: Tables,
+  dialect: SqlDialect,
   params: readonly InsertNodeParams[],
   timestamp: string,
 ): SQL {
   const { nodes } = tables;
-  const columns = nodeColumnList(nodes);
-  const values = params.map((nodeParams) => {
-    const propsJson = JSON.stringify(nodeParams.props);
-    return sql`(${nodeParams.graphId}, ${nodeParams.kind}, ${nodeParams.id}, ${propsJson}, 1, ${sqlNull(resolveStampedValidityLowerBound(nodeParams.validFrom, nodeParams.validTo, timestamp))}, ${sqlNull(nodeParams.validTo)}, ${timestamp}, ${timestamp})`;
-  });
-
   return sql`
-    INSERT INTO ${nodes} (${columns})
-    VALUES ${sql.join(values, sql`, `)}
+    INSERT INTO ${nodes} (${nodeColumnList(nodes)})
+    ${nodeRowsToInsert(nodes, dialect, params, timestamp)}
     RETURNING *
   `;
 }
@@ -444,6 +495,7 @@ export function buildInsertNodesBatchReturning(
  */
 export function buildInsertNodesBatchWithSchemaFence(
   tables: Tables,
+  dialect: SqlDialect,
   params: readonly InsertNodeParams[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -473,9 +525,10 @@ export function buildInsertNodesBatchWithSchemaFence(
     ),
     sql`, `,
   );
-  const values = params.map((nodeParams) => {
-    const propsJson = JSON.stringify(nodeParams.props);
-    return sql`
+  const boundRows = () =>
+    params.map((nodeParams) => {
+      const propsJson = JSON.stringify(nodeParams.props);
+      return sql`
       (
             ${castBoundValueForColumn(nodes.graphId, nodeParams.graphId)},
             ${castBoundValueForColumn(nodes.kind, nodeParams.kind)},
@@ -488,7 +541,7 @@ export function buildInsertNodesBatchWithSchemaFence(
             ${castBoundValueForColumn(nodes.updatedAt, timestamp)}
           )
     `;
-  });
+    });
 
   return sql`
     WITH "schema_fence" AS (
@@ -499,7 +552,16 @@ export function buildInsertNodesBatchWithSchemaFence(
         AND ${schemaVersions.isActive} = TRUE
       ${schemaLockClause}
     ), "input_rows" (${inputColumnList}) AS (
-      VALUES ${sql.join(values, sql`, `)}
+      ${
+        givenRowsQuery(
+          givenNodes(
+            nodes,
+            params.map((nodeParams) => ({ params: nodeParams })),
+            timestamp,
+          ),
+          dialect,
+        ) ?? sql`VALUES ${sql.join(boundRows(), sql`, `)}`
+      }
     )
     INSERT INTO ${nodes} (${columns})
     SELECT ${inputSelect}
@@ -520,6 +582,7 @@ export function buildInsertNodesBatchWithSchemaFence(
  */
 function buildAtomicNodeWriteBatchWithSchemaFence(
   tables: Tables,
+  dialect: SqlDialect,
   entries: readonly AtomicNodePostimageEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -575,9 +638,10 @@ function buildAtomicNodeWriteBatchWithSchemaFence(
     ),
     sql`, `,
   );
-  const values = entries.map((entry) => {
-    const postimage = atomicNodeCreatePostimage(entry, timestamp);
-    return sql`
+  const boundRows = () =>
+    entries.map((entry) => {
+      const postimage = atomicNodeCreatePostimage(entry, timestamp);
+      return sql`
       (
         ${castBoundValueForColumn(nodes.graphId, postimage.graphId)},
         ${castBoundValueForColumn(nodes.kind, postimage.kind)},
@@ -590,7 +654,7 @@ function buildAtomicNodeWriteBatchWithSchemaFence(
         ${castBoundValueForColumn(nodes.updatedAt, postimage.updatedAt)}
       )
     `;
-  });
+    });
   const resultClause =
     resultMode === "rows" ? sql`RETURNING *` : sql`RETURNING 1 AS "inserted"`;
   const targetAlias = "atomic_node_target";
@@ -653,7 +717,7 @@ function buildAtomicNodeWriteBatchWithSchemaFence(
         AND ${schemaVersions.isActive} = TRUE
       ${schemaLockClause}
     ), "input_rows" (${inputColumnList}) AS (
-      VALUES ${sql.join(values, sql`, `)}
+      ${givenRowsQuery(givenNodes(nodes, entries, timestamp), dialect) ?? sql`VALUES ${sql.join(boundRows(), sql`, `)}`}
     )
     INSERT INTO ${nodes} AS ${sql.identifier(targetAlias)} (${columns})
     SELECT ${inputSelect}
@@ -679,6 +743,7 @@ function buildAtomicNodeWriteBatchWithSchemaFence(
 /** Schema-fenced create batch with caller-id resurrection semantics. */
 export function buildAtomicNodeBatchWithSchemaFence(
   tables: Tables,
+  dialect: SqlDialect,
   entries: readonly AtomicNodeBatchEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -688,6 +753,7 @@ export function buildAtomicNodeBatchWithSchemaFence(
 ): SQL {
   return buildAtomicNodeWriteBatchWithSchemaFence(
     tables,
+    dialect,
     entries,
     timestamp,
     schemaFence,
@@ -701,6 +767,7 @@ export function buildAtomicNodeBatchWithSchemaFence(
 /** Schema-fenced blind replacement: create missing, replace live, revive tombstones. */
 export function buildAtomicNodeReplacementBatchWithSchemaFence(
   tables: Tables,
+  dialect: SqlDialect,
   entries: readonly AtomicNodeReplacementEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -709,6 +776,7 @@ export function buildAtomicNodeReplacementBatchWithSchemaFence(
 ): SQL {
   return buildAtomicNodeWriteBatchWithSchemaFence(
     tables,
+    dialect,
     entries,
     timestamp,
     schemaFence,

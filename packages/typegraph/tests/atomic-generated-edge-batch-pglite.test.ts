@@ -211,6 +211,7 @@ describe("schema-fenced edge batches on a real PostgreSQL engine", () => {
       const nodeBatch = compile(
         buildInsertNodesBatchWithSchemaFence(
           tables,
+          "postgres",
           [
             {
               graphId: graph.id,

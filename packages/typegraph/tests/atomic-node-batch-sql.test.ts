@@ -36,10 +36,11 @@ const params = [
 const schemaFence = { graphId: "graph-1", expectedVersion: 7 } as const;
 
 function buildAtomicSql(
-  entries: Parameters<typeof buildAtomicNodeBatchWithSchemaFence>[1],
+  entries: Parameters<typeof buildAtomicNodeBatchWithSchemaFence>[2],
 ) {
   return buildAtomicNodeBatchWithSchemaFence(
     sqliteTables,
+    "sqlite",
     entries,
     "2026-08-25T00:00:00.000Z",
     schemaFence,
@@ -55,6 +56,7 @@ function atomicNodeClaimGateParameterCount(
   const selected = entries.slice(0, entryCount);
   const gate = buildAtomicNodeClaimGatePredicateWithSchemaFence(
     sqliteTables,
+    "sqlite",
     selected,
     schemaFence,
     drizzleSql.empty(),
@@ -63,6 +65,7 @@ function atomicNodeClaimGateParameterCount(
   if (first === undefined) throw new Error("Expected a claimed member");
   const query = buildAtomicNodeBatchWithSchemaFence(
     sqliteTables,
+    "sqlite",
     [...new Set(selected.map((entry) => entry.entry))],
     "2026-08-25T00:00:00.000Z",
     schemaFence,
@@ -79,6 +82,7 @@ function atomicNodeClaimGateOnlyParameterCount(
   return new SQLiteSyncDialect().sqlToQuery(
     buildAtomicNodeClaimGatePredicateWithSchemaFence(
       sqliteTables,
+      "sqlite",
       entries,
       schemaFence,
       drizzleSql.empty(),
@@ -205,6 +209,7 @@ describe("schema-fenced atomic node batch SQL", () => {
   it("renders one CTE-gated multi-row INSERT for PostgreSQL", () => {
     const query = buildInsertNodesBatchWithSchemaFence(
       postgresTables,
+      "postgres",
       params,
       "2026-08-24T00:00:00.000Z",
       schemaFence,
@@ -222,13 +227,30 @@ describe("schema-fenced atomic node batch SQL", () => {
     expect(statement).toContain("for share");
     expect(rendered.params).toContain("graph-1");
     expect(rendered.params).toContain(7);
-    expect(rendered.params).toContain('{"name":"Alice"}');
-    expect(rendered.params).toContain('{"name":"Bob"}');
+    // The rows are one parameter, so their number does not change the text.
+    const rows = rendered.params.filter(
+      (value) => typeof value === "string" && value.startsWith("[{"),
+    );
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(String(rows[0]))).toMatchObject([
+      { id: "person-1", props: { name: "Alice" } },
+      { id: "person-2", props: { name: "Bob" } },
+    ]);
+    const oneRow = buildInsertNodesBatchWithSchemaFence(
+      postgresTables,
+      "postgres",
+      params.slice(0, 1),
+      "2026-08-24T00:00:00.000Z",
+      schemaFence,
+      drizzleSql`FOR SHARE`,
+    );
+    expect(new PgDialect().sqlToQuery(oneRow).sql).toBe(rendered.sql);
   });
 
   it("uses the same fenced shape on SQLite without a PostgreSQL lock clause", () => {
     const query = buildInsertNodesBatchWithSchemaFence(
       sqliteTables,
+      "sqlite",
       params,
       "2026-08-24T00:00:00.000Z",
       schemaFence,
@@ -273,6 +295,7 @@ describe("schema-fenced atomic node batch SQL", () => {
       const query = new SQLiteSyncDialect().sqlToQuery(
         buildAtomicNodeBatchWithSchemaFence(
           sqliteTables,
+          "sqlite",
           [
             {
               idSource: "caller",
@@ -332,6 +355,7 @@ describe("schema-fenced atomic node batch SQL", () => {
       const query = new SQLiteSyncDialect().sqlToQuery(
         buildAtomicNodeBatchWithSchemaFence(
           sqliteTables,
+          "sqlite",
           [
             {
               idSource: "caller",
@@ -389,6 +413,7 @@ describe("schema-fenced atomic node batch SQL", () => {
       const resurrectionQuery = new PgDialect().sqlToQuery(
         buildAtomicNodeBatchWithSchemaFence(
           postgresTables,
+          "postgres",
           [
             {
               idSource: "caller",
@@ -420,6 +445,7 @@ describe("schema-fenced atomic node batch SQL", () => {
       const query = new PgDialect().sqlToQuery(
         buildAtomicNodeBatchWithSchemaFence(
           postgresTables,
+          "postgres",
           [
             {
               idSource: "caller",

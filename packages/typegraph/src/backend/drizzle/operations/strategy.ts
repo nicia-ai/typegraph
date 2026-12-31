@@ -907,6 +907,41 @@ export type PostgresOperationStrategy = BundledOperationStrategy;
 
 type TableOperationBuilder = (tables: Tables, ...args: never[]) => SQL;
 
+type DialectOperationBuilder = (
+  tables: Tables,
+  dialect: SqlDialect,
+  ...args: never[]
+) => SQL;
+
+type BoundDialectOperationBuilderMap<
+  TBuilders extends Readonly<Record<string, DialectOperationBuilder>>,
+> = Readonly<{
+  [K in keyof TBuilders]: TBuilders[K] extends (
+    (tables: Tables, dialect: SqlDialect, ...args: infer TArguments) => SQL
+  ) ?
+    (...args: TArguments) => SQL
+  : never;
+}>;
+
+function bindDialectOperationBuilders<
+  TBuilders extends Readonly<Record<string, DialectOperationBuilder>>,
+>(
+  tables: Tables,
+  dialect: SqlDialect,
+  builders: TBuilders,
+): BoundDialectOperationBuilderMap<TBuilders> {
+  const boundEntries = Object.entries(builders).map(
+    ([name, builder]) =>
+      [
+        name,
+        (...args: never[]): SQL => builder(tables, dialect, ...args),
+      ] as const,
+  );
+  return Object.fromEntries(
+    boundEntries,
+  ) as BoundDialectOperationBuilderMap<TBuilders>;
+}
+
 type TableOperationBuilderMap = Readonly<Record<string, TableOperationBuilder>>;
 
 type BoundTableOperationBuilderMap<TBuilders extends TableOperationBuilderMap> =
@@ -935,17 +970,26 @@ function bindTableOperationBuilders<TBuilders extends TableOperationBuilderMap>(
   ) as BoundTableOperationBuilderMap<TBuilders>;
 }
 
+/** The builders whose statement reads its rows as `givenRowsQuery` decides. */
+const DIALECT_OPERATION_BUILDERS = {
+  buildInsertNodesBatch,
+  buildInsertNodesBatchReturning,
+  buildInsertNodesBatchWithSchemaFence,
+  buildAtomicNodeBatchWithSchemaFence,
+  buildAtomicNodeReplacementBatchWithSchemaFence,
+  buildInsertEdgesBatch,
+  buildInsertEdgesBatchReturning,
+  buildInsertEdgesDurableBatchReturning,
+  buildAtomicNodeClaimGatePredicateWithSchemaFence,
+  buildAtomicNodeClaimCleanupWithSchemaFence,
+} as const satisfies Readonly<Record<string, DialectOperationBuilder>>;
+
 const COMMON_TABLE_OPERATION_BUILDERS = {
   buildInsertNode,
   buildInsertNodeIfAbsent,
   buildInsertNodeIfAbsentWithSchemaFence,
   buildInsertNodeWithSchemaFence,
   buildInsertNodeNoReturn,
-  buildInsertNodesBatch,
-  buildInsertNodesBatchReturning,
-  buildInsertNodesBatchWithSchemaFence,
-  buildAtomicNodeBatchWithSchemaFence,
-  buildAtomicNodeReplacementBatchWithSchemaFence,
   buildGetNode,
   buildUpdateNode,
   buildAtomicNodeResolvedUpdateBatch,
@@ -955,8 +999,6 @@ const COMMON_TABLE_OPERATION_BUILDERS = {
   buildReadAtomicNodeMutationPostimages,
   buildHardDeleteNodesBatch,
   buildInsertEdgeNoReturn,
-  buildInsertEdgesBatch,
-  buildInsertEdgesBatchReturning,
   buildGetEdge,
   buildAtomicEdgeResolvedUpdateBatch,
   buildAssertAtomicEdgeMutationPostimages,
@@ -1179,6 +1221,11 @@ function createCommonOperationStrategy(
     tables,
     COMMON_TABLE_OPERATION_BUILDERS,
   );
+  const dialectOperations = bindDialectOperationBuilders(
+    tables,
+    dialect,
+    DIALECT_OPERATION_BUILDERS,
+  );
   const compileStatement: StatementCompiler =
     compileNodeWriteSql ??
     ((query) => NODE_WRITE_DIALECT_COMPILERS[dialect].sqlToQuery(query));
@@ -1393,6 +1440,7 @@ function createCommonOperationStrategy(
   } as const;
   const strategy: BundledOperationStrategy = {
     ...tableOperations,
+    ...dialectOperations,
     buildGetNode: precompiledNodeWrite.getNode,
     buildUpdateNode: precompiledNodeWrite.updateNode,
     buildDeleteNode: precompiledNodeWrite.deleteNode,
@@ -1481,8 +1529,6 @@ function createCommonOperationStrategy(
       ),
     buildAtomicConvergeEdgesTombstoneRefusal: (params) =>
       buildAtomicConvergeEdgesTombstoneRefusal(tables, params),
-    buildInsertEdgesDurableBatchReturning: (params, timestamp) =>
-      buildInsertEdgesDurableBatchReturning(tables, params, timestamp),
     atomicEdgeRefusalConstraints: {
       cardinality: {
         table: getTableName(tables.edgeClaims),
@@ -1717,30 +1763,6 @@ function createCommonOperationStrategy(
           ),
       );
     },
-    buildAtomicNodeClaimGatePredicateWithSchemaFence(
-      entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
-      schemaFence: SchemaWriteFenceParams,
-      schemaLockClause: SQL,
-    ): SQL {
-      return buildAtomicNodeClaimGatePredicateWithSchemaFence(
-        tables,
-        entries,
-        schemaFence,
-        schemaLockClause,
-      );
-    },
-    buildAtomicNodeClaimCleanupWithSchemaFence(
-      entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
-      schemaFence: SchemaWriteFenceParams,
-      schemaLockClause: SQL,
-    ): SQL {
-      return buildAtomicNodeClaimCleanupWithSchemaFence(
-        tables,
-        entries,
-        schemaFence,
-        schemaLockClause,
-      );
-    },
     buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
       input: Readonly<{
         graphId: string;
@@ -1772,6 +1794,7 @@ function createCommonOperationStrategy(
       const { ownerRowLock, ...owners } = input;
       return buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
         tables,
+        dialect,
         {
           ...owners,
           kept: [],
@@ -1805,6 +1828,7 @@ function createCommonOperationStrategy(
     ): SQL {
       return buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
         tables,
+        dialect,
         input,
         schemaFence,
         schemaLockClause,
