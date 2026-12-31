@@ -169,6 +169,19 @@ describe("schema-fenced edge batches on a real PostgreSQL engine", () => {
       ).rejects.toMatchObject({
         details: { endpoint: "to", nodeId: "missing-company" },
       });
+      // This id exists, but only as a node of another kind.
+      const personId = asNodeId<typeof Company>(from.id);
+      await expect(
+        store.edges.worksAt.bulkInsert([
+          {
+            from,
+            to: { kind: "Company", id: personId },
+            props: { role: "Unknown" },
+          },
+        ]),
+      ).rejects.toMatchObject({
+        details: { endpoint: "to", nodeId: from.id },
+      });
       await expect(store.edges.worksAt.count()).resolves.toBe(2);
     } finally {
       await backend.close();

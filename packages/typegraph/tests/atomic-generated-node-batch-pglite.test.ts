@@ -38,6 +38,7 @@ import { disjointWith, subClassOf } from "../src/ontology";
 import { vectorPhysicalName } from "../src/query/dialect/vector-strategy";
 import { migrateSchema } from "../src/schema";
 import { createStoreWithSchema } from "../src/store";
+import { requireDefined } from "../src/utils/presence";
 
 const UniquePerson = defineNode("UniquePerson", {
   schema: z.object({ name: z.string() }),
@@ -729,6 +730,79 @@ describe("constrained generated-node atomic SQL on PGlite", () => {
       }),
     ).resolves.toBeUndefined();
   });
+
+  it.each([
+    {
+      state: "live claim it owns",
+      claim: {},
+      admitted: true,
+    },
+    {
+      state: "claim owned by another node",
+      claim: { node_id: "another" },
+      admitted: false,
+    },
+    {
+      state: "claim its id owns under another kind",
+      claim: { concrete_kind: "OtherKind" },
+      admitted: false,
+    },
+    {
+      state: "released claim",
+      claim: { deleted_at: timestamp },
+      admitted: false,
+    },
+  ])(
+    "admits a node to its insert only by a live claim it owns: $state",
+    async ({ state, claim, admitted }) => {
+      const id = `gated ${state}`;
+      const entries = [claimEntry(id, state)];
+      const [claimStatement, nodeStatement] = programStatements(entries);
+      await runProgram(backend.client, [requireDefined(claimStatement)]);
+      for (const [column, value] of Object.entries(claim))
+        await backend.client.query(
+          `UPDATE typegraph_node_uniques SET ${column} = $1 WHERE node_id = $2`,
+          [value, id],
+        );
+
+      const [inserted] = await runProgram(backend.client, [
+        requireDefined(nodeStatement),
+      ]);
+
+      expect(inserted?.rows).toHaveLength(admitted ? 1 : 0);
+    },
+  );
+
+  it.each([
+    { state: "live", node: {}, kept: true },
+    { state: "tombstoned", node: { deleted_at: timestamp }, kept: false },
+    { state: "of another kind", node: { kind: "OtherKind" }, kept: false },
+  ])(
+    "decides whether a claim is cleaned up by its node being live: $state",
+    async ({ state, node, kept }) => {
+      const id = `cleaned ${state}`;
+      const entries = [claimEntry(id, id)];
+      const [claimStatement, nodeStatement, cleanupStatement] =
+        programStatements(entries);
+      await runProgram(backend.client, [
+        requireDefined(claimStatement),
+        requireDefined(nodeStatement),
+      ]);
+      for (const [column, value] of Object.entries(node))
+        await backend.client.query(
+          `UPDATE typegraph_nodes SET ${column} = $1 WHERE id = $2`,
+          [value, id],
+        );
+
+      await runProgram(backend.client, [requireDefined(cleanupStatement)]);
+
+      const claims = await backend.client.query(
+        "SELECT 1 FROM typegraph_node_uniques WHERE node_id = $1",
+        [id],
+      );
+      expect(claims.rows).toHaveLength(kept ? 1 : 0);
+    },
+  );
 
   it("makes every claim, gate, and cleanup statement a no-op for a stale fence", async () => {
     const entries = [claimEntry("generated-stale", "Stale")];
