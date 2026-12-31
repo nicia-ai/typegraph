@@ -1,8 +1,8 @@
 /**
  * Bind parameters in one resolved node replacement statement, excluding its
- * entries: two graph/kind predicates, the update timestamp, and the count gate.
+ * entries: the graph, the kind, the update timestamp, and the count gate.
  */
-const RESOLVED_NODE_UPDATE_BATCH_FIXED_BIND_COUNT = 6;
+const RESOLVED_NODE_UPDATE_BATCH_FIXED_BIND_COUNT = 4;
 
 /**
  * Each entry contributes one relational row: id, new props, and the expected
