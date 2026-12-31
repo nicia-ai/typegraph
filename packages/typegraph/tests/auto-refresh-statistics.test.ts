@@ -4,7 +4,7 @@
  * Stale statistics after a bulk load are a whole class of planner
  * cliffs (25-200x observed): the planner keeps zero-row estimates until
  * ANALYZE runs. Collections therefore refresh statistics automatically
- * when a single autocommit bulkCreate writes at least
+ * when a store's autocommit bulk writes of one kind have reached
  * AUTO_REFRESH_STATISTICS_ROW_THRESHOLD rows. Counted through a backend
  * overlay spying on refreshStatistics.
  *
@@ -97,6 +97,13 @@ describe("auto-refresh statistics after bulk writes", () => {
 
       await store.nodes.Item.bulkCreate(nodeItems(THRESHOLD - 1));
       expect(refreshCount()).toBe(0);
+
+      // Another kind does not add to the first one's rows.
+      const node = await store.nodes.Item.create({ name: "loop" });
+      await store.edges.relates.bulkInsert([
+        { from: node, to: node, props: {} },
+      ]);
+      expect(refreshCount()).toBe(0);
     } finally {
       await rawBackend.close();
     }
@@ -156,7 +163,7 @@ describe("auto-refresh statistics after bulk writes", () => {
       );
       expect(refreshCount()).toBe(2);
 
-      await store.nodes.Item.bulkInsert(nodeItems(THRESHOLD - 1));
+      await store.nodes.Item.bulkInsert(nodeItems(THRESHOLD / 2 - 1));
       expect(refreshCount()).toBe(2);
     } finally {
       await rawBackend.close();
@@ -198,7 +205,7 @@ describe("auto-refresh statistics after bulk writes", () => {
 
       await store.nodes.Item.bulkCreate(nodeItems(10));
       expect(refreshCount()).toBe(1);
-      await store.nodes.Item.bulkCreate(nodeItems(9));
+      await store.nodes.Item.bulkCreate(nodeItems(4));
       expect(refreshCount()).toBe(1);
     } finally {
       await rawBackend.close();
@@ -235,6 +242,28 @@ describe("auto-refresh statistics after bulk writes", () => {
 
       const created = await store.nodes.Item.bulkCreate(nodeItems(THRESHOLD));
       expect(created).toHaveLength(THRESHOLD);
+    } finally {
+      await rawBackend.close();
+    }
+  });
+
+  it("counts the rows of small bulk writes across calls", async () => {
+    const { backend: rawBackend } = createLocalSqliteBackend();
+    try {
+      const { backend, refreshCount } = withRefreshSpy(rawBackend);
+      const [store] = await createStoreWithSchema(
+        buildGraph("stats_small_calls"),
+        backend,
+        { autoRefreshStatistics: 10 },
+      );
+
+      const refreshedAt: number[] = [];
+      for (let written = 3; written <= 60; written += 3) {
+        const before = refreshCount();
+        await store.nodes.Item.bulkInsert(nodeItems(3));
+        if (refreshCount() > before) refreshedAt.push(written);
+      }
+      expect(refreshedAt).toEqual([12, 18, 27, 42]);
     } finally {
       await rawBackend.close();
     }

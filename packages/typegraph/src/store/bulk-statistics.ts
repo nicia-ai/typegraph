@@ -38,7 +38,8 @@ export function edgeStatisticsRelations(
 export type BulkStatisticsSchedule = Readonly<{
   /**
    * Counts one committed bulk write and runs `refresh` when it is due.
-   * Rejects as `refresh` does; the next write is then due again.
+   * Rejects as `refresh` does; the kind is then due again after another
+   * `threshold` rows.
    */
   afterWrite: (
     entity: KindEntity,
@@ -49,12 +50,12 @@ export type BulkStatisticsSchedule = Readonly<{
 }>;
 
 /**
- * Decides when a store's bulk writes refresh planner statistics. The first
- * write of a kind that reaches `threshold` always does: how many rows the
- * relation held before is unknown, and a kind the statistics have never seen
- * is estimated at about one row. Later ones do once the kind has grown by
- * {@link REFRESH_GROWTH}. Growth is counted per kind, so a kind loaded late
- * is not hidden behind a large one loaded earlier.
+ * Decides when a store's bulk writes refresh planner statistics. A kind is
+ * first due when the store has written `threshold` rows of it, in one call or
+ * in many: how many rows the relation held before is unknown, and a kind the
+ * statistics have never seen is estimated at about one row. After that it is
+ * due when it has grown by {@link REFRESH_GROWTH}. Growth is counted per kind,
+ * so a kind loaded late is not hidden behind a large one loaded earlier.
  */
 export function createBulkStatisticsSchedule(
   threshold: number,
@@ -63,9 +64,8 @@ export function createBulkStatisticsSchedule(
 
   return {
     async afterWrite(entity, kind, rowCount, refresh) {
-      if (rowCount < threshold) return;
       const key = `${entity}:${kind}`;
-      const growth = kinds.get(key) ?? { written: 0, dueAt: 0 };
+      const growth = kinds.get(key) ?? { written: 0, dueAt: threshold };
       kinds.set(key, growth);
       growth.written += rowCount;
       if (growth.written < growth.dueAt) return;
@@ -74,7 +74,7 @@ export function createBulkStatisticsSchedule(
       try {
         await refresh();
       } catch (error) {
-        growth.dueAt = 0;
+        growth.dueAt = growth.written + threshold;
         throw error;
       }
     },

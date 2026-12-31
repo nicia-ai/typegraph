@@ -798,9 +798,9 @@ export type StoreHooks = Readonly<{
 // ============================================================
 
 /**
- * Default row count at which an autocommit bulk write triggers an
- * automatic planner-statistics refresh. Below this, the refresh cost is
- * not worth paying per call and autovacuum/PRAGMA optimize cover it.
+ * Default number of rows of one kind after which a store's autocommit bulk
+ * writes trigger an automatic planner-statistics refresh. Below this, the
+ * refresh is not worth its cost and autovacuum/PRAGMA optimize cover it.
  */
 export const AUTO_REFRESH_STATISTICS_ROW_THRESHOLD = 1000;
 
@@ -829,16 +829,16 @@ export type BaseStoreOptions = Readonly<{
   /** Disable journal-backed changed-key lineage for short-lived working copies. */
   revisionJournal?: false;
   /**
-   * Automatic planner-statistics refresh after large autocommit bulk
-   * writes (bulkCreate and bulkInsert on nodes and edges). Stale statistics after a
+   * Automatic planner-statistics refresh after autocommit bulk writes
+   * (bulkCreate and bulkInsert on nodes and edges). Stale statistics after a
    * bulk load are a whole class of planner cliffs: the planner keeps
-   * pre-load row estimates until ANALYZE runs. When a single
-   * autocommit bulk write reaches the threshold
-   * ({@link AUTO_REFRESH_STATISTICS_ROW_THRESHOLD} rows by default),
-   * the store refreshes the statistics of the relations that write filled,
-   * after it commits. Within one store, a kind's later bulk writes refresh
-   * again only once the rows written to it have grown by half, so a load
-   * split into many calls does not pay for a refresh in each.
+   * pre-load row estimates until ANALYZE runs. When a store's
+   * autocommit bulk writes of one kind reach the threshold
+   * ({@link AUTO_REFRESH_STATISTICS_ROW_THRESHOLD} rows by default), in one
+   * call or in many, the store refreshes the statistics of the relations
+   * they filled, after the write commits. It refreshes again only once the
+   * rows written to the kind have grown by half, so a load split into many
+   * calls does not pay for a refresh in each.
    * Pass a number to change the threshold, or `false` to disable.
    * Bulk writes inside a caller-provided transaction never
    * auto-refresh: `refreshStatistics()` runs on the store's own connection,

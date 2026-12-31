@@ -659,14 +659,15 @@ implement the index-build claim members (`claimIndexMaterialization` and
 `store.refreshStatistics()` after materializing there.
 
 `bulkCreate` and `bulkInsert` on nodes and edges also refresh
-automatically when a single autocommit call writes 1,000 rows or more. That refresh covers
-only the tables the call filled. When one store keeps loading the same kind, it refreshes
-again once the rows written to that kind have grown by half since the last refresh, so a
-load split into many calls refreshes a handful of times rather than after each call.
+automatically when a store's autocommit calls have written 1,000 rows of one kind, in one
+call or in many. That refresh covers only the tables the calls filled. When the store keeps
+loading the same kind, it refreshes again once the rows written to that kind have grown by
+half since the last refresh, so a load split into many calls refreshes a handful of times
+rather than after each call.
 Tune or disable this with the `autoRefreshStatistics` store option:
 
 ```typescript
-// Consider a refresh only after an autocommit bulk write of 5,000+ rows
+// First refresh after 5,000 rows of a kind were written by autocommit bulk calls
 const store = createStore(graph, backend, { autoRefreshStatistics: 5000 });
 
 // Never refresh automatically after a bulk write
@@ -676,10 +677,9 @@ const store = createStore(graph, backend, { autoRefreshStatistics: false });
 Bulk writes inside a `store.transaction(...)` block never auto-refresh —
 `refreshStatistics()` runs on the store's own connection, which cannot see
 the transaction's uncommitted rows — so refresh manually after the
-transaction commits. The same applies to
-loops of small `bulkCreate` batches that never individually reach the
-threshold, and to backend-level batch inserts — the loop example below
-covers that pattern.
+transaction commits. The same applies to backend-level batch inserts, to
+loops of single `create` calls, and to a load whose statistics should be exact
+when it ends, as in the example below.
 
 PostgreSQL's query planner relies on table statistics to choose
 between multi-column indexes on `typegraph_edges` (forward vs reverse vs
