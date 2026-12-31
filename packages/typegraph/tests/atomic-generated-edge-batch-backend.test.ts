@@ -153,11 +153,12 @@ describe("bundled root atomic edge batch", () => {
   it("dispatches edge-delete chunks through one Neon atomic exchange", async () => {
     const { db, query, transaction } = makeNeonDatabase((sqlText, params) =>
       sqlText.includes("UPDATE") ?
+        // An id is bound alone or in the text form of a PostgreSQL array.
         params
-          .filter(
-            (parameter): parameter is string =>
-              typeof parameter === "string" &&
-              parameter.startsWith("delete-edge-"),
+          .flatMap((parameter) =>
+            typeof parameter === "string" ?
+              (parameter.match(/delete-edge-\d+/g) ?? [])
+            : [],
           )
           .map((id) => ({ id }))
       : [{ version: 1 }],

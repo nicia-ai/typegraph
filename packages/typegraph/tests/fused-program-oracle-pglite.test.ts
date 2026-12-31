@@ -39,6 +39,7 @@ import {
   buildVerifiedNodeResolvedUpdate,
 } from "../src/backend/drizzle/operations/nodes";
 import { buildSchemaFenceProbe } from "../src/backend/drizzle/operations/schema";
+import { NODE_ROW_LOCK_CLAUSES } from "../src/backend/drizzle/operations/strategy";
 import { tables } from "../src/backend/drizzle/schema/postgres";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import {
@@ -75,6 +76,7 @@ const NODE_IDS = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"] as const;
 const EDGE_IDS = ["k0", "k1", "k2", "k3", "l0", "k9"] as const;
 const TIMESTAMP = "2030-01-01T00:00:00.000Z";
 const LOCK = sql`FOR SHARE`;
+const ROW_LOCKS = NODE_ROW_LOCK_CLAUSES.postgres;
 
 type Outcome = Readonly<{ result: unknown; state: unknown }>;
 type Runner = (
@@ -327,6 +329,7 @@ describe("fused atomic programs against their separate statements", () => {
           await send(
             buildAtomicEdgeResolvedUpdateBatch(
               tables,
+              "postgres",
               entries,
               TIMESTAMP,
               input.fence,
@@ -364,6 +367,7 @@ describe("fused atomic programs against their separate statements", () => {
                   TIMESTAMP,
                   input.fence,
                   LOCK,
+                  ROW_LOCKS.update,
                 ),
               ),
             ),
@@ -371,7 +375,21 @@ describe("fused atomic programs against their separate statements", () => {
         );
         expect(comparable(one)).toEqual(comparable(separate));
       }),
-      { numRuns: 60 },
+      {
+        numRuns: 60,
+        // Two edges as they are stored: the statement locks and updates both.
+        examples: [
+          [
+            {
+              fence: { graphId: graph.id, expectedVersion: 1 },
+              members: [
+                { id: "k0", value: "x", preimage: "current" },
+                { id: "k1", value: "y", preimage: "current" },
+              ],
+            },
+          ],
+        ],
+      },
     );
   });
 
@@ -470,6 +488,7 @@ describe("fused atomic programs against their separate statements", () => {
           const deleted = await send(
             buildAtomicEdgeDeleteBatchWithSchemaFence(
               tables,
+              "postgres",
               input,
               TIMESTAMP,
               LOCK,
@@ -488,6 +507,7 @@ describe("fused atomic programs against their separate statements", () => {
                   input,
                   TIMESTAMP,
                   LOCK,
+                  ROW_LOCKS.update,
                 ),
               ),
             ),

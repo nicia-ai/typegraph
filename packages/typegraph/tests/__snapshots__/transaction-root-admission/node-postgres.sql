@@ -149,14 +149,14 @@ select "graph_id", "logical_name", "owner", "table_name", "signature", "material
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 DELETE FROM "tra_uniques" WHERE "tra_uniques"."graph_id" = $1 AND "tra_uniques"."concrete_kind" = $2 AND "tra_uniques"."node_id" IN ($3)
 DELETE FROM "tra_fulltext" WHERE "graph_id" = $1 AND "node_kind" = $2 AND "node_id" = $3
-DELETE FROM "tra_edges" WHERE ( ("tra_edges"."graph_id" = $1 AND "tra_edges"."from_kind" = $2 AND "tra_edges"."from_id" = $3) OR ("tra_edges"."graph_id" = $4 AND "tra_edges"."to_kind" = $5 AND "tra_edges"."to_id" = $6) ) RETURNING "tra_edges"."id"
+WITH "tg_locked_edges" AS ( SELECT "tra_edges"."graph_id", "tra_edges"."id" FROM "tra_edges" WHERE ( ("tra_edges"."graph_id" = $1 AND "tra_edges"."from_kind" = $2 AND "tra_edges"."from_id" = $3) OR ("tra_edges"."graph_id" = $4 AND "tra_edges"."to_kind" = $5 AND "tra_edges"."to_id" = $6) ) ORDER BY "id" COLLATE "C" FOR UPDATE ) DELETE FROM "tra_edges" WHERE ("tra_edges"."graph_id", "tra_edges"."id") IN (SELECT "graph_id", "id" FROM "tg_locked_edges") RETURNING "tra_edges"."id"
 DELETE FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."id" = $3
 ### hardDeleteNodesBatch: fulfilled
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 DELETE FROM "tra_uniques" WHERE "tra_uniques"."graph_id" = $1 AND "tra_uniques"."concrete_kind" = $2 AND "tra_uniques"."node_id" IN ($3)
 DELETE FROM "tra_fulltext" WHERE "graph_id" = $1 AND "node_kind" = $2 AND "node_id" IN ($3)
-DELETE FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND ( ("tra_edges"."from_kind" = $2 AND "tra_edges"."from_id" IN ($3)) OR ("tra_edges"."to_kind" = $4 AND "tra_edges"."to_id" IN ($5)) ) RETURNING "tra_edges"."id"
+WITH "tg_locked_edges" AS ( SELECT "tra_edges"."graph_id", "tra_edges"."id" FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND ( ("tra_edges"."from_kind" = $2 AND "tra_edges"."from_id" IN ($3)) OR ("tra_edges"."to_kind" = $4 AND "tra_edges"."to_id" IN ($5)) ) ORDER BY "id" COLLATE "C" FOR UPDATE ) DELETE FROM "tra_edges" WHERE ("tra_edges"."graph_id", "tra_edges"."id") IN (SELECT "graph_id", "id" FROM "tg_locked_edges") RETURNING "tra_edges"."id"
 DELETE FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."id" IN ($3) RETURNING "tra_nodes"."id"
 ### insertEdge: fulfilled
 INSERT INTO "tra_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( $1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11 ) RETURNING *

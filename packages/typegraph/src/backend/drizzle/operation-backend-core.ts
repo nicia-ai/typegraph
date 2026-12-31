@@ -2535,6 +2535,26 @@ export function createCommonOperationFamilies(
     : NO_NODE_ROW_LOCK_CLAUSES;
   const endpointLock = nodeRowLockClauses.edgeEndpoint;
 
+  /** The locks of a write of several edges; none where rows are not locked. */
+  const edgeRowLocks =
+    nodeRowLocks.kind === "row-lock" ? nodeRowLockClauses : undefined;
+
+  /**
+   * `edges` in the order in which every write locks edge rows, so that a write
+   * split into several statements keeps that order from one to the next. An
+   * engine without row locks has no order to keep.
+   */
+  function inEdgeLockOrder<T>(
+    edges: readonly T[],
+    idOf: (edge: T) => string,
+  ): readonly T[] {
+    return edgeRowLocks === undefined ? edges : (
+        edges.toSorted((left, right) =>
+          compareCodePoints(idOf(left), idOf(right)),
+        )
+      );
+  }
+
   /** The fence rows a `fence-row` plan takes on `nodes`; none otherwise. */
   function nodeRowFences(
     graphId: string,
@@ -4819,6 +4839,7 @@ export function createCommonOperationFamilies(
                   input,
                   timestamp,
                   atomicSchemaFenceLockClause,
+                  edgeRowLocks?.update,
                 ),
                 maxBindParameters,
               );
@@ -4829,13 +4850,17 @@ export function createCommonOperationFamilies(
               operationStrategy.atomicEdgeRefusalConstraints.deleteIdentity,
             );
           }
-          const chunks = chunkArray(input.ids, chunkSize);
+          const chunks = chunkArray(
+            inEdgeLockOrder(input.ids, (id) => id),
+            chunkSize,
+          );
           const deleteSlots = chunks.map((ids) => ({
             statement: execution.compile(
               operationStrategy.buildAtomicEdgeDeleteBatchWithSchemaFence(
                 { ...input, ids },
                 timestamp,
                 atomicSchemaFenceLockClause,
+                edgeRowLocks?.update,
               ),
             ),
             cardinality: "many" as const,
@@ -4913,7 +4938,10 @@ export function createCommonOperationFamilies(
             const program = buildAtomicResolvedMutationSetProgram({
               entity: "edge",
               createChunks: [],
-              updateChunks: chunkArray(input.entries, statementChunkSize),
+              updateChunks: chunkArray(
+                inEdgeLockOrder(input.entries, (entry) => entry.existing.id),
+                statementChunkSize,
+              ),
               createIds: [],
               updateIds: input.entries.map((entry) => entry.existing.id),
               compileCreate: () => {
@@ -4928,6 +4956,7 @@ export function createCommonOperationFamilies(
                     timestamp,
                     input.schemaFence,
                     atomicSchemaFenceLockClause,
+                    edgeRowLocks?.update,
                   ),
                 ),
               compileVerifiedUpdate: (updates) =>
@@ -4938,6 +4967,7 @@ export function createCommonOperationFamilies(
                     timestamp,
                     input.schemaFence,
                     atomicSchemaFenceLockClause,
+                    edgeRowLocks?.update,
                   ),
                   maxBindParameters,
                 ),
@@ -5036,7 +5066,10 @@ export function createCommonOperationFamilies(
             const program = buildAtomicResolvedMutationSetProgram({
               entity: "edge",
               createChunks,
-              updateChunks: chunkArray(input.updates, statementChunkSize),
+              updateChunks: chunkArray(
+                inEdgeLockOrder(input.updates, (entry) => entry.existing.id),
+                statementChunkSize,
+              ),
               createIds: input.creates.map((entry) => entry.id),
               updateIds: input.updates.map((entry) => entry.existing.id),
               compiledLocks: atomicEdgeEndpointLocks(
@@ -5063,6 +5096,7 @@ export function createCommonOperationFamilies(
                     timestamp,
                     input.schemaFence,
                     atomicSchemaFenceLockClause,
+                    edgeRowLocks?.update,
                   ),
                 ),
               compileAssertion: (creates, updates) =>
@@ -6506,6 +6540,7 @@ export function createCommonOperationFamilies(
           params.graphId,
           params.kind,
           params.id,
+          edgeRowLocks?.delete,
         );
         const removedEdges = await execution.execAll<{ id: string }>(
           deleteEdgesQuery,
@@ -6539,6 +6574,9 @@ export function createCommonOperationFamilies(
       ) ?
         {}
       : {
+          // Each chunk locks its connected edges in id order, but nothing orders
+          // the edges of one chunk against those of the next: a set too large
+          // for one statement can still deadlock with a write of those edges.
           async hardDeleteNodesBatch(
             params: HardDeleteNodesBatchParams,
           ): Promise<HardDeleteNodesBatchResult> {
@@ -6565,7 +6603,12 @@ export function createCommonOperationFamilies(
                 await execution.execRun(statement);
               }
               const removedEdges = await execution.execAll<{ id: string }>(
-                buildHardDeleteEdgesByNodes(params.graphId, params.kind, chunk),
+                buildHardDeleteEdgesByNodes(
+                  params.graphId,
+                  params.kind,
+                  chunk,
+                  edgeRowLocks?.delete,
+                ),
               );
               const chunkEdgeIds = removedEdges.map((row) => row.id);
               if (params.releaseEdgeClaims === true) {
@@ -6700,7 +6743,10 @@ export function createCommonOperationFamilies(
             1 -
             (params.kind === undefined ? 0 : 1),
         );
-        for (const chunk of chunkArray(params.ids, softDeleteChunkSize)) {
+        for (const chunk of chunkArray(
+          inEdgeLockOrder(params.ids, (id) => id),
+          softDeleteChunkSize,
+        )) {
           const query = operationStrategy.buildDeleteEdgesBatch(
             {
               graphId: params.graphId,
@@ -6708,6 +6754,7 @@ export function createCommonOperationFamilies(
               ...(params.kind === undefined ? {} : { kind: params.kind }),
             },
             timestamp,
+            edgeRowLocks?.update,
           );
           await execution.execRun(query);
         }
@@ -6722,12 +6769,18 @@ export function createCommonOperationFamilies(
           1,
           batchConfig.getEdgesChunkSize - (params.kind === undefined ? 0 : 1),
         );
-        for (const chunk of chunkArray(params.ids, hardDeleteChunkSize)) {
-          const query = operationStrategy.buildHardDeleteEdgesBatch({
-            graphId: params.graphId,
-            ids: chunk,
-            ...(params.kind === undefined ? {} : { kind: params.kind }),
-          });
+        for (const chunk of chunkArray(
+          inEdgeLockOrder(params.ids, (id) => id),
+          hardDeleteChunkSize,
+        )) {
+          const query = operationStrategy.buildHardDeleteEdgesBatch(
+            {
+              graphId: params.graphId,
+              ids: chunk,
+              ...(params.kind === undefined ? {} : { kind: params.kind }),
+            },
+            edgeRowLocks?.delete,
+          );
           const removed = await execution.execAll<{ id: string }>(query);
           for (const row of removed) removedIds.push(row.id);
         }

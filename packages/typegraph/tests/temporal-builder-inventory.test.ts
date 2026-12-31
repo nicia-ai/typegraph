@@ -65,7 +65,7 @@ const COLUMN_MENTION = /validFrom|valid_from/;
  */
 const WRITER_INVENTORY = {
   "drizzle/postgres.ts": { stamping: 1, stated: 0 },
-  "drizzle/operations/nodes.ts": { stamping: 8, stated: 0 },
+  "drizzle/operations/nodes.ts": { stamping: 7, stated: 0 },
   "drizzle/operations/node-projections.ts": { stamping: 1, stated: 0 },
   "drizzle/operations/edges.ts": { stamping: 7, stated: 1 },
   "drizzle/operations/edge-claims.ts": { stamping: 1, stated: 0 },
@@ -173,7 +173,7 @@ const BACKEND_COLUMN_FILES: Readonly<Record<string, string>> = {
   "drizzle/postgres.ts": "writer — exact-session heterogeneous node upsert CTE",
   "drizzle/operations/edge-claims.ts":
     "writer — fused cardinality claim and edge insert",
-  "drizzle/operations/nodes.ts": "writer — eight stamping sites",
+  "drizzle/operations/nodes.ts": "writer — seven stamping sites",
   "drizzle/operations/node-projections.ts":
     "writer — one planned node insert after unified admission gating",
   "drizzle/operations/edges.ts":

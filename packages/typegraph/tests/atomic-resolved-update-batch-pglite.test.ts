@@ -91,6 +91,7 @@ describe("resolved update sets on a real PostgreSQL engine", () => {
       const edgeUpdate = compile(
         buildAtomicEdgeResolvedUpdateBatch(
           tables,
+          "postgres",
           edgeRows.map((existing) => ({
             existing,
             props: {
@@ -233,6 +234,7 @@ describe("resolved update sets on a real PostgreSQL engine", () => {
             ),
             buildAtomicEdgeResolvedUpdateBatch(
               tables,
+              "postgres",
               edgeUpdates,
               timestamp,
               schemaFence,

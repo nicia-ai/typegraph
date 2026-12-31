@@ -862,6 +862,7 @@ describe("atomic resolved update batches", () => {
       ),
       buildAtomicEdgeResolvedUpdateBatch(
         sqliteTables,
+        "sqlite",
         edgeUpdates,
         timestamp,
         schemaFence,
@@ -900,6 +901,7 @@ describe("atomic resolved update batches", () => {
       ),
       buildAtomicEdgeResolvedUpdateBatch(
         sqliteTables,
+        "sqlite",
         edgeUpdateOnlyChunk,
         timestamp,
         schemaFence,
