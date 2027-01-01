@@ -1142,9 +1142,10 @@ adopt a caller-owned transaction:
 ## Deleting Is Not Erasure
 
 `delete()`, `hardDelete()` and `bulkHardDelete()` remove a node from current reads, search and
-uniqueness lookups. None of them removes every copy of the node's data, and TypeGraph has no
-erasure operation yet ([#922](https://github.com/nicia-ai/typegraph/issues/922) tracks one). This
-is what a caller who needs to remove a node's data can and cannot do today:
+uniqueness lookups. None of them removes every copy of the node's data. On a `history: true` store,
+[`store.erase(references)`](/schemas-stores#storeerasereferences) also removes the recorded versions and journal
+entries of the nodes you name. It erases this store's graph and nothing else. This is what each
+operation leaves:
 
 - **Hard delete on a store without `history: true`.** `hardDelete()` removes the node's row, its
   incident edges, and its uniqueness, fulltext and embedding rows, and the Operational Identity
@@ -1157,13 +1158,18 @@ is what a caller who needs to remove a node's data can and cannot do today:
   instant before the delete still returns them. The recorded identity assertions and the identity
   transition log entries that name the node also remain. `pruneRecordedInstants()` does not remove
   recorded versions. `pruneIdentityTransitions()` removes the transition log entries but not the
-  recorded versions. There is no operation that removes one node's recorded versions.
-  `store.clear()` removes every row of the graph, recorded history included.
+  recorded versions. `store.erase(references)` removes the recorded versions, also of a node that was
+  hard-deleted before, and `store.clear()` removes every row of the graph, recorded history included.
+- **Erase.** `store.erase(references)` leaves no row in the graph's live, uniqueness, fulltext, embedding,
+  recorded and journal tables that holds a named node or an edge it was an endpoint of, apart from
+  the exceptions in [what an erasure does not reach](/schemas-stores#what-an-erasure-does-not-reach).
+  It refuses a store without `history: true`, a graph with Operational Identity enabled, and an
+  engine that keeps recorded time itself.
 - **Soft delete.** `delete()` keeps the node's row, its properties and its unique-key row, and ends
   its identity assertions without removing them; `store.view({ mode: "includeTombstones" })` still
   returns the node. It removes the fulltext and embedding rows.
 - **Branches and working copies.** A branch or working copy forked before the delete holds its own
-  copy of the node, and deleting the node on the base store does not change it.
+  copy of the node, and neither deleting nor erasing the node on the base store changes it.
 - **Copies outside the store.** Values the application has read, exports, archives and backups are
   outside the store, and no store operation reaches them. A transaction receipt holds write counts,
   not property values.

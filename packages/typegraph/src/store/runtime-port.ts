@@ -56,6 +56,7 @@ import {
   requireTransactionRuntime,
   type StoreTransactionBackend,
 } from "./operation-scope";
+import { type NodeHardDeleteGroup } from "./operations/node-operations";
 import { type NodeDeletePolicy } from "./operations/node-write-pipeline";
 import type { Store } from "./store";
 import {
@@ -800,6 +801,12 @@ export type InternalTransactionRuntime = Readonly<{
     policy?: NodeDeletePolicy,
   ) => Promise<void>;
   reviveNode: (work: Readonly<{ kind: string; id: string }>) => Promise<void>;
+  hardDeleteNodes: (
+    groups: readonly NodeHardDeleteGroup[],
+    beforeWrites: (
+      nodes: readonly Readonly<{ kind: string; id: string }>[],
+    ) => Promise<void>,
+  ) => Promise<void>;
   acquireWriteFences: (
     refusal: Readonly<{ operation: string; suggestion: string }>,
   ) => Promise<void>;
@@ -1084,6 +1091,24 @@ export function transactionReviveNode(
   return requireTransactionRuntime<InternalTransactionRuntime>(
     transaction,
   ).reviveNode(work);
+}
+
+/**
+ * Hard-deletes nodes of several kinds as one judged write through THIS
+ * transaction's own node-operation context (`executeNodeHardDeleteGroups`).
+ * The public collections delete one kind per call, so a later kind's refusal
+ * would follow an earlier kind's writes. Today's caller is `Store.erase`.
+ */
+export function transactionHardDeleteNodes(
+  transaction: TransactionRuntimePort,
+  groups: readonly NodeHardDeleteGroup[],
+  beforeWrites: (
+    nodes: readonly Readonly<{ kind: string; id: string }>[],
+  ) => Promise<void>,
+): Promise<void> {
+  return requireTransactionRuntime<InternalTransactionRuntime>(
+    transaction,
+  ).hardDeleteNodes(groups, beforeWrites);
 }
 
 /**

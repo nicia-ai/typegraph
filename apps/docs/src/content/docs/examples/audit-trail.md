@@ -276,7 +276,8 @@ async function deleteSetting(id: NodeId<typeof Setting>): Promise<void> {
 
 The audit entry copies the setting's values into `changes`. Deleting the setting, soft or hard,
 does not remove those copies, and the logs [exported](#export-audit-logs) to another system are
-outside the store. See [Deleting is not erasure](/limitations#deleting-is-not-erasure).
+outside the store. `store.erase()` does not find them either: it removes the nodes you name, and an
+audit entry is a node of its own. See [Deleting is not erasure](/limitations#deleting-is-not-erasure).
 
 ### Create Audit Entry
 

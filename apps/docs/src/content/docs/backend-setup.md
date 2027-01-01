@@ -1449,10 +1449,9 @@ declaration.
 
 Version 10 adds one nullable TEXT column, `erasure_floor`, to the recorded clock
 (`typegraph_recorded_clock`, or its configured name). It holds the instant of the last commit that
-removed recorded history of the graph. It is NULL for every graph today: no operation of this
-release erases recorded history, and the adoption does not infer an earlier removal. The column
-ships first so that every process that reasons from recorded history honours it before anything can
-set it.
+removed recorded history of the graph, which [`store.erase(references)`](/schemas-stores#storeerasereferences)
+sets. It is NULL for a graph that nothing was erased from, and the adoption does not infer an
+earlier removal by other means.
 
 Where the column holds an instant, an anchor before it no longer proves what changed since:
 
@@ -1486,8 +1485,9 @@ and working-copy cloning refuse it with `BaseSchemaMigrationError` until it is a
 
 Advancing the marker to 10 is one-way. A release that knows only version 9 or lower refuses such a
 database on those same entry points, but its plain `createStore()` does not read the marker. It keeps
-reading and writing, leaves the column as it is, and does not honour it. Upgrade every process that
-shares the database before you use a release that can erase history.
+reading and writing, leaves the column as it is, and does not honour it: it can report too few
+changes since an older anchor, and merge a node back that was erased. Upgrade every process that
+shares the database before the first `store.erase()`.
 
 ### Base-schema version 9: allocation retention and the identity transition log
 

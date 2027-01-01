@@ -4,8 +4,9 @@
  * `delete()`, `hardDelete()` and `bulkHardDelete()` each remove a different
  * amount of a node, and a store's configuration (plain, `revisionTracking`,
  * `history`) decides what else holds a copy. None of the three is an erasure:
- * nothing removes a node's recorded history, and nothing done to a base store
- * reaches a branch forked from it. This suite records, for one node that
+ * they keep a node's recorded history. `store.erase()` removes it, from every
+ * relation these cases scan. Nothing done to a base store reaches a branch
+ * forked from it. This suite records, for one node that
  * touches every derived structure, what each operation leaves readable through
  * the public API and present in the tables, so the documentation's statements
  * about deletion (`core-concepts.md`, `schemas-stores.md`, `limitations.md`)
@@ -20,10 +21,11 @@
  * read whether the sentinel comes back and scans every graph-scoped relation,
  * plus the graph's per-field vector tables, for the sentinel and the id.
  *
- * These tests pin CURRENT behaviour. Every expectation that a copy SURVIVES a
- * hard delete is marked with #922 (an erasure operation that reaches recorded
- * history and every derived copy). When that capability lands, change those
- * expectations deliberately, together with the documentation that cites them.
+ * These tests pin CURRENT behaviour. Every expectation that a copy SURVIVES is
+ * marked with #922, the work on erasure. The ones about recorded rows are what
+ * tells a hard delete from `store.erase()`. The ones about a branch hold after
+ * an erasure as well. `store.erase()` refuses a graph with identity, so its case
+ * runs the same subject without an assertion.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -33,6 +35,7 @@ import {
   defineGraph,
   defineNode,
   embedding,
+  type GraphDef,
   searchable,
 } from "../../../src";
 import {
@@ -102,6 +105,13 @@ const erasureDerives = defineEdge("erasureDerives");
 
 function buildGraph(id: string) {
   return defineGraph({
+    ...graphDefinition(id),
+    identity: { sameIdAcrossKinds: "ignore" },
+  });
+}
+
+function graphDefinition(id: string) {
+  return {
     id,
     nodes: {
       ErasureSubject: {
@@ -139,8 +149,7 @@ function buildGraph(id: string) {
         to: [ErasureFact],
       },
     },
-    identity: { sameIdAcrossKinds: "ignore" },
-  });
+  } as const;
 }
 
 /** The subject is a provenance premise: a source of the justification. */
@@ -257,13 +266,13 @@ type Fixture = Readonly<{
 async function createFixtureStore(
   context: IntegrationTestContext,
   configuration: StoreConfiguration,
+  graph: ErasureGraph,
 ): Promise<
   Readonly<{
     store: ErasureStore;
     history: HistoryStore<ErasureGraph> | undefined;
   }>
 > {
-  const graph = buildGraph(nextGraphId());
   switch (configuration) {
     case "plain": {
       return { store: await context.createStore(graph), history: undefined };
@@ -289,8 +298,13 @@ async function createFixtureStore(
 async function seedFixture(
   context: IntegrationTestContext,
   configuration: StoreConfiguration,
+  graph: ErasureGraph = buildGraph(nextGraphId()),
 ): Promise<Fixture> {
-  const { store, history } = await createFixtureStore(context, configuration);
+  const { store, history } = await createFixtureStore(
+    context,
+    configuration,
+    graph,
+  );
   const vectors =
     store.backend.capabilities.vector?.supported === true &&
     store.backend.vectorStrategy !== undefined;
@@ -340,7 +354,10 @@ async function seedFixture(
     {},
     { id: PREMISE_EDGE_ID },
   );
-  await store.identity.assertSame(subjectRef, witnessRef);
+  // The identity-free variant shares this graph's static type.
+  const { identity }: Readonly<{ identity?: unknown }> = graph;
+  if (identity !== undefined)
+    await store.identity.assertSame(subjectRef, witnessRef);
   await store.nodes.ErasureSubject.update(SUBJECT_ID as never, {
     note: SECOND_NOTE,
   });
@@ -768,6 +785,66 @@ export function registerErasureAuditIntegrationTests(
           expect(mentions(fixture.createReceipt, SUBJECT_ID)).toBe(false);
         });
       }
+    }
+
+    for (const earlier of ["hardDelete", "delete", undefined] as const) {
+      it(`erase()${earlier === undefined ? "" : ` after ${earlier}()`} leaves no row of a history store's graph mentioning the subject`, async () => {
+        // A store that tracks revisions without history installs the journal,
+        // which then has an entry for every graph's writes.
+        await context.createStore(defineGraph(graphDefinition(nextGraphId())), {
+          revisionTracking: true,
+        });
+        const withoutIdentity: GraphDef = defineGraph(
+          graphDefinition(nextGraphId()),
+        );
+        const fixture = await seedFixture(
+          context,
+          "history",
+          withoutIdentity as ErasureGraph,
+        );
+        const history = requireDefined(fixture.history);
+        const forked = unwrap(
+          await branch(history, () => context.createIsolatedBackend()),
+        );
+        const baseline = expectedBaselineTables(fixture, "history");
+        const scan = await scanTables(fixture.store);
+        expect(journalNamesSubject(scan)).toBe(true);
+        expect(withoutJournal(scan)).toEqual({
+          sentinel: baseline.sentinel,
+          subjectId: baseline.subjectId.filter(
+            (label) => !label.toLowerCase().includes("identity"),
+          ),
+        });
+        if (earlier !== undefined) await runOperation(fixture.store, earlier);
+
+        const report = await history.erase([subjectRef]);
+
+        expect(report.subjects.found).toBe(1);
+        // The journal is included: the erasure removes its entries.
+        expect(await scanTables(fixture.store)).toEqual({
+          sentinel: [],
+          subjectId: [],
+        });
+        expect(mentions(report, SUBJECT_ID)).toBe(false);
+        for (const instant of [fixture.afterCreate, fixture.beforeDelete]) {
+          const past = history.asOfRecorded(requireDefined(instant));
+          expect(
+            await past.nodes.ErasureSubject.getById(SUBJECT_ID as never),
+          ).toBeUndefined();
+          expect(
+            await past.edges.erasureKnows.getById(KNOWS_EDGE_ID as never),
+          ).toBeUndefined();
+          expect(
+            await past.nodes.ErasureWitness.getById(WITNESS_ID as never),
+          ).toBeDefined();
+        }
+        // #922: the branch keeps the subject.
+        const branchCopy = await forked.store.nodes.ErasureSubject.getById(
+          SUBJECT_ID as never,
+        );
+        await forked.close();
+        expect(branchCopy?.note).toBe(SECOND_NOTE);
+      });
     }
 
     it("an edge's hardDelete() and bulkHardDelete() on a history store leave its recorded versions readable", async () => {

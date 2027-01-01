@@ -1021,7 +1021,7 @@ export async function readRecordedHistory(
 
 /** The graph's erasure floor as an instant of its current origin. */
 export async function readRecordedErasureFloor(
-  target: GraphBackend,
+  target: StatementBackend,
   schema: SqlSchema,
   graphId: string,
 ): Promise<RecordedInstant | undefined> {
