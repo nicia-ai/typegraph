@@ -453,6 +453,13 @@ async function run(store: Store, testCase: Spec): Promise<unknown> {
           key: field("p", testCase.order === "age" ? "age" : "active"),
           people: count("p"),
           total: sum("p", "age"),
+          ...(testCase.where.length === 0 ?
+            {}
+          : {
+              matching: count("p", {
+                where: (person) => applyWhere(person, testCase) as never,
+              }),
+            }),
         })
         .execute()
         .then((rows) =>

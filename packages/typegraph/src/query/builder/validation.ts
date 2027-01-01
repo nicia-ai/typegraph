@@ -646,14 +646,16 @@ function findRelevancePredicate(
 
 /**
  * A builder position that accepts a predicate expression but cannot apply a
- * relevance predicate: a `having()` group filter, or a `whereEdge()` match
- * constraint on an edge alias.
+ * relevance predicate: a `having()` group filter, a `whereEdge()` match
+ * constraint on an edge alias, or an aggregate's own `where`.
  */
-export type RelevancePredicatePlacement = "having" | "edge_predicate";
+export type RelevancePredicatePlacement =
+  "aggregate_filter" | "edge_predicate" | "having";
 
 const RELEVANCE_PLACEMENT_DESCRIPTIONS: Readonly<
   Record<RelevancePredicatePlacement, string>
 > = {
+  aggregate_filter: "in an aggregate's where",
   having: "in having()",
   edge_predicate: "in a whereEdge() predicate",
 };

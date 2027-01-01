@@ -225,6 +225,11 @@ function extractFromExpression(
           predicateType: `${expr.aggregate.function}_${expr.op}`,
         });
       }
+      if (expr.aggregate.filter !== undefined) {
+        accesses.push(
+          ...extractFromExpression(expr.aggregate.filter, alias, ast),
+        );
+      }
       break;
     }
 
@@ -303,9 +308,14 @@ function extractFromProjectedField(
   ast: QueryAst,
 ): ExtractedAccess[] {
   if (field.source.__type === "aggregate") {
-    // For aggregates, extract the field being aggregated
+    // For aggregates, extract the field being aggregated and its filter's
     const extracted = extractFromFieldRef(field.source.field, "select", ast);
-    return extracted === undefined ? [] : [extracted];
+    return [
+      ...(extracted === undefined ? [] : [extracted]),
+      ...(field.source.filter === undefined ?
+        []
+      : extractFromExpression(field.source.filter, undefined, ast)),
+    ];
   }
   if (field.source.__type === "database_expression") {
     return extractFromDatabaseExpression(field.source, "select", ast);

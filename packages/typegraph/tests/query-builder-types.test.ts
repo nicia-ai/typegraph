@@ -17,12 +17,14 @@ import { z } from "zod";
 import {
   avg,
   count,
+  countDistinct,
   defineEdge,
   defineGraph,
   defineNode,
   type EdgeId,
   expr,
   field,
+  havingGt,
   max,
   min,
   type NodeId,
@@ -45,6 +47,7 @@ import {
   type BatchableQuery,
   type CollectOptions,
   fieldRef,
+  type NodeAccessor,
 } from "../src/query-entry";
 import { buildKindRegistry } from "../src/registry";
 import type { Edge } from "../src/store/types";
@@ -257,6 +260,68 @@ describe("Query Builder Type Safety", () => {
     }
     void query;
   });
+  it("types an aggregate's where by the alias it aggregates", () => {
+    const people = createQueryBuilder<typeof graph>(graph.id, registry)
+      .from("Person", "person")
+      .traverse("worksAt", "employment")
+      .to("Company", "company");
+    const query = people
+      .having(havingGt(count("person", { where: (p) => p.age.gt(30) }), 1))
+      .aggregate({
+        people: count("person", { where: (p) => p.name.eq("Ada") }),
+        names: countDistinct("person", "name", {
+          where: (p) => p.age.isNotNull(),
+        }),
+        totalAge: sum("person", "age", { where: (p) => p.age.gt(30) }),
+        firstName: min("person", "name", { where: (p) => p.kind.eq("Person") }),
+        salary: max("employment", "salary", {
+          where: (edge) => edge.salary.gt(1).and(edge.fromId.isNotNull()),
+        }),
+      });
+    type Row = Awaited<ReturnType<typeof query.execute>>[number];
+    void query;
+    expectTypeOf<Row["people"]>().toEqualTypeOf<number>();
+    expectTypeOf<Row["names"]>().toEqualTypeOf<number>();
+    expectTypeOf<Row["totalAge"]>().toEqualTypeOf<number | undefined>();
+    expectTypeOf<Row["firstName"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<Row["salary"]>().toEqualTypeOf<number | undefined>();
+
+    // Without a query, the callback sees only what every alias has.
+    const ofKind = count("person", { where: (p) => p.kind.eq("Person") });
+    people.aggregate({ ofKind });
+    /* eslint-disable @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- these callbacks are type errors on purpose */
+    // @ts-expect-error - no query says what "person" declares
+    count("person", { where: (p) => p.age.gt(30) });
+
+    type PersonAccessor = NodeAccessor<
+      (typeof graph)["nodes"]["Person"]["type"]
+    >;
+    const adult = (p: PersonAccessor) => p.age.gte(18);
+    people.aggregate({ adults: count("person", { where: adult }) });
+    expect(() =>
+      // @ts-expect-error - a Company has no age
+      people.aggregate({ adults: count("company", { where: adult }) }),
+    ).toThrow(ConfigurationError);
+    expect(() =>
+      people.aggregate({
+        // @ts-expect-error - Person declares no such property
+        n: count("person", { where: (p) => p.missing.isNull() }),
+      }),
+    ).toThrow(ConfigurationError);
+    expect(() =>
+      people.having(
+        // @ts-expect-error - having() refuses unknown properties too
+        havingGt(count("person", { where: (p) => p.missing.isNull() }), 1),
+      ),
+    ).toThrow(ConfigurationError);
+    /* eslint-enable @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access */
+
+    // Explicit type arguments and an optional field keep compiling.
+    count<"person", "age">("person", "age");
+    const maybeField = "age" as "age" | undefined;
+    count("person", maybeField);
+  });
+
   it("infers aggregate scalar values and empty-input nullability", () => {
     const query = createQueryBuilder<typeof graph>(graph.id, registry)
       .from("Person", "person")
