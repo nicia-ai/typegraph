@@ -12,4 +12,4 @@ Add `store.erase(references)`, which hard-deletes nodes and removes their record
 
 - The store must be opened with `history: true`. A graph with Operational Identity enabled is refused with `ERASURE_IDENTITY_UNSUPPORTED`, and an engine that keeps recorded time itself with `UnsupportedBackendCapabilityError`.
 - An erasure makes every recorded anchor and fork point from before it too old for `changesSince()`, `tx.assertUnchangedSince()` and `mergeIncremental()`, whatever it was about. Take new anchors and fork branches again.
-- The call holds the graph's write lock and reads the whole revision journal of the graph, which has no index by entity: about 0.3 to 0.4 seconds with one million entries. Name many nodes in one call.
+- The call holds the graph's write lock and reads the whole revision journal of the graph, which has no index by entity: about 0.3 to 0.5 seconds with one million entries. Name many nodes in one call.

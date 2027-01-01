@@ -3332,9 +3332,9 @@ from an earlier recorded fork point refuse them. Fork branches again, and take n
 that finds nothing takes no revision and leaves the floor as it is.
 
 **What it costs.** The revision journal has no index by entity, so an erasure reads all of the
-graph's journal entries three times while it holds the lock. With one million entries, erasing a small
-node took about 0.3 seconds on PostgreSQL and 0.4 seconds on SQLite, nearly all of it in those
-reads; a node with 10,000 edges took 1.9 and 0.9 seconds. The time grows with the journal. Name many
+graph's journal entries several times while it holds the lock. With one million entries, erasing a
+small node took about 0.3 seconds on PostgreSQL and 0.5 seconds on SQLite, nearly all of it in those
+reads; a node with 10,000 edges took 2.1 and 1.2 seconds. The time grows with the journal. Name many
 nodes in one call instead of calling once per node.
 
 It refuses, before it writes anything:
