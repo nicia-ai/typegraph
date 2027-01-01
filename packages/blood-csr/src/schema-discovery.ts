@@ -1,7 +1,7 @@
 // Schema auto-discovery for columnar numeric edge weights and SQ8 vector columns,
 // plus streaming SQ8 quantization and edge-weight classification helpers.
 
-import type { GraphDef } from "@nicia-ai/typegraph";
+import { ConfigurationError, type GraphDef } from "@nicia-ai/typegraph";
 import { resolveAcceleratorVectorSlots } from "@nicia-ai/typegraph/store";
 
 import {
@@ -25,11 +25,38 @@ export type DiscoveredVectorColumn = Readonly<{
   stride: number;
   defaultMetric: number;
   defaultMetricName: VectorMetricName;
+  /**
+   * Present when multiple node kinds declare the same embedding field with
+   * different metrics; callers must pass an explicit per-query `metric`.
+   */
+  conflictingMetrics?: readonly Readonly<{
+    nodeKind: string;
+    metric: VectorMetricName;
+  }>[];
 }>;
 
+/**
+ * Deterministic Unicode code-point string comparison matching SQLite `BINARY`,
+ * PostgreSQL `C`, TypeGraph's `compareCodePoints`, and Blood's UTF-8
+ * `arena_cmp_ranges` (even for astral plane characters like `"\u{10000}"` vs
+ * `"\uFF00"`).
+ */
 export function compareCodePoints(left: string, right: string): number {
   if (left === right) return 0;
-  return left < right ? -1 : 1;
+  let leftIndex = 0;
+  let rightIndex = 0;
+  while (leftIndex < left.length && rightIndex < right.length) {
+    const leftPoint = left.codePointAt(leftIndex);
+    const rightPoint = right.codePointAt(rightIndex);
+    if (leftPoint === undefined || rightPoint === undefined) break;
+    if (leftPoint !== rightPoint) return leftPoint < rightPoint ? -1 : 1;
+    leftIndex += leftPoint > 0xff_ff ? 2 : 1;
+    rightIndex += rightPoint > 0xff_ff ? 2 : 1;
+  }
+  const leftExhausted = leftIndex >= left.length;
+  const rightExhausted = rightIndex >= right.length;
+  if (leftExhausted && rightExhausted) return 0;
+  return leftExhausted ? -1 : 1;
 }
 
 function vectorStrideFor(dims: number): number {
@@ -161,23 +188,97 @@ export function discoverEdgeWeightProperties(
 /**
  * Discovers the primary SQ8 vector column from TypeGraph's canonical
  * `resolveAcceleratorVectorSlots(graph)` (with optional `vectorField` override).
- * Returns `undefined` for non-vector graphs (zero SQL / memory overhead).
+ * Returns `undefined` for non-vector graphs when `vectorField` is omitted
+ * (zero SQL / memory overhead). Refuses with `ConfigurationError` on unknown
+ * `vectorField`, multiple ambiguous embedding fields without `vectorField`, or
+ * conflicting dimensions across node kinds for the chosen field.
  */
 export function discoverVectorColumn(
   graph: GraphDef,
   vectorField?: string,
 ): DiscoveredVectorColumn | undefined {
   const slots = resolveAcceleratorVectorSlots(graph);
+  const distinctFields = [
+    ...new Set(slots.map((slot) => slot.fieldPath)),
+  ].toSorted((left, right) => compareCodePoints(left, right));
+
+  if (vectorField !== undefined) {
+    const matching = slots.filter((slot) => slot.fieldPath === vectorField);
+    if (matching.length === 0) {
+      throw new ConfigurationError(
+        `Blood CSR vectorField "${vectorField}" does not match any declared embedding() field on graph "${graph.id}".`,
+        {
+          graphId: graph.id,
+          vectorField,
+          availableFields: distinctFields,
+        },
+      );
+    }
+    return buildValidatedVectorColumn(graph.id, vectorField, matching);
+  }
+
   if (slots.length === 0) return undefined;
 
-  const chosenField = vectorField ?? slots[0]?.fieldPath;
+  if (distinctFields.length > 1) {
+    throw new ConfigurationError(
+      `Graph "${graph.id}" declares multiple distinct embedding() fields (${distinctFields.join(", ")}). Specify 'vectorField' on createBloodCsrAccelerator() to choose which embedding column to index.`,
+      {
+        graphId: graph.id,
+        availableFields: distinctFields,
+      },
+    );
+  }
+
+  const chosenField = distinctFields[0];
   if (chosenField === undefined) return undefined;
-
   const matching = slots.filter((slot) => slot.fieldPath === chosenField);
-  if (matching.length === 0) return undefined;
+  return buildValidatedVectorColumn(graph.id, chosenField, matching);
+}
 
+function buildValidatedVectorColumn(
+  graphId: string,
+  field: string,
+  matching: readonly Readonly<{
+    nodeKind: string;
+    fieldPath: string;
+    dimensions: number;
+    metric: VectorMetricName;
+  }>[],
+): DiscoveredVectorColumn {
   const first = matching[0];
-  if (first === undefined) return undefined;
+  if (first === undefined) {
+    throw new ConfigurationError(
+      `Blood CSR vectorField "${field}" has no matching slots on graph "${graphId}".`,
+      { graphId, field },
+    );
+  }
+
+  const distinctDims = new Set(matching.map((slot) => slot.dimensions));
+  if (distinctDims.size > 1) {
+    const conflicts = matching.map(
+      (slot) => `${slot.nodeKind}(${slot.dimensions})`,
+    );
+    throw new ConfigurationError(
+      `Embedding field "${field}" on graph "${graphId}" has conflicting dimensions across node kinds: ${conflicts.join(", ")}.`,
+      {
+        graphId,
+        field,
+        slots: matching.map((slot) => ({
+          nodeKind: slot.nodeKind,
+          dimensions: slot.dimensions,
+        })),
+      },
+    );
+  }
+
+  const distinctMetrics = new Set(matching.map((slot) => slot.metric));
+  const conflictingMetrics =
+    distinctMetrics.size > 1 ?
+      matching.map((slot) => ({
+        nodeKind: slot.nodeKind,
+        metric: slot.metric,
+      }))
+    : undefined;
 
   return {
     field: first.fieldPath,
@@ -185,6 +286,7 @@ export function discoverVectorColumn(
     stride: vectorStrideFor(first.dimensions),
     defaultMetric: metricNameToCode(first.metric),
     defaultMetricName: first.metric,
+    ...(conflictingMetrics === undefined ? {} : { conflictingMetrics }),
   };
 }
 

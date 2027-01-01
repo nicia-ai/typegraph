@@ -203,6 +203,24 @@ test "WASM string dictionary handles cross-kind shared IDs and hash probes" {
     let after_del = dict_lookup_nodes_by_id(g, id_b.view_of())
     assert after_del.len() == 1u64
     assert after_del[0u64] == 5u32
+
+    // Verify u32 byte-length framing in dict_decode_nodes & dict_decode_edges:
+    // header count (4B) + kind (2B) + id_len (4B) + "n2" (2B) = 12 bytes
+    let n_idx: Vec<u32> = [2u32]
+    let decoded_n = dict_decode_nodes(g, n_idx.view_of())
+    assert decoded_n.len() == 12u64
+    let .Some(n_cnt) = read_u32_le(decoded_n.view_of(), 0u64) else { assert false; return }
+    let .Some(n_kind) = read_u16_le(decoded_n.view_of(), 4u64) else { assert false; return }
+    let .Some(n_len) = read_u32_le(decoded_n.view_of(), 6u64) else { assert false; return }
+    assert n_cnt == 1u32
+    assert n_kind == 1u16
+    assert n_len == 2u32
+
+    let e_idx: Vec<u32> = [0u32]
+    let decoded_e = dict_decode_edges(g, e_idx.view_of())
+    assert decoded_e.len() == 12u64
+    let .Some(e_len) = read_u32_le(decoded_e.view_of(), 6u64) else { assert false; return }
+    assert e_len == 2u32
 }
 
 test "SQ8 SIMD128 i8x16.sdot cosine, L2, inner_product accuracy and zero-norm exclusion" {

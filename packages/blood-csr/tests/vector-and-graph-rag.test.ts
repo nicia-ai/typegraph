@@ -16,7 +16,12 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import type { BloodCsrStatusError } from "../src";
-import { STATUS_INVALID_SNAPSHOT, withBloodCsr } from "../src";
+import {
+  createBloodCsrAccelerator,
+  STATUS_INVALID_SNAPSHOT,
+  withBloodCsr,
+} from "../src";
+import { compareCodePoints } from "../src/schema-discovery";
 
 const DIMS = 20; // Deliberately non-multiple of 16 -> stride 32 padding!
 
@@ -678,6 +683,215 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
       );
       expect(dynamicCsr).toEqual(dynamicSql);
       expect(dynamicCsr?.totalWeight).toBe(4);
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("refuses unknown/ambiguous/conflicting vectorField declarations, mismatched per-call field selectors, and >64-kind standalone calls with ConfigurationError", async () => {
+    const { backend } = createLocalSqliteBackend();
+    await backend.bootstrapTables?.();
+
+    try {
+      // 1. Unknown vectorField on createBloodCsrAccelerator
+      const [ragStore] = await createStoreWithSchema(RagGraph, backend);
+      expect(() =>
+        createBloodCsrAccelerator(ragStore, { vectorField: "nonexistent" }),
+      ).toThrow(ConfigurationError);
+
+      // 2. Conflicting dimensions across node kinds for the same embedding field
+      const KindA = defineNode("KindA", {
+        schema: z.object({ vec: embedding(16).optional() }),
+      });
+      const KindB = defineNode("KindB", {
+        schema: z.object({ vec: embedding(32).optional() }),
+      });
+      const related = defineEdge("related", { schema: z.object({}) });
+      const ConflictDimGraph = defineGraph({
+        id: "blood-csr-conflict-dims",
+        nodes: { KindA: { type: KindA }, KindB: { type: KindB } },
+        edges: {
+          related: { type: related, from: [KindA, KindB], to: [KindA, KindB] },
+        },
+      });
+      const conflictDimStore = createStore(ConflictDimGraph, backend);
+      expect(() => createBloodCsrAccelerator(conflictDimStore)).toThrow(
+        /conflicting dimensions.*KindA\(16\).*KindB\(32\)/,
+      );
+
+      // 3. Multiple distinct embedding fields without vectorField override
+      const MultiVecDocument = defineNode("MultiVecDoc", {
+        schema: z.object({
+          titleVec: embedding(16).optional(),
+          bodyVec: embedding(16).optional(),
+        }),
+      });
+      const MultiVecGraph = defineGraph({
+        id: "blood-csr-multi-vec",
+        nodes: { MultiVecDoc: { type: MultiVecDocument } },
+        edges: {
+          related: {
+            type: related,
+            from: [MultiVecDocument],
+            to: [MultiVecDocument],
+          },
+        },
+      });
+      const [multiVecStore] = await createStoreWithSchema(
+        MultiVecGraph,
+        backend,
+      );
+      expect(() => createBloodCsrAccelerator(multiVecStore)).toThrow(
+        ConfigurationError,
+      );
+
+      // Selecting an explicit vectorField works, while mismatched per-call field/vectorField refuses
+      const multiAccel = createBloodCsrAccelerator(multiVecStore, {
+        vectorField: "titleVec",
+      });
+      await multiVecStore.nodes.MultiVecDoc.create(
+        { titleVec: makeBasisVector(16, [[0, 1]]) },
+        { id: "m1" },
+      );
+      const validHits = await multiAccel.vectorSearch({
+        query: makeBasisVector(16, [[0, 1]]),
+        field: "titleVec",
+        k: 5,
+      });
+      expect(validHits.map((hit) => hit.id)).toEqual(["m1"]);
+
+      await expect(
+        multiAccel.vectorSearch({
+          query: makeBasisVector(16, [[0, 1]]),
+          field: "bodyVec",
+          k: 5,
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+
+      await expect(
+        multiAccel.hybridGraphRag({
+          query: makeBasisVector(16, [[0, 1]]),
+          vectorField: "bodyVec",
+          edges: ["related"],
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+
+      // 4. Conflicting metrics across node kinds refuse when per-query metric is omitted,
+      //    and succeed when an explicit per-query metric is provided
+      const CosNode = defineNode("CosNode", {
+        schema: z.object({
+          vec: embedding(16, { metric: "cosine" }).optional(),
+        }),
+      });
+      const L2Node = defineNode("L2Node", {
+        schema: z.object({ vec: embedding(16, { metric: "l2" }).optional() }),
+      });
+      const ConflictMetricGraph = defineGraph({
+        id: "blood-csr-conflict-metrics",
+        nodes: { CosNode: { type: CosNode }, L2Node: { type: L2Node } },
+        edges: {
+          related: {
+            type: related,
+            from: [CosNode, L2Node],
+            to: [CosNode, L2Node],
+          },
+        },
+      });
+      const [conflictMetricStore] = await createStoreWithSchema(
+        ConflictMetricGraph,
+        backend,
+      );
+      await conflictMetricStore.nodes.CosNode.create(
+        { vec: makeBasisVector(16, [[0, 1]]) },
+        { id: "c1" },
+      );
+      const metricAccel = createBloodCsrAccelerator(conflictMetricStore);
+      await expect(
+        metricAccel.vectorSearch({
+          query: makeBasisVector(16, [[0, 1]]),
+          k: 5,
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+      const explicitMetricHits = await metricAccel.vectorSearch({
+        query: makeBasisVector(16, [[0, 1]]),
+        metric: "cosine",
+        k: 5,
+      });
+      expect(explicitMetricHits.map((hit) => hit.id)).toEqual(["c1"]);
+
+      // 5. >64 node kinds refuses standalone vectorSearch, hybridGraphRag, and triangleCount
+      const manyNodeDefs: Record<
+        string,
+        { type: ReturnType<typeof defineNode> }
+      > = {};
+      const firstNode = defineNode("K00", {
+        schema: z.object({ vec: embedding(16).optional() }),
+      });
+      manyNodeDefs["K00"] = { type: firstNode };
+      for (let index = 1; index < 65; index++) {
+        const name = `K${String(index).padStart(2, "0")}`;
+        manyNodeDefs[name] = {
+          type: defineNode(name, { schema: z.object({}) }),
+        };
+      }
+      const BigGraph = defineGraph({
+        id: "blood-csr-65-kinds",
+        nodes: manyNodeDefs,
+        edges: {
+          related: { type: related, from: [firstNode], to: [firstNode] },
+        },
+      });
+      const bigStore = createStore(BigGraph, backend);
+      const bigAccel = createBloodCsrAccelerator(bigStore);
+
+      await expect(
+        bigAccel.vectorSearch({
+          query: makeBasisVector(16, [[0, 1]]),
+          k: 5,
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+      await expect(
+        bigAccel.hybridGraphRag({
+          query: makeBasisVector(16, [[0, 1]]),
+          edges: ["related"],
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+      await expect(
+        bigAccel.triangleCount({ edges: ["related"] }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("orders astral Unicode IDs by true Unicode code-point order matching Blood UTF-8 and SQL BINARY", async () => {
+    // U+FF00 (UTF-8: EF BC 80) < U+10000 (UTF-8: F0 90 80 80),
+    // whereas UTF-16 code units compare 0xFF00 > 0xD800.
+    expect(compareCodePoints("\uFF00", "\u{10000}")).toBe(-1);
+    expect(compareCodePoints("\u{10000}", "\uFF00")).toBe(1);
+    expect(compareCodePoints("\u{10000}", "\u{10000}")).toBe(0);
+
+    const { backend } = createLocalSqliteBackend();
+    await backend.bootstrapTables?.();
+    const Item = defineNode("Item", { schema: z.object({}) });
+    const link = defineEdge("link", { schema: z.object({}) });
+    const AstralGraph = defineGraph({
+      id: "blood-csr-astral-order",
+      nodes: { Item: { type: Item } },
+      edges: { link: { type: link, from: [Item], to: [Item] } },
+    });
+    const baseStore = createStore(AstralGraph, backend);
+    const { store: fastStore } = withBloodCsr(baseStore);
+
+    try {
+      await baseStore.nodes.Item.create({}, { id: "\u{10000}" });
+      await baseStore.nodes.Item.create({}, { id: "\uFF00" });
+
+      // Equal-score PageRank tie-break must order "\uFF00" before "\u{10000}" on both SQL and WASM
+      const sqlPr = await baseStore.algorithms.pageRank({ edges: ["link"] });
+      const csrPr = await fastStore.algorithms.pageRank({ edges: ["link"] });
+      expect(sqlPr.map((row) => row.id)).toEqual(["\uFF00", "\u{10000}"]);
+      expect(csrPr.map((row) => row.id)).toEqual(["\uFF00", "\u{10000}"]);
     } finally {
       await backend.close();
     }

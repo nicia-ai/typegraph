@@ -1577,8 +1577,8 @@ function parseDecodedEntities(
   const results: DecodedEntityRef[] = [];
   for (let index = 0; index < count; index++) {
     const kindBit = view.getUint16(offset, true);
-    const idLength = view.getUint16(offset + 2, true);
-    offset += 4;
+    const idLength = view.getUint32(offset + 2, true);
+    offset += 6;
     const id = utf8Decoder.decode(out.subarray(offset, offset + idLength));
     offset += idLength;
     results.push({ id, kind: kindNames[kindBit] ?? "" });

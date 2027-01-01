@@ -126,6 +126,8 @@ export type CreateBloodCsrAcceleratorOptions = WasmSource &
 export type VectorSearchOptions<G extends GraphDef = GraphDef> = Readonly<{
   query: readonly number[] | Float32Array;
   k: number;
+  /** Optional embedding field name; must match the hydrated vector column when specified. */
+  field?: string | undefined;
   metric?: VectorMetricName | undefined;
   minScore?: number | undefined;
   nodeKinds?: readonly (keyof G["nodes"] & string)[] | undefined;
@@ -144,6 +146,8 @@ export type HybridGraphRagFusionMode = "rrf" | "weighted_sum";
 export type HybridGraphRagOptions<G extends GraphDef = GraphDef> = Readonly<{
   /** Query vector for SIMD128 SQ8 Stage 1 retrieval. */
   query?: readonly number[] | Float32Array | undefined;
+  /** Optional embedding field name; must match the hydrated vector column when specified. */
+  vectorField?: string | undefined;
   /** Optional explicit/lexical seeds fused with vector search hits. */
   seeds?: readonly PersonalizedPageRankSeed<G>[] | undefined;
   /** Vector metric override (defaults to the schema-declared metric). */
@@ -604,6 +608,73 @@ function batchDecodeEdges(
     map.set(slot, { id: entry?.id ?? "", kind: entry?.kind ?? "" });
   }
   return map;
+}
+
+function assertWithinBitmaskCapacity(
+  sync: SemanticCsrSyncManager,
+  operation: string,
+): void {
+  if (!sync.exceedsBitmaskCapacity) return;
+  throw new ConfigurationError(
+    `Blood CSR ${operation} supports at most 64 node kinds and 64 edge kinds (graph has ${sync.nodeKindNames.length} node kinds and ${sync.edgeKindNames.length} edge kinds).`,
+    {
+      operation,
+      nodeKindCount: sync.nodeKindNames.length,
+      edgeKindCount: sync.edgeKindNames.length,
+      maxBitmaskKinds: 64,
+    },
+  );
+}
+
+function resolveHydratedVectorColumn(
+  sync: SemanticCsrSyncManager,
+  requestedField: string | undefined,
+  requestedMetric: VectorMetricName | undefined,
+  operation: string,
+): Readonly<{
+  vecCol: NonNullable<SemanticCsrSyncManager["vectorColumn"]>;
+  metricCode: number;
+}> {
+  const vecCol = sync.vectorColumn;
+  if (vecCol === undefined) {
+    throw new ConfigurationError(
+      `${operation} requires a node embedding field declared via embedding() or configured via vectorField.`,
+      requestedField === undefined ?
+        { operation }
+      : { operation, requestedField },
+    );
+  }
+  if (requestedField !== undefined && requestedField !== vecCol.field) {
+    throw new ConfigurationError(
+      `${operation} requested vector field "${requestedField}", but Blood CSR is hydrated with vector column "${vecCol.field}".`,
+      {
+        operation,
+        requestedField,
+        hydratedField: vecCol.field,
+      },
+    );
+  }
+  if (
+    requestedMetric === undefined &&
+    vecCol.conflictingMetrics !== undefined
+  ) {
+    const conflicts = vecCol.conflictingMetrics.map(
+      (entry) => `${entry.nodeKind}(${entry.metric})`,
+    );
+    throw new ConfigurationError(
+      `${operation} cannot infer a default metric because embedding field "${vecCol.field}" declares conflicting metrics across node kinds (${conflicts.join(", ")}). Pass an explicit 'metric' option.`,
+      {
+        operation,
+        field: vecCol.field,
+        conflictingMetrics: vecCol.conflictingMetrics,
+      },
+    );
+  }
+  const metricCode =
+    requestedMetric === undefined ?
+      vecCol.defaultMetric
+    : metricNameToCode(requestedMetric);
+  return { vecCol, metricCode };
 }
 
 function toFloat32Query(
@@ -1458,6 +1529,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
     },
 
     async vectorSearch(options_) {
+      assertWithinBitmaskCapacity(sync, "vectorSearch");
       const ctx = createAcceleratorContext(store);
       assertValidNodeKinds(ctx, options_.nodeKinds);
       assertPositiveSafeInt(options_.k, "vectorSearch", "k");
@@ -1473,21 +1545,17 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
 
       const outcome = await runWithCircuitBreaker(ctx, false, () => {
         const { engine, handle } = requireEngineAndHandle();
-        const vecCol = sync.vectorColumn;
-        if (vecCol === undefined) {
-          throw new ConfigurationError(
-            "vectorSearch requires a node embedding field declared via embedding() or configured via vectorField.",
-          );
-        }
+        const { vecCol, metricCode } = resolveHydratedVectorColumn(
+          sync,
+          options_.field,
+          options_.metric,
+          "vectorSearch",
+        );
         const queryF32 = toFloat32Query(
           options_.query,
           vecCol.dims,
           "vectorSearch",
         );
-        const metricCode =
-          options_.metric === undefined ?
-            vecCol.defaultMetric
-          : metricNameToCode(options_.metric);
         const resolvedNodeKinds = resolveSemanticNodeKinds(
           ctx,
           options_.nodeKinds,
@@ -1516,6 +1584,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
     },
 
     async hybridGraphRag(options_) {
+      assertWithinBitmaskCapacity(sync, "hybridGraphRag");
       const ctx = createAcceleratorContext(store);
       assertValidEdgeKinds(ctx, options_.edges);
       assertValidNodeKinds(ctx, options_.nodeKinds);
@@ -1612,23 +1681,26 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
         let vectorColIndex = INVALID_U32;
         let metricCode = 0;
 
-        if (options_.query !== undefined) {
-          const vecCol = sync.vectorColumn;
-          if (vecCol === undefined) {
-            throw new ConfigurationError(
-              "hybridGraphRag with 'query' requires a node embedding field declared via embedding() or configured via vectorField.",
+        if (
+          options_.query !== undefined ||
+          options_.vectorField !== undefined
+        ) {
+          const { vecCol, metricCode: resolvedMetricCode } =
+            resolveHydratedVectorColumn(
+              sync,
+              options_.vectorField,
+              options_.metric,
+              "hybridGraphRag",
             );
+          if (options_.query !== undefined) {
+            queryF32 = toFloat32Query(
+              options_.query,
+              vecCol.dims,
+              "hybridGraphRag",
+            );
+            vectorColIndex = 0;
+            metricCode = resolvedMetricCode;
           }
-          queryF32 = toFloat32Query(
-            options_.query,
-            vecCol.dims,
-            "hybridGraphRag",
-          );
-          vectorColIndex = 0;
-          metricCode =
-            options_.metric === undefined ?
-              vecCol.defaultMetric
-            : metricNameToCode(options_.metric);
         }
 
         const explicitSeeds = new Uint32Array(normalizedSeeds.length);
@@ -1815,6 +1887,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
     },
 
     async triangleCount(options_ = {}) {
+      assertWithinBitmaskCapacity(sync, "triangleCount");
       const ctx = createAcceleratorContext(store);
       const outcome = await runWithCircuitBreaker(ctx, false, () => {
         const { engine, handle } = requireEngineAndHandle();

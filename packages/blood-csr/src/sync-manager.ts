@@ -475,6 +475,10 @@ export class SemanticCsrSyncManager {
     this.#weightColumnNames = info.weightColumnNames;
     this.#weightColumnToIndex = buildIndexMap(this.#weightColumnNames);
     const loadedVec = info.vectorColumns[0];
+    const previousConflictingMetrics =
+      loadedVec !== undefined && this.#vectorColumn?.field === loadedVec.field ?
+        this.#vectorColumn.conflictingMetrics
+      : undefined;
     this.#vectorColumn =
       loadedVec === undefined ? undefined : (
         {
@@ -483,6 +487,9 @@ export class SemanticCsrSyncManager {
           stride: loadedVec.stride,
           defaultMetric: loadedVec.defaultMetric,
           defaultMetricName: metricCodeToName(loadedVec.defaultMetric),
+          ...(previousConflictingMetrics === undefined ?
+            {}
+          : { conflictingMetrics: previousConflictingMetrics }),
         }
       );
     this.#lastFingerprint = undefined;

@@ -308,7 +308,7 @@ pub fn dict_lookup_edge(g: SemanticCsr, kind: u16, id_bytes: [u8]) -> u32 {
 }
 
 // Batch-decodes vertex indices into compact binary:
-// count: u32, then per vertex: kind: u16, id_len: u16, id_utf8 bytes
+// count: u32, then per vertex: kind: u16, id_len: u32, id_utf8 bytes
 pub fn dict_decode_nodes(g: SemanticCsr, indices: [u32]) -> Vec<u8> {
     let buf = std.bytes.Bytes.with_capacity(4u64 + indices.len() * 24u64)
     buf.push_u32_le(indices.len().to_u32())
@@ -321,20 +321,20 @@ pub fn dict_decode_nodes(g: SemanticCsr, indices: [u32]) -> Vec<u8> {
             let off = g.node_id_offs[u_idx].to_u64()
             let len = g.node_id_lens[u_idx].to_u64()
             buf.push_u16_le(kind)
-            buf.push_u16_le(len.to_u16())
+            buf.push_u32_le(len.to_u32())
             if off + len <= arena.len() {
                 buf.push_bytes(arena[off..(off + len)])
             }
         } else {
             buf.push_u16_le(0u16)
-            buf.push_u16_le(0u16)
+            buf.push_u32_le(0u32)
         }
     }
     std.bytes.Bytes.into_vec(move buf)
 }
 
 // Batch-decodes edge slots into compact binary:
-// count: u32, then per edge: kind: u16, id_len: u16, id_utf8 bytes
+// count: u32, then per edge: kind: u16, id_len: u32, id_utf8 bytes
 pub fn dict_decode_edges(g: SemanticCsr, slots: [u32]) -> Vec<u8> {
     let buf = std.bytes.Bytes.with_capacity(4u64 + slots.len() * 24u64)
     buf.push_u32_le(slots.len().to_u32())
@@ -347,13 +347,13 @@ pub fn dict_decode_edges(g: SemanticCsr, slots: [u32]) -> Vec<u8> {
             let off = g.edge_id_offs[e_idx].to_u64()
             let len = g.edge_id_lens[e_idx].to_u64()
             buf.push_u16_le(kind)
-            buf.push_u16_le(len.to_u16())
+            buf.push_u32_le(len.to_u32())
             if off + len <= arena.len() {
                 buf.push_bytes(arena[off..(off + len)])
             }
         } else {
             buf.push_u16_le(0u16)
-            buf.push_u16_le(0u16)
+            buf.push_u32_le(0u32)
         }
     }
     std.bytes.Bytes.into_vec(move buf)
