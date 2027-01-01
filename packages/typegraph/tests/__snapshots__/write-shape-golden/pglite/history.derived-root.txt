@@ -1314,10 +1314,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2)), current_setting('transaction_isolation') AS transaction_isolation
     ["typegraph:recorded-graph-write","<graph1>"]
-sql SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $1
-    ["<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
+sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin, ( SELECT (SELECT "erasure_floor" FROM "typegraph_recorded_clock" WHERE graph_id = $1) FROM (SELECT CAST(NULL AS TEXT) AS "erasure_floor") AS without_erasure_floor ) AS history_erasure_floor FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $2 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $3
+    ["<graph1>","<graph1>","<graph1>"]
 sql SELECT scope_index, kind, id FROM ( SELECT CAST($1 AS INTEGER) AS scope_index, kind, id FROM ( SELECT kind, id FROM ( SELECT DISTINCT kind, id FROM "typegraph_recorded_nodes" WHERE graph_id = $2 AND kind = $3 AND id = $4 AND ( recorded_from > $5 OR (recorded_to > $6 AND recorded_to <> $7) ) ) AS region_changed_keys ORDER BY "kind" COLLATE "C", "id" COLLATE "C" LIMIT $8 ) AS region_reported_keys ) AS read_set_changed_keys ORDER BY scope_index, "kind" COLLATE "C", "id" COLLATE "C"
     [0,"<graph1>","Item","item-a",1,1,9007199254740991,101]
 sql SELECT scope_index, kind, id FROM ( SELECT CAST($1 AS INTEGER) AS scope_index, kind, id FROM ( SELECT kind, id FROM ( SELECT DISTINCT kind, id FROM "typegraph_recorded_edges" WHERE graph_id = $2 AND from_kind = $3 AND from_id = $4 AND kind = $5 AND ( recorded_from > $6 OR (recorded_to > $7 AND recorded_to <> $8) ) ) AS region_changed_keys ORDER BY "kind" COLLATE "C", "id" COLLATE "C" LIMIT $9 ) AS region_reported_keys ) AS read_set_changed_keys ORDER BY scope_index, "kind" COLLATE "C", "id" COLLATE "C"
@@ -1332,10 +1330,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2)), current_setting('transaction_isolation') AS transaction_isolation
     ["typegraph:recorded-graph-write","<graph1>"]
-sql SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $1
-    ["<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
+sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin, ( SELECT (SELECT "erasure_floor" FROM "typegraph_recorded_clock" WHERE graph_id = $1) FROM (SELECT CAST(NULL AS TEXT) AS "erasure_floor") AS without_erasure_floor ) AS history_erasure_floor FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $2 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $3
+    ["<graph1>","<graph1>","<graph1>"]
 sql SELECT COUNT(DISTINCT rev) AS evidenced FROM ( SELECT recorded_from AS rev FROM "typegraph_recorded_nodes" WHERE graph_id = $1 AND recorded_from > $2 AND recorded_from <= $3 UNION ALL SELECT recorded_to AS rev FROM "typegraph_recorded_nodes" WHERE graph_id = $4 AND recorded_to <> $5 AND recorded_to > $6 AND recorded_to <= $7 UNION ALL SELECT recorded_from AS rev FROM "typegraph_recorded_edges" WHERE graph_id = $8 AND recorded_from > $9 AND recorded_from <= $10 UNION ALL SELECT recorded_to AS rev FROM "typegraph_recorded_edges" WHERE graph_id = $11 AND recorded_to <> $12 AND recorded_to > $13 AND recorded_to <= $14 UNION ALL SELECT recorded_from AS rev FROM "typegraph_recorded_identity_assertions" WHERE graph_id = $15 AND recorded_from > $16 AND recorded_from <= $17 UNION ALL SELECT recorded_to AS rev FROM "typegraph_recorded_identity_assertions" WHERE graph_id = $18 AND recorded_to <> $19 AND recorded_to > $20 AND recorded_to <= $21 ) AS lineage_evidenced_revisions
     ["<graph1>",1,2,"<graph1>",9007199254740991,1,2,"<graph1>",1,2,"<graph1>",9007199254740991,1,2,"<graph1>",1,2,"<graph1>",9007199254740991,1,2]
 sql SELECT scope_index, kind, id FROM ( SELECT CAST($1 AS INTEGER) AS scope_index, kind, id FROM ( SELECT kind, id FROM ( SELECT DISTINCT kind, id FROM "typegraph_recorded_nodes" WHERE graph_id = $2 AND kind = $3 AND id = $4 AND ( recorded_from > $5 OR (recorded_to > $6 AND recorded_to <> $7) ) ) AS region_changed_keys ORDER BY "kind" COLLATE "C", "id" COLLATE "C" LIMIT $8 ) AS region_reported_keys ) AS read_set_changed_keys ORDER BY scope_index, "kind" COLLATE "C", "id" COLLATE "C"
@@ -1404,14 +1400,12 @@ sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, 
     ["<graph1>","<graph1>"]
 sql SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $1
     ["<graph1>"]
-sql SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $1
-    ["<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql SELECT DISTINCT kind, id FROM "typegraph_recorded_nodes" WHERE graph_id = $1 AND ( recorded_from > $2 OR (recorded_to > $3 AND recorded_to <> $4) ) ORDER BY kind, id
-    ["<graph1>",1,1,9007199254740991]
-sql SELECT DISTINCT kind, id FROM "typegraph_recorded_edges" WHERE graph_id = $1 AND ( recorded_from > $2 OR (recorded_to > $3 AND recorded_to <> $4) ) ORDER BY kind, id
-    ["<graph1>",1,1,9007199254740991]
+sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin, ( SELECT (SELECT "erasure_floor" FROM "typegraph_recorded_clock" WHERE graph_id = $1) FROM (SELECT CAST(NULL AS TEXT) AS "erasure_floor") AS without_erasure_floor ) AS history_erasure_floor FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $2 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $3
+    ["<graph1>","<graph1>","<graph1>"]
+sql SELECT history.history_origin, history.history_erasure_floor, changed_keys.kind, changed_keys.id FROM ( SELECT (SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $1) AS history_origin, ( SELECT (SELECT "erasure_floor" FROM "typegraph_recorded_clock" WHERE graph_id = $2) FROM (SELECT CAST(NULL AS TEXT) AS "erasure_floor") AS without_erasure_floor ) AS history_erasure_floor ) AS history LEFT JOIN ( SELECT DISTINCT kind, id FROM "typegraph_recorded_nodes" WHERE graph_id = $3 AND ( recorded_from > $4 OR (recorded_to > $5 AND recorded_to <> $6) ) ) AS changed_keys ON 1 = 1 ORDER BY changed_keys.kind, changed_keys.id
+    ["<graph1>","<graph1>","<graph1>",1,1,9007199254740991]
+sql SELECT history.history_origin, history.history_erasure_floor, changed_keys.kind, changed_keys.id FROM ( SELECT (SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $1) AS history_origin, ( SELECT (SELECT "erasure_floor" FROM "typegraph_recorded_clock" WHERE graph_id = $2) FROM (SELECT CAST(NULL AS TEXT) AS "erasure_floor") AS without_erasure_floor ) AS history_erasure_floor ) AS history LEFT JOIN ( SELECT DISTINCT kind, id FROM "typegraph_recorded_edges" WHERE graph_id = $3 AND ( recorded_from > $4 OR (recorded_to > $5 AND recorded_to <> $6) ) ) AS changed_keys ON 1 = 1 ORDER BY changed_keys.kind, changed_keys.id
+    ["<graph1>","<graph1>","<graph1>",1,1,9007199254740991]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3)
     ["<graph1>","Item","item-branched"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2)
