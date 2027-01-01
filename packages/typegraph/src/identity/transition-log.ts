@@ -40,7 +40,11 @@ import {
 import { readGraphAllocationOwner } from "../store/allocation-owner";
 import { type OperationEntry } from "../store/operation-scope";
 import { assertRecordedAnchorOrigin } from "../store/recorded-anchor-origin";
-import { readNextRecordedRevision } from "../store/recorded-capture";
+import {
+  decodeErasureFloor,
+  readNextRecordedRevision,
+  recordedErasureFloorValue,
+} from "../store/recorded-capture";
 import { storeRuntime } from "../store/runtime-port";
 import { type Store } from "../store/store";
 import { chunk } from "../utils/array";
@@ -330,13 +334,14 @@ export const IDENTITY_TRANSITION_COLUMNS: SqlFragment = sql.raw(
 /**
  * Where a statement against the transition-log relations runs: the capture
  * flush that records notes, a read (`transitionsOf`, `replay`, archival
- * export), a prune, or an archival restore.
+ * export), a prune, an archival restore, or an erasure.
  */
 export type IdentityTransitionLogSurface =
   | "capture-flush"
   | "transition-read"
   | "transition-prune"
-  | "transition-restore";
+  | "transition-restore"
+  | "erase";
 
 /**
  * THE detection seam for a database that lacks the transition-log relations
@@ -931,8 +936,8 @@ export type IdentityTransitionCut = Readonly<{
 }>;
 
 /**
- * What a graph's transition log no longer holds, as two separate facts on
- * two separate axes:
+ * What a graph's transition log no longer holds, as separate facts on two
+ * separate axes:
  *
  * - `pruned`: this graph's own retention watermark, which
  *   `pruneIdentityTransitions` advances. Its revision is on this graph's
@@ -942,13 +947,31 @@ export type IdentityTransitionCut = Readonly<{
  *   reached among restored rows above this graph's clock. Its revision is on
  *   the raw revision numbers restored rows keep, which is the SOURCE graph's
  *   axis, never this one's.
+ * - `erased`: the graph's erasure floor, the revision of the latest
+ *   `store.erase()`. Entries up to and including that revision may be missing.
+ *   It is on this graph's recorded axis.
  *
- * Either is `undefined` when nothing on its axis was cut.
+ * Each is `undefined` when nothing was cut that way.
  */
 export type IdentityTransitionRetention = Readonly<{
   pruned?: IdentityTransitionCut | undefined;
   restoredPruned?: IdentityTransitionCut | undefined;
+  erased?: Readonly<{ revision: number; recordedAt: string }> | undefined;
 }>;
+
+/**
+ * THE cut an erasure makes in the transition log. An erasure removes entries
+ * of its own revision too, those of the detaches it made, so the first
+ * revision the log holds whole is the one after it.
+ */
+export function erasedTransitionCut(
+  retention: IdentityTransitionRetention,
+): IdentityTransitionCut | undefined {
+  const { erased } = retention;
+  return erased === undefined ? undefined : (
+      { revision: erased.revision + 1, recordedAt: erased.recordedAt }
+    );
+}
 
 /** Which of {@link IdentityTransitionRetention}'s two cuts a write advances. */
 type IdentityTransitionCutAxis = "pruned" | "restored-pruned";
@@ -971,6 +994,7 @@ type RawRetentionRow = Readonly<{
   pruned_before_recorded_at: unknown;
   restored_pruned_before_revision: unknown;
   restored_pruned_before_recorded_at: unknown;
+  erasure_floor: unknown;
 }>;
 
 /**
@@ -1003,7 +1027,11 @@ function decodeIdentityTransitionCut(
   };
 }
 
-/** Reads a graph's {@link IdentityTransitionRetention}; both cuts `undefined` when nothing has been cut. */
+/**
+ * Reads a graph's {@link IdentityTransitionRetention}, every cut in one
+ * snapshot. The single row carries the erasure floor when the graph has no
+ * retention row.
+ */
 export async function readIdentityTransitionRetention(
   target: IdentityTarget,
   schema: SqlSchema,
@@ -1016,10 +1044,14 @@ export async function readIdentityTransitionRetention(
     surface,
     target.execute<RawRetentionRow>(
       asCompiledReadRowsSql(sql`
-        SELECT pruned_before_revision, pruned_before_recorded_at,
-               restored_pruned_before_revision, restored_pruned_before_recorded_at
-        FROM ${schema.identityTransitionRetentionTable}
-        WHERE graph_id = ${graphId}
+        SELECT retention.pruned_before_revision,
+               retention.pruned_before_recorded_at,
+               retention.restored_pruned_before_revision,
+               retention.restored_pruned_before_recorded_at,
+               mark.erasure_floor
+        FROM (SELECT ${recordedErasureFloorValue(schema, graphId)} AS erasure_floor) AS mark
+        LEFT JOIN ${schema.identityTransitionRetentionTable} AS retention
+          ON retention.graph_id = ${graphId}
       `),
     ),
   );
@@ -1036,11 +1068,12 @@ export async function readIdentityTransitionRetention(
       row.restored_pruned_before_recorded_at,
       "restored-pruned",
     ),
+    erased: decodeErasureFloor(row.erasure_floor, graphId),
   };
 }
 
 /**
- * The cut an archival export carries: the higher of the two. On the graph
+ * The cut an archival export carries: the highest of them. On the graph
  * the archive is restored into, every row it carries is a restored row read
  * by its raw revision, native and restored alike, so "rows below this raw
  * revision may be missing" is the one claim that stays true of the whole
@@ -1050,9 +1083,9 @@ export function archivalRetentionCut(
   retention: IdentityTransitionRetention,
 ): IdentityTransitionCut | undefined {
   const { pruned, restoredPruned } = retention;
-  if (pruned === undefined || restoredPruned === undefined)
-    return pruned ?? restoredPruned;
-  return restoredPruned.revision > pruned.revision ? restoredPruned : pruned;
+  return [pruned, restoredPruned, erasedTransitionCut(retention)]
+    .filter((cut) => cut !== undefined)
+    .toSorted((left, right) => right.revision - left.revision)[0];
 }
 
 /**
@@ -1101,6 +1134,48 @@ export async function advanceIdentityTransitionCut(
         WHERE COALESCE(${table}.${revisionColumn}, 0) < excluded.${revisionColumn}
       `,
     ),
+  );
+}
+
+/** What {@link cutErasedRestoredTransitions} needs of an entry an erasure removed. */
+export type ErasedTransition = Readonly<{
+  recorded_revision: unknown;
+  recorded_at: unknown;
+  restored_at: unknown;
+}>;
+
+export const ERASED_TRANSITION_COLUMNS: SqlFragment = sql.raw(
+  "recorded_revision, recorded_at, restored_at",
+);
+
+/**
+ * Records that an erasure removed restored entries. They keep the revision
+ * their source graph minted, which can lie above this graph's erasure floor,
+ * so the floor alone would leave their absence unreported.
+ */
+export async function cutErasedRestoredTransitions(
+  target: IdentityTarget,
+  schema: SqlSchema,
+  graphId: string,
+  removed: readonly ErasedTransition[],
+): Promise<void> {
+  const cuts = removed
+    .filter((row) => row.restored_at !== null && row.restored_at !== undefined)
+    .map((row) => ({
+      revision: toRevisionNumber(row.recorded_revision) + 1,
+      recordedAt: toCanonicalIdentityTimestamp(row.recorded_at),
+    }));
+  const highest = cuts.toSorted(
+    (left, right) => right.revision - left.revision,
+  )[0];
+  if (highest === undefined) return;
+  await advanceIdentityTransitionCut(
+    target,
+    schema,
+    graphId,
+    "restored-pruned",
+    highest,
+    "erase",
   );
 }
 

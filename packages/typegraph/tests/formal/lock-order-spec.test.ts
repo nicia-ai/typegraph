@@ -248,6 +248,11 @@ const MUTANTS: readonly MutantExpectation[] = [
     config: "LockOrderRecordedEdges.cfg",
   },
   {
+    mutant: "erase-identity-before-graph-write",
+    rule: "an erasure takes the identity lock after the graph-write lock",
+    config: "LockOrderProposed.cfg",
+  },
+  {
     mutant: "clear-drain-blocks",
     rule: "clear() takes its table locks NOWAIT",
     config: "LockOrderClear.cfg",

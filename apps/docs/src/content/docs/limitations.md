@@ -1158,13 +1158,13 @@ operation leaves:
   instant before the delete still returns them. The recorded identity assertions and the identity
   transition log entries that name the node also remain. `pruneRecordedInstants()` does not remove
   recorded versions. `pruneIdentityTransitions()` removes the transition log entries but not the
-  recorded versions. `store.erase(references)` removes the recorded versions, also of a node that was
+  recorded versions. `store.erase(references)` removes all of these, also of a node that was
   hard-deleted before, and `store.clear()` removes every row of the graph, recorded history included.
 - **Erase.** `store.erase(references)` leaves no row in the graph's live, uniqueness, fulltext, embedding,
-  recorded and journal tables that holds a named node or an edge it was an endpoint of, apart from
-  the exceptions in [what an erasure does not reach](/schemas-stores#what-an-erasure-does-not-reach).
-  It refuses a store without `history: true`, a graph with Operational Identity enabled, and an
-  engine that keeps recorded time itself.
+  identity, recorded and journal tables that holds a named node, an edge it was an endpoint of or an
+  identity assertion it took part in, apart from the exceptions in
+  [what an erasure does not reach](/schemas-stores#what-an-erasure-does-not-reach).
+  It refuses a store without `history: true` and an engine that keeps recorded time itself.
 - **Soft delete.** `delete()` keeps the node's row, its properties and its unique-key row, and ends
   its identity assertions without removing them; `store.view({ mode: "includeTombstones" })` still
   returns the node. It removes the fulltext and embedding rows.

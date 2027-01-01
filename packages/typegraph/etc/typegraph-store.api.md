@@ -2332,7 +2332,7 @@ export type EntityKey = Readonly<{
 type EqualityOperand<T> = T | FieldRef<T> | ParameterRef;
 
 // @public
-export type ErasedRelation = "nodes" | "edges" | "uniques" | "fulltext" | "recordedNodes" | "recordedEdges" | "revisionChanges";
+export type ErasedRelation = "nodes" | "edges" | "uniques" | "fulltext" | "recordedNodes" | "recordedEdges" | "revisionChanges" | "identityAssertions" | "identityClosure" | "identitySeparation" | "recordedIdentityAssertions" | "identityTransitions";
 
 // @public
 export type ErasureNotReached = Readonly<{
@@ -4021,6 +4021,9 @@ type IdentityHistoryIncompleteReason = Readonly<{
 }> | Readonly<{
     reason: "restored-retention-truncated";
     before: RestoredRecordedInstant;
+}> | Readonly<{
+    reason: "erased";
+    floor: RecordedInstant;
 }> | Readonly<{
     reason: "unattributed-restored";
     count: number;

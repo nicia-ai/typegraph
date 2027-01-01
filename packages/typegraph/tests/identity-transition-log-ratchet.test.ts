@@ -159,6 +159,16 @@ const MODULE_ALLOWLIST: readonly AllowedModule[] = [
       "IDENTITY_TABLE_LOGICAL_NAMES scopes ensureIdentityTables/identityTableDdl's DDL provisioning to include the relation — DDL as data, never executed here and never a membership read.",
   },
   {
+    file: "identity/erasure.ts",
+    reason:
+      "store.erase()'s DELETE of the entries that name an erased node, and the count that proves none is left. Which nodes stay together is decided by detachIdentityForNode, never from these rows.",
+  },
+  {
+    file: "store/erase.ts",
+    reason:
+      "Reports how many entries store.erase() removed, under the relation's key — a row count, not a read.",
+  },
+  {
     file: "identity/schema-transition.ts",
     reason:
       "identityTableNames() resolves the relation's configured physical name into the IdentityTableNames struct handed to the DDL-provisioning ports above — structural wiring, not a read.",
