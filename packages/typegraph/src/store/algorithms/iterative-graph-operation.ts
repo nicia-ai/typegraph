@@ -41,6 +41,7 @@ import {
   type PostgresTemporaryTableUnavailableSqlState,
   postgresTemporaryTableUnavailableSqlState,
 } from "../../utils/sql-errors";
+import { bindsTextUnchanged } from "../../utils/well-formed-text";
 import { runCall } from "../call-runner";
 import {
   enterOperation,
@@ -268,6 +269,13 @@ type VisibleNodeRow = Readonly<{
 
 export const DEFAULT_MAX_BIND_PARAMETERS = 999;
 const RESERVED_TEMPORAL_BIND_PARAMETERS_PER_BRANCH = 12;
+/**
+ * The most UTF-8 bytes of JSON one packed working set may bind. Far below the
+ * 2,000,000 bytes Cloudflare D1 allows a string, and small enough (thousands
+ * of nodes) that one statement's rows stay a modest result.
+ */
+export const PACKED_WORKING_SET_MAX_BYTES = 256 * 1024;
+const PACKED_TEXT_ENCODER = new TextEncoder();
 /** Headroom for the weight expression's path and default-weight binds. */
 const RESERVED_WEIGHT_BIND_PARAMETERS_PER_BRANCH = 4;
 /**
@@ -341,8 +349,10 @@ function resolveWorkingMemory(
  * controls rounds and convergence; this scope supplies a snapshot-consistent,
  * bind-limit-aware SQL working relation for each round.
  *
- * The working relation is emitted as chunked `VALUES` rows rather than a
- * connection-local temporary table. That keeps the primitive portable to
+ * The working relation is emitted inline, as `VALUES` rows or, when they do not
+ * fit one statement's bind parameters, as packed JSON parameters
+ * ({@link compileWorkingSetRelations}), rather than as a connection-local
+ * temporary table. That keeps the primitive portable to
  * backends such as D1 that cannot promise one pinned connection. Transactional
  * backends still run all rounds in one read-only snapshot.
  */
@@ -682,11 +692,12 @@ export async function reduceExpandedWorkingSet<T>(
   reduce: (current: T | undefined, expansion: NodeExpansion) => T | undefined,
 ): Promise<ReadonlyMap<NodeIdentityKey, T>> {
   const reduced = new Map<NodeIdentityKey, T>();
+  const workingSetRelations = compileWorkingSetRelations(operation, workingSet);
   for (const edgeKinds of operation.edgeKindChunks) {
-    for (const chunk of chunkValues(workingSet, operation.maxWorkingSetSize)) {
+    for (const relation of workingSetRelations) {
       const rows = await operation.backend.execute<ExpansionRow>(
         asCompiledReadRowsSql(
-          compileExpansionQuery(operation, chunk, direction, edgeKinds),
+          compileExpansionQuery(operation, relation, direction, edgeKinds),
         ),
       );
       for (const row of rows) {
@@ -805,17 +816,74 @@ function compileDirectionUnion(
   );
 }
 
-function compileExpansionQuery(
+/**
+ * The queries that together produce `workingSet` as `(id, kind)` rows, one per
+ * expansion statement. A working set that fits one statement's bind parameters
+ * is a `VALUES` list. A larger one is packed as JSON, one parameter for
+ * thousands of nodes; its nodes that cannot be packed stay in `VALUES` lists.
+ */
+function compileWorkingSetRelations(
   operation: IterativeGraphOperation,
   workingSet: readonly PathNode[],
+): readonly SqlFragment[] {
+  if (workingSet.length === 0) return [];
+  if (workingSet.length <= operation.maxWorkingSetSize)
+    return [compileWorkingSetValues(workingSet)];
+
+  const packedChunks: string[][] = [];
+  const unpackable: PathNode[] = [];
+  let chunkBytes = Infinity;
+  for (const node of workingSet) {
+    const pair = JSON.stringify([node.id, node.kind]);
+    // The pair and the comma or bracket that precedes it.
+    const pairBytes = PACKED_TEXT_ENCODER.encode(pair).byteLength + 1;
+    if (
+      !isPackableText(node.id) ||
+      !isPackableText(node.kind) ||
+      pairBytes >= PACKED_WORKING_SET_MAX_BYTES
+    ) {
+      unpackable.push(node);
+      continue;
+    }
+    // One byte stays free for the closing bracket.
+    if (chunkBytes + pairBytes >= PACKED_WORKING_SET_MAX_BYTES) {
+      packedChunks.push([]);
+      chunkBytes = 0;
+    }
+    packedChunks.at(-1)?.push(pair);
+    chunkBytes += pairBytes;
+  }
+  return [
+    ...packedChunks.map((pairs) =>
+      operation.ctx.dialect.textPairRows(`[${pairs.join(",")}]`),
+    ),
+    ...chunkValues(unpackable, operation.maxWorkingSetSize).map((chunk) =>
+      compileWorkingSetValues(chunk),
+    ),
+  ];
+}
+
+/**
+ * NUL is refused on every dialect: PostgreSQL's `jsonb` cannot hold one, and
+ * while current SQLite reads the JSON escape back, versions before 3.45 end
+ * the string there, which would expand another node's edges or none.
+ */
+function isPackableText(value: string): boolean {
+  return bindsTextUnchanged(value, { textAdmitsNul: false });
+}
+
+function compileWorkingSetValues(workingSet: readonly PathNode[]): SqlFragment {
+  const rows = workingSet.map((node) => sql`(${node.id}, ${node.kind})`);
+  return sql`VALUES ${sql.join(rows, sql`, `)}`;
+}
+
+function compileExpansionQuery(
+  operation: IterativeGraphOperation,
+  workingSetRelation: SqlFragment,
   direction: TraversalDirection,
   edgeKinds: readonly string[],
 ): ReturnType<typeof sql> {
-  const workingValues = sql.join(
-    workingSet.map((node) => sql`(${node.id}, ${node.kind})`),
-    sql`, `,
-  );
-  const workingCte = sql`WITH working_set(node_id, node_kind) AS (VALUES ${workingValues})`;
+  const workingCte = sql`WITH working_set(node_id, node_kind) AS (${workingSetRelation})`;
 
   const expansion = compileDirectionUnion(direction, (fields) =>
     compileDirectionalExpansion(
@@ -1061,7 +1129,7 @@ function compileWeightExpression(
  * Whether the backend can host working-table rounds: a pinned transactional
  * connection, temporary-statement support, and `INSERT … RETURNING` for the
  * folded frontier bookkeeping. Callers without it take the inline
- * chunked-`VALUES` fallback.
+ * fallback.
  */
 export function supportsTemporaryIteration(ctx: AlgorithmContext): boolean {
   return (

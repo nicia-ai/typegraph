@@ -34,6 +34,7 @@ import type {
 } from "../../../src/query/sql-intent";
 import { compareCodePoints } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
+import { createStatementCountingBackend } from "../../statement-counting-backend";
 import { TEMPORAL_ANCHORS } from "../../test-utils";
 import { registerFindCyclesTests } from "./find-cycles";
 import { type IntegrationStore, integrationTestGraph } from "./fixtures";
@@ -555,6 +556,76 @@ export function registerAlgorithmIntegrationTests(
           { kind: "Person", id: early.id, score: 8 },
           { kind: "Person", id: via.id, score: 9 },
         ].toSorted((left, right) => compareCodePoints(left.id, right.id)),
+      );
+    });
+
+    it("expands a frontier beyond the bind budget as one packed parameter", async () => {
+      const store = context.getStore();
+      const source = await store.nodes.Person.create({ name: "Source" });
+      // The same ids under both kinds, with text both JSON and SQL escape.
+      const ids = Array.from(
+        { length: 30 },
+        (_, index) => String.raw`packed-${String(index).padStart(2, "0")}-'"\é🦊`,
+      );
+      const people = await store.nodes.Person.bulkCreate(
+        ids.map((id) => ({ id, props: { name: id } })),
+      );
+      const companies = await store.nodes.Company.bulkCreate(
+        ids.map((id) => ({ id, props: { name: id } })),
+      );
+      await store.edges.knows.bulkCreate(
+        people.map((person, index) => ({
+          from: source,
+          to: person,
+          props: { weight: index },
+        })),
+      );
+      await store.edges.worksAt.bulkCreate(
+        people.map((person, index) => ({
+          from: person,
+          to: requireDefined(companies[index]),
+          props: { role: "member" },
+        })),
+      );
+
+      const statements: string[] = [];
+      const packed = createStore(
+        integrationTestGraph,
+        withoutTemporaryStatements(
+          createStatementCountingBackend(
+            withBindLimit(store.backend, 60),
+            statements,
+          ),
+        ),
+      );
+      const options = { edges: ["knows", "worksAt"], maxHops: 2 } as const;
+      const reachable = await packed.algorithms.reachable(source, options);
+
+      expect(reachable).toHaveLength(61);
+      expect(reachable).toEqual(
+        await store.algorithms.reachable(source, options),
+      );
+      // One for the source and one for its 30 neighbors.
+      expect(
+        statements.filter((statement) => statement.includes("working_set(")),
+      ).toHaveLength(2);
+
+      const weighted = {
+        edges: ["knows", "worksAt"],
+        weightProperty: "weight",
+        defaultWeight: 1,
+        direction: "both",
+      } as const;
+      await expect(
+        packed.algorithms.widestPathScores(source, weighted),
+      ).resolves.toEqual(
+        await store.algorithms.widestPathScores(source, weighted),
+      );
+      const target = requireDefined(companies.at(-1));
+      await expect(
+        packed.algorithms.weightedShortestPath(source, target, weighted),
+      ).resolves.toEqual(
+        await store.algorithms.weightedShortestPath(source, target, weighted),
       );
     });
 

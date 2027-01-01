@@ -41,7 +41,8 @@ store.algorithms.personalizedPageRank({
 Traversal calls use a set-based breadth-first frontier. Each level expands the
 current `(id, kind)` set with a bind-limit-aware SQL query. Transactional
 backends keep the visited set in a temporary working table; backends without a
-pinned transaction use a chunked inline working relation. Each node is admitted
+pinned transaction send the frontier inline, packing one too large for the
+statement's bind parameters into a JSON parameter. Each node is admitted
 only at its minimum depth. Reachability rounds deduplicate edge targets before
 checking target-node visibility and do not compute unused predecessors.
 `shortestPath` and `canReach` search from both endpoints, retain predecessors for
@@ -257,7 +258,7 @@ recorded-time views supply their pinned coordinates. Each round propagates impro
 raises `GraphAlgorithmConvergenceError`.
 
 The weight audit and traversal share one transaction snapshot. Backends with interactive transactions can
-use a temporary working table or a chunked inline frontier. A backend without interactive transactions
+use a temporary working table or an inline frontier. A backend without interactive transactions
 raises `UnsupportedBackendCapabilityError` before reading the graph. PostgreSQL must report repeatable-read
 or serializable isolation on the actual transaction.
 

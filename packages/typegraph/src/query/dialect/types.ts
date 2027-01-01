@@ -969,6 +969,14 @@ type BuiltinDialectMembers = Readonly<{
     name: SqlFragment,
     body: SqlFragment,
   ) => SqlFragment;
+
+  /**
+   * A query of two text columns, one row per pair, over a JSON array of
+   * `[text, text]` pairs bound as one parameter: the same rows as a `VALUES`
+   * list of the pairs, whatever their number. The caller packs only text JSON
+   * carries unchanged, and bounds the size of `packedPairs`.
+   */
+  textPairRows: (this: void, packedPairs: string) => SqlFragment;
 }>;
 
 /** Bundled dialects must support every operation consumed by the batch compiler. */
