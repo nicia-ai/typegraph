@@ -1358,9 +1358,12 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // entrypoints that render the query builder gain those seven. The root also
   // exports the aggregate functions and gains `AggregateCountField` and
   // `AggregatePropertyField` (+9). `./query` exports every one of them.
+  // `Store.erase()` is declared with `ErasureReport`, `ErasureNotReached` and
+  // `ErasedRelation`, which `./store` exports; every other entrypoint that
+  // renders a Store gains exactly those three names (+3 apiece).
   ".": {
-    count: 1114,
-    sha256: "6a1b2d3f271641eb0c46d0865f33206aec0825d8d2611953460cad840e2547a9",
+    count: 1117,
+    sha256: "644de4ba6e6f4e6449c465b79f32b80db7d1fa2296afe2d56a6682bed5e91db8",
   },
   // `CommonOperationStrategy.buildOwnerClaimKeys` takes
   // `OwnerClaimKeysParams` (the owner release's read for a constraint whose
@@ -1422,8 +1425,8 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // `./postgres/pglite` and `./sqlite/local` 972→975, `./profiler`
   // 968→971, `./provenance` 981→984).
   "./adapters/drizzle/postgres/working-copy": {
-    count: 1031,
-    sha256: "5e825cd8d458a2833c923943156499e57d5503e5b5205c8b19960a7948f0b05e",
+    count: 1034,
+    sha256: "c18abc0ca4926d824985da8fbd305ba80a14a3c84c833ad7feb897488a0d2cb3",
   },
   "./adapters/drizzle/postgres/pglite": {
     count: 292,
@@ -1475,36 +1478,36 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // Exact apply receipts expose TransactionReceipt as a named export here:
   // measured forgotten-export debt drops from 874 to 873, with no new symbols.
   "./graph-merge": {
-    count: 1015,
-    sha256: "b833ac90fa4f5bfaeaa354f47653d8404fb7b4562e8d114daf93fb47b20570a0",
+    count: 1018,
+    sha256: "611d22b647efdd3d7532a2aed1978df637054dc25fc9e09932a88458d2d18066",
   },
   "./identity": {
-    count: 988,
-    sha256: "ff0760844641e7c1d75b6513b6919127cbb72cf184658a0154c3c6574de54ace",
+    count: 991,
+    sha256: "ebf62dbbdca83a9ddd8e66885a38366c78909db7f1e52d6aa405e58f78d1a682",
   },
   "./indexes": {
     count: 33,
     sha256: "339e6eb6c177c4d3c0f5899493b783a882039a4614a3b91571828b39820f0a3a",
   },
   "./interchange": {
-    count: 1010,
-    sha256: "139a732ac9af5d86a254f0feee596905676d23fc743f92280c1137941a7d3118",
+    count: 1013,
+    sha256: "e8b80fd543f48ef25245248de0e92284161174317db36cc9c81be3eb0ba1d370",
   },
   "./maintenance": {
-    count: 1018,
-    sha256: "5e34b8ebda8ad46cb118e354feb582758f309d26b2dba06529ac7151baa2ea78",
+    count: 1021,
+    sha256: "8ed8084878a8ad667874b3b84dd4fe5425621e9431e13da86a4ba7654fb086a9",
   },
   "./postgres/pglite": {
-    count: 1016,
-    sha256: "ce7c75da674e660df4bb4f4aa7e0f0c007944b8177c4e7e5e7013ecd0d544599",
+    count: 1019,
+    sha256: "46211015ef6d8622e648ab678164c974d3c3bdeab782d62ce3628aec4eee10de",
   },
   "./profiler": {
-    count: 1010,
-    sha256: "139a732ac9af5d86a254f0feee596905676d23fc743f92280c1137941a7d3118",
+    count: 1013,
+    sha256: "e8b80fd543f48ef25245248de0e92284161174317db36cc9c81be3eb0ba1d370",
   },
   "./provenance": {
-    count: 1018,
-    sha256: "06774128cd151fad52c802e0f2bde8ff17ca3b5b6c9c1eedeba7976b8b152085",
+    count: 1021,
+    sha256: "98dd1b2eab61bac4ae650d6ebec5eef394afeda39379d9e5cb826422662e2c5d",
   },
   // Declared-alias fragments (#863): `QueryFragment`'s call signature and
   // brand, and `composeFragments`' signature, are typed by private helpers in
@@ -1532,14 +1535,14 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // signature does. +1, only on `./schema` — the sole entrypoint that
   // names `ensureSchema`.
   "./schema": {
-    count: 1015,
-    sha256: "ba311a54dc90079088431eedbe023be591cf214487d2f227df3b3a211a2c0863",
+    count: 1018,
+    sha256: "e826763768a9840e43e53afbc17307c0f012a4298e8d74d965d80239d0534f31",
   },
   // The local interchange loader additionally reaches ImportOptions and
   // ImportOptionsSchema through its public options type.
   "./sqlite/local": {
-    count: 1018,
-    sha256: "36b23652eaa45dc5f012dc79553c616c85d95025a9c90ee507b56b5987595562",
+    count: 1021,
+    sha256: "5064c9b9cd8bbdd5586caac8dc32b4c541af9aec6c47f6c41ca7478b4d31333f",
   },
   "./store": {
     count: 717,

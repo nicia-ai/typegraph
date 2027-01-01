@@ -54,6 +54,7 @@ export {
   executeNodeGetOrCreateByConstraint,
   executeNodeHardDelete,
   executeNodeHardDeleteBatch,
+  executeNodeHardDeleteGroups,
   executeNodeReparent,
   executeNodeReparentBatch,
   executeNodeReplacementBatch,

@@ -2249,6 +2249,8 @@ a retry against the same retired owner cannot repair it.
 | `RECORDED_RETENTION_DELETE_REFUSED` | The deletion count differs from the bounded batch selection; the batch rolls back. |
 | `RECORDED_LOOKUP_HISTORY_PRUNED` | The requested wall time falls within pruned allocation coverage. Use a saved anchor or a time within the retained suffix. |
 | `RECORDED_LOOKUP_HISTORY_NOT_LOGGED` | The requested wall time falls outside known allocation-log coverage. This does not mean the historical graph was empty. |
+| `ERASURE_REQUIRES_HISTORY` | [`store.erase()`](/schemas-stores#storeerasereferences) was called on a store opened without `history: true`. |
+| `ERASURE_IDENTITY_UNSUPPORTED` | `store.erase()` was called on a graph that enables Operational Identity, whose assertions and transition log would keep the erased ids. |
 | `ALLOCATION_OWNER_REQUIRES_TRACKING` | Native owner access or rotation requires the Store option `revisionTracking: true` or TypeGraph-owned `history: true`. |
 | `EXTERNAL_RECORDED_OWNER_REQUIRED` | Public owner capture found no owner for the configured external source. Historical reads without a bound owner instead raise `GraphAllocationMismatchError` with code `GRAPH_ALLOCATION_OWNER_MISMATCH`. |
 | `EXTERNAL_RECORDED_OWNER_INVALID` | An external recorded relation's `owner` option is not a reader function. |

@@ -357,6 +357,28 @@ RecordedNodeDelete ==
      TableLock("nodes", RowShare), TableLock("edges", RowExclusive),
      TableLock("nodes", RowExclusive), RecordedClock("g2"),
      TableLock("recorded_nodes", RowExclusive) >>
+(* Store.erase: a hard delete of both nodes in a graph that records        *)
+(* history, then the commit's history rows, then the DELETEs of what the   *)
+(* history tables still hold. All of those come under the clock's lock.    *)
+(* Every row lock comes before the clock: a writer that holds no graph     *)
+(* lock can hold a row and wait for the clock.                             *)
+RecordedErase ==
+  LET graphWrite == << GraphWrite("g1") >>
+      clock == << RecordedClock("g1") >>
+      rows == << TableLock("nodes", RowShare) >> \o NodeRows(Ascending, ForUpdate)
+      cascade == << TableLock("edges", RowExclusive) >>
+                   \o DeletedEdgeRows("connected-edges-in-scan-order")
+                   \o << RowLock("claims", "c1", ForUpdate),
+                         TableLock("nodes", RowExclusive) >>
+      history == << TableLock("recorded_nodes", RowExclusive),
+                    TableLock("recorded_edges", RowExclusive) >>
+  IN << SchemaShare("g1") >>
+       \o CASE Mutant = "erase-clock-before-its-rows" ->
+                 graphWrite \o clock \o rows \o cascade
+            [] Mutant = "erase-rows-before-graph-write" ->
+                 rows \o graphWrite \o cascade \o clock
+            [] OTHER -> graphWrite \o rows \o cascade \o clock
+       \o history
 (* A store of the same graph that tracks revisions without history takes   *)
 (* the clock without the graph-write lock. Holding the clock, it must not  *)
 (* lock a history table against the writers waiting for it.                *)
@@ -463,7 +485,7 @@ FamilyNames ==
     "EdgeBatchDescending", "EdgeBatchAscending", "EdgeBatchSplit", "RecordedNodeCreate",
     "RecordedAutocommitCreate", "RecordedAutocommitCreateOther",
     "RecordedAutocommitUpdate", "RecordedAutocommitEdgeCreate",
-    "RecordedNodeDelete", "LiveRevisionWrite", "LiveRevisionCreate",
+    "RecordedNodeDelete", "RecordedErase", "LiveRevisionWrite", "LiveRevisionCreate",
     "LiveRevisionUpdate",
     "IdentityEnablement", "ProvenanceClaim",
     "ProvenanceClaimOther", "Clear", "ClaimedNodeBatch", "ClaimedNodeBatchContender",
@@ -499,6 +521,7 @@ Program(family) ==
          RecordedAutocommitNodeWrite("g1", RowLock("nodes", "n1", ForNoKeyUpdate))
     [] family = "RecordedAutocommitEdgeCreate" -> RecordedAutocommitEdgeCreate
     [] family = "RecordedNodeDelete" -> RecordedNodeDelete
+    [] family = "RecordedErase" -> RecordedErase
     [] family = "LiveRevisionWrite" -> LiveRevisionWrite
     [] family = "LiveRevisionCreate" -> LiveRevisionCreate
     [] family = "LiveRevisionUpdate" -> LiveRevisionUpdate
@@ -523,7 +546,7 @@ Program(family) ==
     [] family = "VectorStorageDrop" -> VectorStorageDrop
 
 (* No program is longer than this; TypeOK bounds `next` with it.           *)
-MaxRequests == 9
+MaxRequests == 13
 
 ASSUME \A name \in Families : Len(Program(name)) <= MaxRequests
 

@@ -238,6 +238,16 @@ const MUTANTS: readonly MutantExpectation[] = [
     config: "LockOrderRecordedEdges.cfg",
   },
   {
+    mutant: "erase-clock-before-its-rows",
+    rule: "an erasure locks its rows before the clock",
+    config: "LockOrderRecordedEdges.cfg",
+  },
+  {
+    mutant: "erase-rows-before-graph-write",
+    rule: "an erasure takes the graph-write lock before its rows",
+    config: "LockOrderRecordedEdges.cfg",
+  },
+  {
     mutant: "clear-drain-blocks",
     rule: "clear() takes its table locks NOWAIT",
     config: "LockOrderClear.cfg",

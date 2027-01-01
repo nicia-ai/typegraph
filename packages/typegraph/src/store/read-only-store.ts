@@ -19,6 +19,7 @@ import { readOnlyBackendRefusal } from "../backend/read-only-backend";
 export const STORE_WRITE_METHOD_NAMES = [
   "clear",
   "deprecateKinds",
+  "erase",
   "evolve",
   "materializeIndexes",
   "materializeRemovals",

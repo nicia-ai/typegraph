@@ -421,7 +421,8 @@ origin, schema, and revision anchor, and enumerates only changed keys when
 lineage can prove a complete delta. A missing or incompatible anchor is refused
 before planning, and so is a fork point from before the target's
 [erasure floor](/backend-setup/#base-schema-version-10-the-erasure-floor)
-(`details.reason` is `"recorded-fork-point-erased"`): branch again from the
+(`details.reason` is `"recorded-fork-point-erased"`), because a branch from
+before an erasure can still hold what was erased: branch again from the
 current target. The direct `mergeIncremental()` wrapper accepts the same fork
 point. Keep the durable descriptor with the branch: reopening restores the
 recorded fork point from the sealed origin.

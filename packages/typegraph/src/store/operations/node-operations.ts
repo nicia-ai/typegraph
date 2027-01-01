@@ -9258,36 +9258,68 @@ export async function executeNodeHardDeleteBatch<G extends GraphDef>(
   ids: readonly string[],
   entry: OperationEntry,
 ): Promise<void> {
+  await executeNodeHardDeleteGroups(ctx, [{ kind, ids }], entry);
+}
+
+type NodeDeleteReference = Readonly<{ kind: string; id: string }>;
+
+/** The nodes of one kind that a hard delete names. */
+export type NodeHardDeleteGroup = Readonly<{
+  kind: string;
+  ids: readonly string[];
+}>;
+
+/**
+ * {@link executeNodeHardDeleteBatch} over several kinds: every row of every
+ * group is locked, in the order stated, and every node is judged before the
+ * first write. Groups in code-point order of their kinds keep the order every
+ * other multi-kind write locks rows in.
+ *
+ * `beforeWrites` receives every node the call deletes, the composition parts
+ * it cascades to included, once all of them are judged.
+ */
+export async function executeNodeHardDeleteGroups<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  groups: readonly NodeHardDeleteGroup[],
+  entry: OperationEntry,
+  beforeWrites?: (nodes: readonly NodeDeleteReference[]) => Promise<void>,
+): Promise<void> {
   // Reserve an eligible savepoint unit before the gate read.
   await runFrameWriteCall(ctx, entry, () =>
-    hardDeleteNodeBatch(ctx, kind, ids, entry),
+    hardDeleteNodeGroups(ctx, groups, entry, beforeWrites),
   );
 }
 
-/** {@link executeNodeHardDeleteBatch} once its unit is held. */
-async function hardDeleteNodeBatch<G extends GraphDef>(
+/** {@link executeNodeHardDeleteGroups} once its unit is held. */
+async function hardDeleteNodeGroups<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
-  kind: string,
-  ids: readonly string[],
+  groups: readonly NodeHardDeleteGroup[],
   entry: OperationEntry,
+  beforeWrites:
+    ((nodes: readonly NodeDeleteReference[]) => Promise<void>) | undefined,
 ): Promise<void> {
   const backend = operationEntryBackend(entry);
-  const statedIds = [...new Set(ids)];
   // Gate outside the frame, as single hardDelete gates each id: a batch that
   // names no present node takes no lock and opens no transaction.
-  const gate = await getNodeRowsByIds(
-    backend,
-    ctx.batchPointRead,
-    ctx.graphId,
-    kind,
-    statedIds,
-  );
-  if (gate.size === 0) return;
+  const present: NodeHardDeleteGroup[] = [];
+  for (const { kind, ids } of groups) {
+    const statedIds = [...new Set(ids)];
+    const gate = await getNodeRowsByIds(
+      backend,
+      ctx.batchPointRead,
+      ctx.graphId,
+      kind,
+      statedIds,
+    );
+    if (gate.size > 0) present.push({ kind, ids: statedIds });
+  }
+  const [first] = present;
+  if (first === undefined) return;
 
   const outcome = await runWritePlan(
     nodeWritePlanContext(ctx),
-    nodeWritePlan(
-      nodeDeleteConstraintProbe(ctx, kind),
+    nodeBatchWritePlan(
+      present.map(({ kind }) => nodeDeleteConstraintProbe(ctx, kind)),
       nodeRequiresIdentityLock(ctx),
     ),
     entry,
@@ -9299,45 +9331,80 @@ async function hardDeleteNodeBatch<G extends GraphDef>(
       frame,
       revisionAdvance,
     }): Promise<NodeDeleteBatchOutcome> => {
-      // One delete-lock statement for the whole batch, in id order, before
-      // any connected-edge read — as the soft batch takes it.
-      const lockedRows = await lockNodeRowsById(
-        target,
-        ctx.graphId,
-        kind,
-        statedIds,
-        "delete",
-      );
-      const planned = await planNodeHardDeleteBatch(
-        ctx,
-        kind,
-        statedIds.filter((id) => lockedRows.has(id)),
-        target,
-        lock,
-      );
+      // One delete-lock statement per kind, in id order, before any
+      // connected-edge read — as the soft batch takes it.
+      const locked: NodeHardDeleteGroup[] = [];
+      for (const { kind, ids } of present) {
+        const rows = await lockNodeRowsById(
+          target,
+          ctx.graphId,
+          kind,
+          ids,
+          "delete",
+        );
+        locked.push({ kind, ids: ids.filter((id) => rows.has(id)) });
+      }
+      const effects = noPlannedDeleteEffects();
+      const plannedByKind: Readonly<{
+        kind: string;
+        planned: readonly PlannedNodeHardDelete[];
+      }>[] = [];
+      for (const { kind, ids } of locked) {
+        const planned = await planNodeHardDeleteBatch(
+          ctx,
+          kind,
+          ids,
+          target,
+          lock,
+          effects,
+        );
+        if (planned.length > 0) plannedByKind.push({ kind, planned });
+      }
       // Every refusal is behind us. What is left are writes a caller catching
       // a failure among them inside its own transaction must keep none of.
-      if (planned.length === 0) return { affectedCount: 0, cascadedParts: [] };
+      if (plannedByKind.length === 0)
+        return { affectedCount: 0, cascadedParts: [] };
+      await beforeWrites?.(
+        plannedByKind.flatMap(({ kind, planned }) =>
+          planned.flatMap((item) => [
+            { kind, id: item.id },
+            ...(item.path === "single" ?
+              cascadedPartReferences(item.cascadePlan)
+            : []),
+          ]),
+        ),
+      );
       const cascadedParts = await runBulkHardDeleteWrites(
         ctx,
         frame,
         transactionMode,
         "node.bulkHardDelete",
-        kind,
+        first.kind,
         async () => {
-          const cascaded = await applyPlannedNodeHardDeletes(
-            ctx,
-            session,
-            frame,
-            target,
-            kind,
-            planned,
-          );
+          const cascaded: CompositionCascadedPart[] = [];
+          for (const { kind, planned } of plannedByKind) {
+            cascaded.push(
+              ...(await applyPlannedNodeHardDeletes(
+                ctx,
+                session,
+                frame,
+                target,
+                kind,
+                planned,
+              )),
+            );
+          }
           await revisionAdvance?.();
           return cascaded;
         },
       );
-      return { affectedCount: planned.length, cascadedParts };
+      return {
+        affectedCount: plannedByKind.reduce(
+          (count, { planned }) => count + planned.length,
+          0,
+        ),
+        cascadedParts,
+      };
     },
     {
       advanceRevisionInsideUnit: true,
@@ -9350,7 +9417,8 @@ async function hardDeleteNodeBatch<G extends GraphDef>(
 /**
  * The read half of {@link executeNodeHardDeleteBatch}: judges `ids` (present,
  * distinct, in stated order) without writing, reaching every refusal the
- * per-id loop would reach first.
+ * per-id loop would reach first. `effects` carries what the deletes planned
+ * before this kind leave, and gains this kind's.
  */
 async function planNodeHardDeleteBatch<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
@@ -9358,6 +9426,7 @@ async function planNodeHardDeleteBatch<G extends GraphDef>(
   ids: readonly string[],
   target: WriteTarget,
   lock: GraphWriteLock,
+  effects: PlannedDeleteEffects,
 ): Promise<readonly PlannedNodeHardDelete[]> {
   if (ids.length === 0) return [];
   const isWholeKind = ctx.registry.isCompositionWhole(kind);
@@ -9389,7 +9458,6 @@ async function planNodeHardDeleteBatch<G extends GraphDef>(
     ),
   );
   const onDelete = getNodeRegistration(ctx.graph, kind).onDelete;
-  const effects = noPlannedDeleteEffects();
   // Every plain node is judged against the edges the earlier deletes remove.
   // The policy reads the accumulated set itself, read-only, as it grows: a
   // copy per node would make planning quadratic in the batch.

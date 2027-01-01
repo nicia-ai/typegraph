@@ -7,8 +7,10 @@
  * where they are handed to the backend, and commit writes and erasures there.
  * The graph's state is read from the tables after each commit and the outcome
  * from the public call. The failing controls hide the floor, or the consumer's
- * later reading of it. TypeGraph has no operation that erases yet; the erasure
- * is `tests/erase-recorded-history.ts`, which follows the spec's transaction.
+ * later reading of it. The erasure is `store.erase()`, except in two cases it
+ * does not have: a store without history, and a commit that leaves another
+ * subject's row at the erasing revision. `tests/erase-recorded-history.ts`
+ * follows the spec's transaction there.
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -235,6 +237,14 @@ function admissible(moves: readonly Move[], role: Role): readonly Move[] {
   });
 }
 
+/** Erases the subject, and returns the revision if there was one to erase. */
+async function eraseSubject(store: SpecStore): Promise<number | undefined> {
+  const { floor, subjects } = await store.erase([SUBJECT]);
+  return subjects.found === 0 || floor === undefined ?
+      undefined
+    : recordedInstantRevision(floor);
+}
+
 async function exercise(
   schedule: Schedule,
   tampering: Tampering = "none",
@@ -434,13 +444,16 @@ async function exercise(
       case "erase":
       case "eraseWithOther": {
         const other = name === "eraseWithOther";
-        const revision = await eraseRecordedHistory(writer, backend, SUBJECT, {
-          deletedEdges: [LINK],
-          // The first other node has no edge, so nothing dangles.
-          ...(other ? { alsoDelete: { kind: "Item", id: "other-1" } } : {}),
-        });
-        // The helper takes the lock and reads before it writes, and nothing
-        // it did is visible until it commits.
+        const revision =
+          other || role === "journal" ?
+            await eraseRecordedHistory(writer, backend, SUBJECT, {
+              deletedEdges: [LINK],
+              // The first other node has no edge, so nothing dangles.
+              ...(other ? { alsoDelete: { kind: "Item", id: "other-1" } } : {}),
+            })
+          : await eraseSubject(writer);
+        // Either takes the lock and reads before it writes, and nothing it did
+        // is visible until it commits.
         for (const action of ["EraseLock", "EraseFind"])
           trace.push({ action, state: { ...before } });
         if (revision === undefined) {

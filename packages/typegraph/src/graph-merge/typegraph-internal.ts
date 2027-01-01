@@ -11,6 +11,10 @@ export {
   resolveWriteFencePlan,
 } from "../backend/capabilities/write-fence";
 export {
+  MERGE_PROVENANCE_KIND,
+  provenanceGraphId,
+} from "../backend/copies-outside-graph";
+export {
   isBackendDerivedFrom,
   wrapWithManagedClose,
 } from "../backend/derive-backend";

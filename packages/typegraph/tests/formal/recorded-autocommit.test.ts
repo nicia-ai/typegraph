@@ -87,6 +87,8 @@ const MUTANTS = [
   ["advances-without-its-row", "RevisionsHaveRows"],
   ["commits-part-of-a-batch", "BatchIsWhole"],
   ["keeps-part-of-a-batch", "RowsAreRecorded"],
+  ["erase-skips-the-clock-lock", "AnchorsAreUnique"],
+  ["erase-drops-the-clock", "RowsAreRecorded"],
 ] as const;
 
 describe("RecordedAutocommit", () => {
