@@ -6677,6 +6677,7 @@ type NodeId<N extends AnyNodeType = AnyNodeType> = string & Readonly<{
 // @public
 type NodeIdentifier = string | Readonly<{
     id: string;
+    kind?: string;
 }>;
 
 // @public (undocumented)
