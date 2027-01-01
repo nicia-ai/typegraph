@@ -4,7 +4,7 @@
  * `typegraph_index_materializations`.
  *
  * Reads `IndexDeclaration[]` from `GraphDef.indexes`, generates DDL via
- * `compileIndexDDL`, executes via `backend.executeDdl` (Postgres path
+ * `generateIndexDDL`, executes via `backend.executeDdl` (Postgres path
  * uses `CREATE INDEX CONCURRENTLY`, which cannot run inside a
  * transaction — `executeDdl` runs at the top-level backend, never inside
  * `transaction(...)`), and upserts a status row per index.
@@ -51,7 +51,7 @@ import {
 import { type GraphDef, isKnownKind } from "../core/define-graph";
 import type { IndexEntity } from "../core/types";
 import { ConfigurationError, KindNotFoundError } from "../errors";
-import { compileIndexDDL } from "../indexes/ddl";
+import { generateIndexDDL } from "../indexes/ddl";
 import {
   prepareRelationalIndexNames,
   relationalIndexPhysicalName,
@@ -511,7 +511,7 @@ async function materializeRelationalIndex(
     };
   }
 
-  const ddl = compileIndexDDL(declaration, dialect, {
+  const ddl = generateIndexDDL(declaration, dialect, {
     ...ddlOptions,
     physicalName,
   });
