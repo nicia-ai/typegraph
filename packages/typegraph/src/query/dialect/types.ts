@@ -990,6 +990,17 @@ type BuiltinDialectMembers = Readonly<{
   ) => SqlFragment;
 
   /**
+   * Whether the text in `column` contains one of `values` as a substring,
+   * compared exactly. `values` is one list bound as one parameter (see
+   * {@link DialectAdapter.packListValue}).
+   */
+  textContainsAny: (
+    this: void,
+    column: SqlFragment,
+    values: SqlFragment,
+  ) => SqlFragment;
+
+  /**
    * Extracts the same value as {@link DialectAdapter.jsonExtractDate}, in a
    * form the engine accepts in an index. The declared index and every query
    * that should use it must both be built from this one expression.

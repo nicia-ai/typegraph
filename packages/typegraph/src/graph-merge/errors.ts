@@ -46,6 +46,7 @@ export const MERGE_ERROR_CODES = {
   operation: "GRAPH_MERGE_OPERATION",
   operationRequest: "GRAPH_MERGE_OPERATION_REQUEST",
   operationConflict: "GRAPH_MERGE_OPERATION_CONFLICT",
+  operationRedacted: "GRAPH_MERGE_OPERATION_REDACTED",
   operationUnsupported: "GRAPH_MERGE_OPERATION_UNSUPPORTED",
   operationEvidence: "GRAPH_MERGE_OPERATION_EVIDENCE",
   operationUndelivered: "GRAPH_MERGE_OPERATION_UNDELIVERED",
@@ -800,6 +801,29 @@ export class DurableOperationConflictError extends DurableOperationError {
   constructor(message: string, options: MergeErrorOptions = {}) {
     super(message, options);
     this.name = "DurableOperationConflictError";
+  }
+}
+
+/**
+ * Raised for the key of a Store operation whose payload was removed with
+ * `redactStoreOperation`. The operation did commit, but its outcome can no
+ * longer be replayed or compared, and applying it again would write the removed
+ * data back.
+ */
+export class DurableOperationRedactedError extends DurableOperationError {
+  protected static override readonly errorCategory = "constraint";
+  override readonly code = MERGE_ERROR_CODES.operationRedacted;
+
+  constructor(idempotencyKey: string) {
+    super(
+      "The operation with this caller key committed earlier and its stored payload was redacted. It can be neither replayed nor applied again.",
+      {
+        details: { idempotencyKey },
+        suggestion:
+          "Do not retry this request, and delete stored copies of it.",
+      },
+    );
+    this.name = "DurableOperationRedactedError";
   }
 }
 

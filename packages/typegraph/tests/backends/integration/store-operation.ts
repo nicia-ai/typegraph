@@ -4,8 +4,12 @@ import { z } from "zod";
 import {
   asNodeId,
   createStoreWithSchema,
+  defineEdge,
   defineGraph,
   defineNode,
+  type GraphDef,
+  partOf,
+  type Store,
 } from "../../../src";
 import { sql } from "../../../src/backend";
 import {
@@ -18,15 +22,21 @@ import {
   branch,
   captureStoreOperationTarget,
   getStoreOperation,
+  listStoreOperationsQuoting,
   operateStore,
   planMerge,
+  redactStoreOperation,
   type StoreOperationApply,
+  type StoreOperationLookup,
   type StoreOperationRequest,
   type StoreOperationTarget,
 } from "../../../src/graph-merge";
 import { isErr, unwrap } from "../../../src/graph-merge/result";
 import { storeOperationsTableName } from "../../../src/query/compiler/schema";
-import { asCompiledStatementSql } from "../../../src/query/sql-intent";
+import {
+  asCompiledRowsSql,
+  asCompiledStatementSql,
+} from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
 import { type IntegrationTestContext } from "./test-context";
 
@@ -65,9 +75,294 @@ const applyCreate: StoreOperationApply<typeof graph> = async (tx, mutation) => {
   return { id: node.id };
 };
 
+const Album = defineNode("Album", { schema: z.object({}) });
+const Track = defineNode("Track", { schema: z.object({}) });
+const trackOf = defineEdge("trackOf", { schema: z.object({}) });
+const albumGraph = defineGraph({
+  id: "store_operation_album",
+  nodes: {
+    Album: { type: Album, onDelete: "cascade" },
+    Track: { type: Track, onDelete: "cascade" },
+  },
+  edges: {
+    trackOf: {
+      type: trackOf,
+      from: [Track],
+      to: [Album],
+      cardinality: "one",
+    },
+  },
+  ontology: [partOf(Track, Album, { via: trackOf })],
+});
+
+/** Commits an operation that only stores what it is given. */
+async function storeEvidence(
+  store: Store<typeof graph>,
+  target: StoreOperationTarget,
+  idempotencyKey: string,
+  mutation: JsonValue,
+  metadata: JsonValue = {},
+): Promise<void> {
+  unwrap(
+    await operateStore(
+      store,
+      { target, idempotencyKey, metadata, mutation },
+      () => Promise.resolve({}),
+    ),
+  );
+}
+
 export function registerStoreOperationIntegrationTests(
   context: IntegrationTestContext,
 ): void {
+  /** Every stored operation of the store's graph, column for column. */
+  function storedOperations<G extends GraphDef>(
+    store: Store<G>,
+  ): Promise<readonly Readonly<Record<string, unknown>>[]> {
+    return context.getBackend().execute(
+      asCompiledRowsSql(sql`
+        SELECT * FROM ${sql.identifier(storeOperationsTableName(store.revisionSchema))}
+        WHERE graph_id = ${store.graphId} ORDER BY idempotency_key
+      `),
+    );
+  }
+
+  describe("redacted Store operations", () => {
+    it.each(["history", "revision tracking"] as const)(
+      "keeps only the key, and refuses it before the mutation runs (%s)",
+      async (mode) => {
+        const store: Store<typeof graph> =
+          mode === "history" ?
+            await context.createHistoryStore(graph)
+          : await context.createStore(graph, { revisionTracking: true });
+        const input = request(await captureStoreOperationTarget(store));
+        const lookup = { target: input.target, idempotencyKey: "key" };
+        unwrap(await operateStore(store, input, applyCreate));
+        await storeEvidence(store, input.target, "neighbor", { id: "kept" });
+        const [, neighbor] = await storedOperations(store);
+
+        expect(unwrap(await redactStoreOperation(store, lookup))).toEqual({
+          outcome: "redacted",
+        });
+
+        // The exact row: the earlier release reads it too, and it must refuse
+        // this format rather than take the key for a new one.
+        const redactedRow = {
+          graph_id: graph.id,
+          origin: input.target.owner.origin,
+          scope: input.target.scope,
+          idempotency_key: "key",
+          operation_digest: "redacted",
+          evidence: '{"formatVersion":3,"redacted":true}',
+        };
+        expect(await storedOperations(store)).toEqual([redactedRow, neighbor]);
+
+        let calls = 0;
+        const apply = (): Promise<JsonValue> => {
+          calls += 1;
+          return Promise.resolve({});
+        };
+        const changed = { ...input, mutation: { id: "other", name: "other" } };
+        for (const result of [
+          await operateStore(store, input, apply),
+          await operateStore(store, changed, apply),
+          await getStoreOperation(store, input),
+          await getStoreOperation(store, changed),
+          await getStoreOperation(store, lookup),
+        ])
+          expect(result).toMatchObject({
+            success: false,
+            error: {
+              name: "DurableOperationRedactedError",
+              code: "GRAPH_MERGE_OPERATION_REDACTED",
+              details: { idempotencyKey: "key" },
+            },
+          });
+        expect(calls).toBe(0);
+
+        expect(unwrap(await redactStoreOperation(store, lookup))).toEqual({
+          outcome: "already-redacted",
+        });
+        expect(await storedOperations(store)).toEqual([redactedRow, neighbor]);
+        // The graph itself is not the evidence, and stays.
+        expect(await store.nodes.Item.count()).toBe(1);
+      },
+    );
+
+    it("reports an unknown key as absent and writes nothing", async () => {
+      const store = await context.createHistoryStore(graph);
+      const input = request(await captureStoreOperationTarget(store));
+      await storeEvidence(store, input.target, "neighbor", { id: "created" });
+      const before = await storedOperations(store);
+
+      expect(
+        unwrap(
+          await redactStoreOperation(store, {
+            target: input.target,
+            idempotencyKey: "key",
+          }),
+        ),
+      ).toEqual({ outcome: "absent" });
+
+      expect(await storedOperations(store)).toEqual(before);
+      expect(
+        unwrap(await operateStore(store, input, applyCreate)).outcome,
+      ).toBe("applied");
+    });
+
+    it("refuses a redaction for another graph or storage namespace", async () => {
+      const store = await context.createHistoryStore(graph);
+      const target = await captureStoreOperationTarget(store);
+      await storeEvidence(store, target, "key", {});
+      for (const foreign of [
+        { ...target, graphId: "another" },
+        { ...target, scope: "0".repeat(32) },
+      ])
+        expect(
+          await redactStoreOperation(store, {
+            target: foreign,
+            idempotencyKey: "key",
+          }),
+        ).toMatchObject({
+          success: false,
+          error: { details: { reason: "target-mismatch" } },
+        });
+      expect(
+        unwrap(
+          await getStoreOperation(store, { target, idempotencyKey: "key" }),
+        ),
+      ).toBeDefined();
+    });
+
+    it("finds an id at any depth, as a whole string or key, and nothing else", async () => {
+      const store = await context.createHistoryStore(graph);
+      const target = await captureStoreOperationTarget(store);
+      const odd = String.raw`a"b\c é`;
+      await storeEvidence(store, target, "depth", { a: [{ b: "ann" }] });
+      await storeEvidence(store, target, "key", { patch: { ann: 1 } });
+      await storeEvidence(store, target, "metadata", {}, ["ann"]);
+      await storeEvidence(store, target, "odd", { id: odd });
+      await storeEvidence(store, target, "other", {
+        ids: ["anna", "joann", "Ann", 'say "ann"'],
+        // No jsonb on PostgreSQL holds this one.
+        text: "\u0000",
+      });
+      unwrap(
+        await operateStore(
+          store,
+          { target, idempotencyKey: "result", metadata: {}, mutation: {} },
+          () => Promise.resolve({ id: "ann" }),
+        ),
+      );
+
+      const keysQuoting = async (...ids: string[]) => {
+        const page = unwrap(await listStoreOperationsQuoting(store, { ids }));
+        expect(page.hasMore).toBe(false);
+        return page.operations.map(({ idempotencyKey }) => idempotencyKey);
+      };
+      expect(await keysQuoting("ann")).toEqual([
+        "depth",
+        "key",
+        "metadata",
+        "result",
+      ]);
+      expect(await keysQuoting(odd, "anna")).toEqual(["odd", "other"]);
+      expect(await keysQuoting("an", "nobody")).toEqual([]);
+      expect(await keysQuoting()).toEqual([]);
+    });
+
+    it("finds a composition part that only the receipt names", async () => {
+      const store = await context.createHistoryStore(albumGraph);
+      const target = await captureStoreOperationTarget(store);
+      const album = await store.nodes.Album.create({}, { id: "album" });
+      const track = await store.nodes.Track.create({}, { id: "track" });
+      await store.edges.trackOf.create(track, album, {});
+      unwrap(
+        await operateStore(
+          store,
+          { target, idempotencyKey: "drop", metadata: {}, mutation: {} },
+          async (tx) => {
+            await tx.nodes.Album.delete(album.id);
+            return {};
+          },
+        ),
+      );
+      const quoting = { ids: ["track"] };
+      expect(unwrap(await listStoreOperationsQuoting(store, quoting))).toEqual({
+        operations: [{ target, idempotencyKey: "drop" }],
+        hasMore: false,
+      });
+    });
+
+    it("pages through the operations and leaves redacted ones out", async () => {
+      const store = await context.createHistoryStore(graph);
+      const target = await captureStoreOperationTarget(store);
+      const keys = ["a", "b", "c", "d", "e"];
+      for (const key of keys)
+        await storeEvidence(store, target, key, { id: "ann" });
+
+      const seen: StoreOperationLookup[] = [];
+      for (let more = true; more;) {
+        const page = unwrap(
+          await listStoreOperationsQuoting(store, {
+            ids: ["ann"],
+            limit: 2,
+            after: seen.at(-1),
+          }),
+        );
+        expect(page.operations.length).toBeLessThanOrEqual(2);
+        seen.push(...page.operations);
+        more = page.hasMore && seen.length < 10;
+      }
+      expect(seen).toEqual(
+        keys.map((idempotencyKey) => ({ target, idempotencyKey })),
+      );
+
+      for (const operation of seen)
+        unwrap(await redactStoreOperation(store, operation));
+      expect(
+        unwrap(
+          await listStoreOperationsQuoting(store, { ids: ["ann", "redacted"] }),
+        ),
+      ).toEqual({ operations: [], hasMore: false });
+      for (const options of [
+        { ids: ["ann"], limit: 0 },
+        { ids: ["ann"], limit: 1001 },
+        { ids: [""] },
+      ])
+        expect(await listStoreOperationsQuoting(store, options)).toMatchObject({
+          success: false,
+          error: { name: "DurableOperationRequestError" },
+        });
+    });
+
+    it("reaches evidence of a retired allocation and of an older format", async () => {
+      const store = await context.createHistoryStore(graph);
+      const target = await captureStoreOperationTarget(store);
+      await storeEvidence(store, target, "old", { id: "ann" });
+      await requireDefined(context.getBackend().executeStatement)(
+        asCompiledStatementSql(sql`
+          UPDATE ${sql.identifier(storeOperationsTableName(store.revisionSchema))}
+          SET evidence = ${'{"formatVersion":1,"mutation":"ann"}'} WHERE graph_id = ${store.graphId}
+        `),
+      );
+      await store.rotateAllocationOwner(target.owner);
+
+      const { operations } = unwrap(
+        await listStoreOperationsQuoting(store, { ids: ["ann"] }),
+      );
+      expect(operations).toEqual([{ target, idempotencyKey: "old" }]);
+      expect(
+        unwrap(
+          await redactStoreOperation(store, requireDefined(operations[0])),
+        ),
+      ).toEqual({ outcome: "redacted" });
+      expect(JSON.stringify(await storedOperations(store))).not.toContain(
+        "ann",
+      );
+    });
+  });
+
   describe("durable Store operations", () => {
     it("persists exact evidence and replays canonical requests through a fresh Store", async () => {
       const store = await context.createHistoryStore(graph);

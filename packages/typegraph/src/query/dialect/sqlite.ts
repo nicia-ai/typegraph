@@ -282,6 +282,10 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     return sql`EXISTS (SELECT 1 FROM json_tree(${column}) AS held WHERE held.type = 'text' AND held.atom IN (SELECT value FROM json_each(${values})))`;
   },
 
+  textContainsAny(column, values) {
+    return sql`EXISTS (SELECT 1 FROM json_each(${values}) AS sought WHERE instr(${column}, sought.value) > 0)`;
+  },
+
   analyzeTemporaryTable(): undefined {
     return;
   },

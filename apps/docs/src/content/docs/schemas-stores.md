@@ -3371,7 +3371,7 @@ whole graph, and does not say whether an erased node is in it:
 |---------|------------|
 | `"workingCopy"` | A durable PostgreSQL working copy of this graph, by `allocationId`. |
 | `"unattributedWorkingCopies"` | Working copies whose record does not say which graph they came from. |
-| `"storeOperations"` | Stored requests and results of durable operations. |
+| `"storeOperations"` | Stored requests and results of durable operations. [Redact them](/graph-merge/#removing-personal-data-from-stored-operations) yourself. Redacted ones are still counted. |
 | `"provenanceSidecar"` | Stored contributions of earlier merges. `naming` is how many of them name an erased node or edge, and is `0` when none does. |
 | `"unattributedJournalEntries"` | Revision journal entries of deleted edges that have no recorded version, as in a graph that tracked revisions before it kept history. An entry holds the edge's kind and id, no properties, and nothing says which nodes the edge joined. |
 

@@ -142,8 +142,15 @@ A few limits apply:
 
 ## 4. Stored durable operations
 
-**Stored durable operations:** the report lists them as `"storeOperations"`, with a count for the
-whole graph.
+`operateStore()` keeps each operation's metadata, mutation, result and receipt. The report lists them as
+`"storeOperations"`, with a count for the whole graph that includes redacted ones. Do not delete the rows: a
+retry would apply the operation again and write the data back. Find the ones that quote an erased node with
+`listStoreOperationsQuoting()`, and remove their payload with `redactStoreOperation()`, which keeps the key
+so that a retry is refused. [Removing personal data from stored
+operations](/graph-merge#removing-personal-data-from-stored-operations) has the code and the limits. Search
+for property values too, such as an email address: an ID finds only operations that hold that ID.
+
+Evidence of durable branch operations stays with its branch until you destroy the branch.
 
 ## 5. Values in other places
 
