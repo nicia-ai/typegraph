@@ -1,4 +1,5 @@
 import type {
+  AggregateExpr,
   FieldRef,
   FulltextMatchPredicate,
   HybridFusionOptions,
@@ -124,7 +125,7 @@ function visitPredicateFields(
       return;
     }
     case "aggregate_comparison": {
-      visit(expression.aggregate.field);
+      visitAggregateFields(expression.aggregate, visit);
       return;
     }
     case "exists": {
@@ -135,6 +136,16 @@ function visitPredicateFields(
       return;
     }
   }
+}
+
+/** Visits the field an aggregate reads and those its filter reads. */
+function visitAggregateFields(
+  aggregate: AggregateExpr,
+  visit: (field: FieldRef) => void,
+): void {
+  visit(aggregate.field);
+  if (aggregate.filter !== undefined)
+    visitPredicateFields(aggregate.filter, visit);
 }
 
 export function markPredicateFieldsAsRequired(
@@ -188,7 +199,9 @@ function visitOuterClauseFields(
           { __type: "field_ref", alias: source.field.alias, path: ["id"] },
           "aggregate-id",
         );
-        visit(source.field, "projection");
+        visitAggregateFields(source, (field) => {
+          visit(field, "projection");
+        });
       } else {
         visitExpressionFields(source, (field) => {
           visit(field, "projection");

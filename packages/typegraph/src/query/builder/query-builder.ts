@@ -42,6 +42,7 @@ import {
 import { isInteropProbeKey } from "../../utils/object";
 import {
   type AggregateExpr,
+  type AggregateFunction,
   type FieldRef,
   type GroupBySpec,
   type HybridFusionOptions,
@@ -90,7 +91,10 @@ import {
   type DynamicEdgeType,
   type DynamicNodeType,
 } from "./dynamic";
-import { ExecutableAggregateQuery } from "./executable-aggregate-query";
+import {
+  ExecutableAggregateQuery,
+  type ResolvedAggregateFields,
+} from "./executable-aggregate-query";
 import {
   type DatabaseProjection,
   ExecutableProjectionQuery,
@@ -107,6 +111,14 @@ import {
   isDatabaseExpression,
 } from "./expression-scope";
 import { createExpressionSubqueryHelpers } from "./expression-subqueries";
+import {
+  type AggregateFields,
+  type AggregateFilterScope,
+  type AnyFilteredAggregateExpr,
+  type FilteredAggregateComparison,
+  type FilteredAggregateExpr,
+  resolveAggregateFilter,
+} from "./filtered-aggregate";
 import { registerQueryBuilderInternalContext } from "./internal-context";
 import { getQueryBuilderInternalContext } from "./internal-context";
 import { createMetadataAccessor } from "./metadata-accessor";
@@ -2041,6 +2053,18 @@ export class QueryBuilder<
    * @param fields - Object mapping output names to field refs or aggregate expressions
    */
   aggregate<
+    R extends Record<
+      string,
+      | FieldRef
+      | AggregateExpr
+      | FilteredAggregateExpr<
+          AggregateFunction,
+          FieldRef,
+          Aliases & EdgeAliases
+        >
+    >,
+  >(fields: R): ExecutableAggregateQuery<G, Aliases & EdgeAliases, R>;
+  aggregate<
     const Fields extends Readonly<
       Record<
         string,
@@ -2058,13 +2082,7 @@ export class QueryBuilder<
     Fields,
     QueryExpressionContext<G, Aliases, EdgeAliases, CoordinateState>
   >;
-  aggregate<R extends Record<string, FieldRef | AggregateExpr>>(
-    fields: R,
-  ): ExecutableAggregateQuery<G, Aliases & EdgeAliases, R>;
-  aggregate<
-    R extends Record<string, FieldRef | AggregateExpr>,
-    Fields extends DatabaseProjection,
-  >(
+  aggregate<R extends AggregateFields, Fields extends DatabaseProjection>(
     fields:
       | R
       | ((
@@ -2086,75 +2104,107 @@ export class QueryBuilder<
     assertAggregateKeys(Object.keys(fields));
 
     const resolvedFields = Object.fromEntries(
-      Object.entries(fields).map(([outputName, source]) => {
-        const fieldRef = source.__type === "aggregate" ? source.field : source;
+      Object.entries(fields).map(([outputName, source]) => [
+        outputName,
+        source.__type === "filtered_aggregate" ?
+          this.#resolveFilteredAggregate(source)
+        : source.__type === "aggregate" ? this.#resolveAggregate(source)
+        : this.#resolveAggregateField(source),
+      ]),
+    ) as ResolvedAggregateFields<R>;
 
-        if (
-          fieldRef.path.length !== 1 ||
-          fieldRef.path[0] !== "props" ||
-          fieldRef.jsonPointer === undefined
-        ) {
-          return [outputName, source];
-        }
-
-        const segments = parseJsonPointer(fieldRef.jsonPointer);
-        if (segments.length === 0) {
-          return [outputName, source];
-        }
-
-        const nodeKindNames = this.#getKindNamesForAlias(fieldRef.alias);
-        const edgeKindNames = this.#getEdgeKindNamesForAlias(fieldRef.alias);
-        const typeInfo = resolveAggregateFieldTypeInfo(
-          this.#config.schemaIntrospector,
-          nodeKindNames,
-          edgeKindNames,
-          segments,
-        );
-
-        if (!typeInfo) {
-          if (source.__type === "aggregate") validateAggregateOperand(source);
-          return [outputName, source];
-        }
-
-        if (source.__type === "aggregate") {
-          validateAggregateOperand(source, typeInfo.valueType);
-        }
-
-        const resolvedField = {
-          ...fieldRef,
-          valueType: typeInfo.valueType,
-          elementType: typeInfo.elementType,
-        } satisfies FieldRef;
-
-        return source.__type === "aggregate" ?
-            [outputName, { ...source, field: resolvedField }]
-          : [outputName, resolvedField];
-      }),
-    ) as R;
-
-    const projection: ProjectedField[] = Object.entries(resolvedFields).map(
-      ([outputName, source]) => {
-        const sourceAlias =
-          source.__type === "aggregate" ? source.field.alias : source.alias;
-        const edgeTraversal = this.#state.traversals.find(
-          (traversal) => traversal.edgeAlias === sourceAlias,
-        );
-        return edgeTraversal === undefined ?
-            { outputName, source }
-          : {
-              outputName,
-              source,
-              cteAlias: aliasCteName(edgeTraversal.nodeAlias),
-            };
-      },
-    );
+    const projection = Object.entries<FieldRef | AggregateExpr>(
+      resolvedFields,
+    ).map(([outputName, source]): ProjectedField => {
+      const sourceAlias =
+        source.__type === "aggregate" ? source.field.alias : source.alias;
+      const edgeTraversal = this.#state.traversals.find(
+        (traversal) => traversal.edgeAlias === sourceAlias,
+      );
+      return edgeTraversal === undefined ?
+          { outputName, source }
+        : {
+            outputName,
+            source,
+            cteAlias: aliasCteName(edgeTraversal.nodeAlias),
+          };
+    });
 
     const newState: QueryBuilderState = {
       ...this.#state,
       projection,
     };
 
-    return new ExecutableAggregateQuery(this.#config, newState, resolvedFields);
+    return new ExecutableAggregateQuery<G, Aliases & EdgeAliases, R>(
+      this.#config,
+      newState,
+      resolvedFields,
+    );
+  }
+
+  /** Types an aggregate() property by its alias's schema. */
+  #resolveAggregateField(fieldRef: FieldRef): FieldRef {
+    if (
+      fieldRef.path.length !== 1 ||
+      fieldRef.path[0] !== "props" ||
+      fieldRef.jsonPointer === undefined
+    )
+      return fieldRef;
+
+    const segments = parseJsonPointer(fieldRef.jsonPointer);
+    if (segments.length === 0) return fieldRef;
+
+    const typeInfo = resolveAggregateFieldTypeInfo(
+      this.#config.schemaIntrospector,
+      this.#getKindNamesForAlias(fieldRef.alias),
+      this.#getEdgeKindNamesForAlias(fieldRef.alias),
+      segments,
+    );
+    if (typeInfo === undefined) return fieldRef;
+    return {
+      ...fieldRef,
+      valueType: typeInfo.valueType,
+      elementType: typeInfo.elementType,
+    };
+  }
+
+  /** Types an aggregate's operand and checks the function can take it. */
+  #resolveAggregate(aggregate: AggregateExpr): AggregateExpr {
+    const field = this.#resolveAggregateField(aggregate.field);
+    validateAggregateOperand(aggregate, field.valueType);
+    return { ...aggregate, field };
+  }
+
+  /** Runs a filtered aggregate's callback against this query's alias. */
+  #resolveFilteredAggregate(filtered: AnyFilteredAggregateExpr): AggregateExpr {
+    return {
+      ...this.#resolveAggregate(filtered.aggregate),
+      filter: resolveAggregateFilter(
+        filtered,
+        this.#aggregateFilterScope(filtered.aggregate.field.alias),
+        this.#config.schemaIntrospector,
+      ),
+    };
+  }
+
+  #aggregateFilterScope(alias: string): AggregateFilterScope | undefined {
+    const nodeKindNames = this.#getKindNamesForAlias(alias);
+    if (nodeKindNames !== undefined)
+      return {
+        accessor: this.#createNodeAccessor(alias),
+        dynamic: this.#state.dynamicNodeAliases.has(alias),
+        entity: "node",
+        kindNames: nodeKindNames,
+      };
+    const edgeKindNames = this.#getEdgeKindNamesForAlias(alias);
+    return edgeKindNames === undefined ? undefined : (
+        {
+          accessor: this.#createEdgeAccessor(alias),
+          dynamic: this.#state.dynamicEdgeAliases.has(alias),
+          entity: "edge",
+          kindNames: edgeKindNames,
+        }
+      );
   }
 
   /**
@@ -2365,6 +2415,7 @@ export class QueryBuilder<
   having(
     predicateOrBuild:
       | PredicateExpression
+      | FilteredAggregateComparison<Aliases & EdgeAliases>
       | ((
           context: QueryExpressionContext<
             G,
@@ -2380,6 +2431,13 @@ export class QueryBuilder<
     const predicate =
       typeof predicateOrBuild === "function" ?
         this.#expressionPredicate(predicateOrBuild(this.#expressionContext()))
+      : predicateOrBuild.__type === "filtered_aggregate_comparison" ?
+        {
+          __type: "aggregate_comparison" as const,
+          op: predicateOrBuild.op,
+          aggregate: this.#resolveFilteredAggregate(predicateOrBuild.aggregate),
+          value: predicateOrBuild.value,
+        }
       : predicateOrBuild;
     refuseMisplacedRelevancePredicate(predicate, "having");
     return new QueryBuilder(this.#config, {

@@ -120,6 +120,26 @@ describe("countEdges vs count(target) semantics", () => {
     expect(requireDefined(edgeCount[0]).totalKnows).toBe(2);
   });
 
+  it("a filtered count leaves countEdges beside it unchanged", async () => {
+    await seedAliceWithExpiredEveFriend();
+
+    const rows = await store
+      .query()
+      .from("Person", "p")
+      .whereNode("p", (person) => person.id.eq("alice"))
+      .optionalTraverse("knows", "e", { expand: "none" })
+      .to("Person", "friend")
+      .groupByNode("p")
+      .aggregate({
+        totalEdges: countEdges("e"),
+        bobs: count("friend", { where: (f) => f.name.eq("Bob") }),
+        eves: count("friend", { where: (f) => f.name.eq("Eve") }),
+      })
+      .execute();
+    // The edge to expired Eve still counts as an edge, and Eve as no friend.
+    expect(rows).toEqual([{ totalEdges: 2, bobs: 1, eves: 0 }]);
+  });
+
   it("mixes count(target) and countEdges in a single aggregate", async () => {
     await seedAliceWithExpiredEveFriend();
 

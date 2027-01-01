@@ -34,6 +34,14 @@ export function aliasCountColumnName(alias: string, distinct: boolean): string {
   return aliasColumnName(alias, distinct ? "count_distinct" : "count");
 }
 
+/**
+ * The count fast path's column for the `index`th count with a filter of its
+ * own. In the reserved namespace, so it cannot meet an alias's columns.
+ */
+export function filteredCountColumnName(index: number): string {
+  return `__tg_filtered_count_${index}`;
+}
+
 /** The physical node-table alias a late-materialized query re-joins: `lm_<alias>`. */
 export function lateMaterializedPhysicalAlias(alias: string): string {
   return `lm_${alias}`;

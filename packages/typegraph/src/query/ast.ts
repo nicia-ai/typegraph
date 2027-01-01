@@ -590,6 +590,8 @@ export type AggregateExpr<
   __type: "aggregate";
   function: Function;
   field: Field;
+  /** Aggregates only the rows this predicate on the field's alias holds for. */
+  filter?: PredicateExpression;
 }>;
 
 /**
