@@ -857,7 +857,7 @@ const scheduleOf = (
  */
 const KNOWN_NONCONFORMANCE: Readonly<Record<string, Schedule>> = {};
 
-describe("HistoryErasure conformance", () => {
+describe("HistoryErasure conformance", { timeout: CHECK_TIMEOUT_MS }, () => {
   it.each(ROLES)("lets a %s work when nothing was erased", async (role) => {
     const schedule = scheduleOf(role, ["link", "put", "other"], [], 2);
     const run = await exercise(schedule);
