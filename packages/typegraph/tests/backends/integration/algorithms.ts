@@ -565,7 +565,8 @@ export function registerAlgorithmIntegrationTests(
       // The same ids under both kinds, with text both JSON and SQL escape.
       const ids = Array.from(
         { length: 30 },
-        (_, index) => String.raw`packed-${String(index).padStart(2, "0")}-'"\é🦊`,
+        (_, index) =>
+          String.raw`packed-${String(index).padStart(2, "0")}-'"\é🦊`,
       );
       const people = await store.nodes.Person.bulkCreate(
         ids.map((id) => ({ id, props: { name: id } })),
