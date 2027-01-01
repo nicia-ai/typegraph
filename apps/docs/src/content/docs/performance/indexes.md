@@ -291,6 +291,87 @@ If you manage the schema with drizzle-kit, generate a migration, which should re
 with the new expression. Check it before you run it: a plain `CREATE INDEX` blocks writes to the table
 while it builds.
 
+## Long text in B-tree indexes on PostgreSQL
+
+All node kinds share one table, and all edge kinds share another. A B-tree index on a text property
+therefore covers the rows of **every** kind, not only the kind that declares it. PostgreSQL limits how
+long an indexed value can be, so an index on `Tag.body` also refuses a long `Article.body`:
+
+```ts
+const tagBody = defineNodeIndex(Tag, { fields: ["body"] });
+
+// Article declares no index, but this throws IndexRowTooLargeError:
+await store.nodes.Article.create({ body: longText });
+```
+
+PostgreSQL compresses a long value before it checks the limit, so the length that fails depends on the
+text. In local measurements, ordinary English prose was accepted at 4,000 characters and refused from
+about 5,000, and random text was refused from about 2,700. Very repetitive text was accepted at 60,000.
+Treat these as rough sizes, not as limits to rely on.
+
+The same applies to edge indexes and to `coveringFields`. Number, boolean and date keys are always short.
+SQLite has no such limit.
+
+### If the long text belongs to another kind
+
+Limit the index to the kind that declares it:
+
+```ts
+const tagBody = defineNodeIndex(Tag, {
+  fields: ["body"],
+  where: (w) => w.kind.eq("Tag"),
+});
+```
+
+With this index, a 40,000-character `Article.body` was accepted, and an equality query on `Tag` still
+used the index. The limit is not the default because it has costs:
+
+- A query on a supertype that expands to several kinds cannot use the index. It returns the same rows,
+  but it needs another way to find them.
+- PostgreSQL does not use the statistics it collects for a partial index, so its row estimates for the
+  indexed property can be worse, and so can the plans of larger queries.
+- A `unique` index with `scope: "graph"` or `"none"` compares only the rows of its own kind.
+
+Leave an index unlimited if no other kind stores long text under the same property name.
+
+### If the long text belongs to the declaring kind
+
+No B-tree index can hold the value, so limiting the index does not help. Replace it with one that fits
+your queries:
+
+- [Full-text search](/fulltext-search) with `searchable()`, to search for words.
+- [`method: "trigram"`](#trigram-indexes-substring-and-case-insensitive-matching--postgresql-only), for
+  substring matches. It accepted a text of a million characters. It does not serve equality or `orderBy()`.
+- For equality, store a hash of the text in a short property and index that.
+
+### Changing an index that already exists
+
+Adding `where` does not change the generated name of the index, and TypeGraph never drops an index by
+itself. Until you drop the old index, writes keep failing and `store.materializeIndexes()` reports it as
+`failed` with "already materialized with a different signature". To replace it:
+
+1. Add `where` to the declaration and deploy it.
+2. Drop the old index, outside a transaction. Queries that used it are slow until step 3 is done:
+
+   ```sql
+   DROP INDEX CONCURRENTLY "idx_tg_node_tag_body_…";
+   ```
+
+3. Call `store.materializeIndexes()`. It builds the limited index without blocking writes.
+
+To avoid the slow period, give the limited index an explicit `name`. `materializeIndexes()` then builds it
+beside the old one, and you drop the old one afterwards.
+
+If rows with long text exist before you first build an unlimited index, `materializeIndexes()` reports it
+as `failed` with the same `IndexRowTooLargeError`. No index is in use then, so add `where` and call it
+again. There is nothing to drop.
+
+### What the error tells you
+
+[`IndexRowTooLargeError`](/errors#indexrowtoolargeerror) names the index, the kind that declares it, the
+property, and what to change. For values over about 8 kB, PostgreSQL does not say which index refused
+them. The error then lists the declared indexes that may have.
+
 ## Partial Indexes (WHERE)
 
 Use `where` to create partial indexes with a small, typed predicate DSL.
