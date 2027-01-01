@@ -694,13 +694,11 @@ export function registerDateSerializerIntegrationTests(
       });
     });
 
-    it("getOrCreateByEndpoints under a rewriting .overwrite() matches one instant and stores another", async () => {
-      // The create leg matches on the props it parsed and hands that parse's
-      // output to the edge create, which parses it again: a schema whose
-      // `.overwrite()` moves the date on every parse stores a date the match
-      // never compared, so the same request repeated creates another edge.
-      // Main behaves the same way: the re-parse of values a write already
-      // parsed is the deferred update-validation design's to remove.
+    it("getOrCreateByEndpoints under a rewriting .overwrite() stores the instant it matches", async () => {
+      // The create leg matches on the props it parsed and hands the edge
+      // create what the caller stated, so a schema whose `.overwrite()` moves
+      // the date on every parse moves it once, and a repeated request finds
+      // the edge.
       const shiftedCites = defineEdge("shiftedCites", {
         schema: z.object({
           at: z.date().overwrite((date) => new Date(date.getTime() + DAY_MS)),
@@ -738,17 +736,9 @@ export function registerDateSerializerIntegrationTests(
       const second = await request();
       const edges = await store.edges.shiftedCites.find();
       expect(first.action).toBe("created");
-      expectObservation({
-        lane: { dialect: store.backend.dialect },
-        observed: { second: second.action, edges: edges.length },
-        correct: { second: "found", edges: 1 },
-        defects: [
-          {
-            label: "endpoint match re-parses a rewriting overwrite",
-            on: {},
-            today: { second: "created", edges: 2 },
-          },
-        ],
+      expect({ second: second.action, edges: edges.length }).toEqual({
+        second: "found",
+        edges: 1,
       });
     });
 

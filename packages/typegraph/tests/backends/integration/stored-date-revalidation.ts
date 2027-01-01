@@ -185,7 +185,7 @@ export function registerStoredDateRevalidationIntegrationTests(
       const stored = document.stampedAt;
       await expect(
         store.nodes.StampedDoc.update(document.id, { title: "a2" }),
-      ).rejects.toThrow(/expected date, received string/u);
+      ).rejects.toThrow(/does not keep the stored value of "stampedAt"/u);
       const read = await store.nodes.StampedDoc.getById(document.id);
       expect(read?.title).toBe("a");
       expect(read?.stampedAt).toBe(stored);

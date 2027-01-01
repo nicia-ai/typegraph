@@ -84,29 +84,67 @@ const Product = defineNode("Product", {
 
 #### Transforms must be idempotent
 
-TypeGraph stores a schema's parsed output, and an `update()` parses the
-merged stored properties through the schema again. A `.transform()` therefore
-runs again on every update, on the value it produced last time. A transform
-is safe when its output is valid input that parses to itself, as `slug` above
-is: slugging an already-slugged value changes nothing.
+TypeGraph stores a schema's parsed output. A write that updates a stored row
+merges what you state over the stored properties and parses the whole row
+through the schema again, so object-level refinements see the complete row.
+What that parse returns is what is validated, stored and used for uniqueness
+claims.
 
-Two kinds of transform are not safe:
+A `.transform()` therefore runs again on a value it already produced. It is
+safe when its output is valid input that parses to itself, as `slug` above is:
+slugging an already-slugged value changes nothing.
 
-- **One that is not idempotent is applied again.** With
-  `z.string().transform((v) => v + "!")`, a create stores `"x!"`, and an
-  `update()` that does not touch the field stores `"x!!"`.
-- **One that changes the type makes every later update throw.** With
-  `z.string().transform((v) => v.length)`, a create stores a number, and the
-  next `update()` is refused with a `ValidationError`, even one that does not
-  touch the field, because the stored number is not a string.
+When it is not, an update that does not state the property is refused with a
+`ValidationError`, and nothing is written. The issue names the property and
+carries the code
+[`STORED_PROPERTY_NOT_PRESERVED`](/errors#stored_property_not_preserved):
 
-This holds for node and edge properties, and for every write that updates a
-stored row: an edge `update()` that only states `validTo`, and a `reparent`
+- **The transform would change the stored value.** With
+  `z.string().transform((v) => v + "!")`, a create of `"x"` stores `"x!"`, which
+  would become `"x!!"`.
+- **The schema refuses the stored value.** With
+  `z.string().transform((v) => v.length)`, a create stores a number, which is
+  not a string.
+
+To update such a row, state the property in the same update as you would in a
+create:
+
+```typescript
+await store.nodes.Doc.update(id, { title: "b" });            // refused: names `name`
+await store.nodes.Doc.update(id, { title: "b", name: "x" }); // stores "x!"
+```
+
+Values are compared as they are stored, so a property whose stored form does
+not change is never refused: a date, a coercion, or an object returned with its
+keys in another order. A property the row does not hold may still be filled by
+a `.default()`. A stored key the schema no longer declares is dropped, as the
+schema drops it.
+
+**Derived properties follow the same rule.** If an object-level `.overwrite()`
+computes `slug` from `title`, an update that changes `title` must state `slug`
+too. What you state is the schema's input, so the schema still decides the
+stored slug. Declare the derived property `.optional()` and state it as
+`undefined` to have it computed again:
+
+```typescript
+await store.nodes.Post.update(id, { title: "New title", slug: undefined });
+```
+
+This holds for node and edge properties, and for every write that keeps part of
+a stored row: an edge `update()` that only states `validTo`, and a `reparent`
 that ends a `oneActive` incumbent's window, re-parse the stored properties too.
-Keep a value that must change type in its input form and derive the other form
-when you read it. Planning a [graph merge](/graph-merge) from staged
-operations already refuses a schema whose output does not survive a second
-parse.
+`reparent` has no place to state the incumbent edge's properties: end that edge
+first with an edge `update()` that states them and `validTo`. `updateWhere()` and
+`compareAndSet()` need the whole resulting row to parse to itself, including
+what they state, so they cannot write a property with such a transform at all;
+use `update()` for those nodes. A [graph merge](/graph-merge) is refused when
+the target's schema would rewrite a value a branch stored.
+
+An import is different where it creates a row: it parses the document as input,
+so importing exported rows applies such a transform again. A merge branch made
+by the default clone strategy is filled by an import. Under
+`onConflict: "update"`, a row is refused when the import would rewrite a value
+the row already holds.
 
 #### Date properties
 
@@ -128,10 +166,9 @@ nothing but a `Date` — a `z.date()`, possibly inside `.optional()`,
 writes. A date under a union, a record, a tuple, a `.transform()`, or an
 `.overwrite()` on the date itself or on an object or array holding it, is
 parsed as stored. An `.overwrite()` on a wrapper around the date
-(`z.date().optional().overwrite(…)`) runs on the revived `Date`, so one that
-changes its input changes the stored date on every update of another property,
-and on an import or merge of the row; this is a known limitation of
-re-validating the whole row. A value you pass
+(`z.date().optional().overwrite(…)`) runs on the revived `Date`, so an update of
+another property is refused if it would change the stored date, and an import
+that creates the row stores the changed date. A value you pass
 yourself is never converted: state a date property as a `Date`.
 The `getOrCreate…` forms parse the properties you state as a create first, so a
 property you omit that declares a `.default()` or `.catch()` takes that value
