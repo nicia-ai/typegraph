@@ -3333,8 +3333,9 @@ one only through an erased node come apart, and a separation that only an erased
 Recorded history no longer holds the link either, so the same nodes are apart in every earlier read.
 A log entry goes when it is about the class of an erased node, cites a removed assertion, or quotes
 the node's id anywhere in its `decision`. A quoted id has no kind, so an entry whose decision uses
-the same text for something else goes too. Assertions that were kept while identity was disabled are
-removed as well. Replay reports the gap: see [Completeness](/identity/#completeness).
+the same text for something else goes too. Such a quote alone does not make a node known: when nothing
+else in the graph names the node, the report does not count it as `found` and the entry stays.
+Assertions that were kept while identity was disabled are removed as well. Replay reports the gap: see [Completeness](/identity/#completeness).
 
 **What it invalidates.** The call raises the graph's erasure floor to its own instant, for the whole
 graph. Recorded anchors from before it still read, but without the erased entities and without an
