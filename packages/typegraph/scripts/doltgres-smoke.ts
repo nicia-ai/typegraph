@@ -1,409 +1,26 @@
 // Doltgres spike smoke test — run: pnpm smoke:doltgres
-// Requires a Doltgres on localhost:4132. Either works:
-//   docker run -d -p 4132:5432 -e POSTGRES_PASSWORD=password dolthub/doltgresql:1.5.2   (latest release)
-//   a build of doltgresql main                                                           (see below)
-// Not wired into CI: it needs that server, and the spike is exploratory.
-// DOLTGRES_PORT overrides the port, so several builds can be measured side by side.
+// Needs a clean DoltgreSQL 1.6.1 or later on localhost:4132 (DOLTGRES_PORT overrides the port):
+//   docker run -d -p 4132:5432 -e POSTGRES_PASSWORD=password dolthub/doltgresql:1.6.1
+// Not wired into CI: it needs that server, and the spike is exploratory. The steps share
+// one database, so use a fresh one per run.
 //
-// RE-MEASURED 2026-11-20 on TypeGraph main 3e927804 against 1.5.2 (still the latest
-// release), doltgresql main 6a1a6ddc, and two open PRs: #3921 (aliased insert) at
-// a2e82068 and #3915 (row-level locking) at c9be7f74.
-//   - 1.5.2 64 passed, 0 failed, 2 skipped; main with the commit-time expectation the same.
-//   - `ANALYZE` options are fixed on main (#3920, closes doltgresql#3918), so that pin is
-//     `fixed-unreleased` again: it passes on both and names which it saw. With it,
-//     `materializeIndexes()` refreshes statistics without the warning.
-//   - #3921 (approved, unmerged; closes doltgresql#3917) accepts `INSERT INTO t AS alias`:
-//     63 / 1 / 2 there, the one failure being the alias pin turning red. Measured with a
-//     typed probe beside a materialized `props` expression index: `bulkUpsertById`
-//     updating an existing node and inserting a new one, then resurrecting a deleted one,
-//     returns and stores the right props and versions. That is the statement #3789 would
-//     have corrupted, so with 1.5.2 and #3921 the bulk upsert path is sound.
-//   - #3915 gained a `dolt_row_level_locking` variable, on by default. Default: 60 / 4 / 2,
-//     unchanged from 42cf7ebd, under either expectation. The snapshot is still
-//     transaction-scoped: the lock-count-insert repro leaves two rows under FOR UPDATE and
-//     under the one-argument advisory lock, also with `BEGIN ISOLATION LEVEL READ COMMITTED`;
-//     the maintainer said READ COMMITTED is a follow-up. The endpoint race is SOUND there
-//     (no dangling edge, bob deleted) but fails because the edge writer now blocks at its
-//     statement and the two writers never rendezvous. With `dolt_row_level_locking = 0`,
-//     FOR UPDATE is accepted and does not block, so a lock-based declaration would
-//     construct unfenced; the advisory lock still excludes. Two-argument advisory lock and
-//     LOCK TABLE are still missing.
+// Measured 2027-01-01 on TypeGraph 0.78.0 against DoltgreSQL 1.6.1.
 //
-// RE-MEASURED 2026-11-19 on TypeGraph main 3e4979b5 against 1.5.2 (released 2026-11-18),
-// doltgresql main ff035fd1 and the open row-level locking PR #3915 at 42cf7ebd.
-//   - 1.5.2 scores 64 passed, 0 failed, 2 skipped and is the floor. It fixes the
-//     expression-index upsert (#3789), now a support check that 1.5.1 fails, and the
-//     1.5.1 partial-index panic (#3877).
-//   - Main carries doltgresql#3887 (closes #3617; PR #3634 and Dolt #12145 were closed in
-//     its favor): a COMMIT fails with 40001 when a concurrent transaction changed the
-//     same column of the same row. A fence acquisition increments one column of one row,
-//     so `row` / `conflict: "commit-time"` is a true declaration on an unpatched main:
-//     with DOLTGRES_EXPECT_ROW_CONFLICT=commit-time it scores 64 / 0 / 2, both fence
-//     probes, the typed retry and the endpoint race included. Without that expectation
-//     main fails the two fence probes, which is the pin reporting the change. The
-//     conflict is per column: two writers of different columns of one row both commit.
-//   - PR #3915, unmerged and one day old, adds FOR UPDATE / NO KEY UPDATE / SHARE /
-//     KEY SHARE with NOWAIT and SKIP LOCKED. Measured on its build: the clauses exclude
-//     with PostgreSQL's compatibility (SHARE with SHARE, KEY SHARE with a non-key
-//     UPDATE), and the bundled `advisory` + table-lock declaration and `advisory` /
-//     `drain: "none"` both construct and walk for the first time. The semantics are
-//     PostgreSQL's REPEATABLE READ, although the server reports `read committed`: a
-//     waiter whose locked row was updated or deleted fails with 40001 ("could not
-//     serialize access due to concurrent update"), and a waiter that does acquire keeps
-//     its transaction-start snapshot, so a read after the lock, or after an advisory
-//     lock, does not see the previous holder's commit. A conflicting plain UPDATE or
-//     fence upsert now blocks and then fails 40001 at the statement instead of at COMMIT.
-//     The default run scores 60 / 4 / 2 there: the row-lock pin turning red, and the two
-//     fence probes and the endpoint race, which assume writers that do not block. Those
-//     probes are left as they are until the PR settles. The two-argument advisory lock
-//     and LOCK TABLE are still missing on that build.
-//   - Unchanged on all three: LIKE and ILIKE with ESCAPE (bare ILIKE is open as #3904),
-//     `INSERT INTO ... AS` (filed today as doltgresql#3917), `ANALYZE (SKIP_LOCKED)`
-//     (filed today as doltgresql#3918), #3335, #3389, #3771, #3772 and the
-//     data-modifying INSERT CTE.
+// How to read a result:
+//   - PASS on a probe means the engine still answers as pinned, INCLUDING a pinned gap.
+//     A gap that upstream closes turns its probe red, which is when to re-run the walk.
+//   - SKIP is a typed operation stopped by a pinned gap. A different error is a FAIL.
+//   - A version string is never evidence: the fence probes measure what COMMIT does.
 //
-// RE-MEASURED 2026-11-17 on TypeGraph main f4bb59ce (0.75.0) against 1.5.1, still the
-// latest release, and doltgresql main 9595e046, 52 commits past it.
-//   - Both score 64 passed, 0 failed, 2 skipped. Nothing on main changes a pin: it adds
-//     partial-index merge fixes, foreign-key planning, canonical hashing of intervals,
-//     numeric arrays and timestamptz, unknown-typed parameter conversion and the table
-//     privilege functions. PR #3634 and Dolt #12145 have not moved since October 27.
-//   - Every typed string predicate fails. TypeGraph declares the escape character on each
-//     LIKE and ILIKE it compiles, and Doltgres has neither `like_escape` nor
-//     `ilike_escape` (both listed in doltgresql#3099). That takes out `contains`,
-//     `startsWith`, `endsWith`, `like` and `ilike`. The open ILIKE fix (#3829) excludes
-//     the ESCAPE form, so it will not change this. The bare-ILIKE pin is replaced by the
-//     two forms TypeGraph emits; it was wrongly recorded as unfiled.
-//   - Fixes open upstream but unmerged: #3848 for the expression-index upsert (#3789),
-//     #3829 for bare ILIKE. `INSERT INTO ... AS` and `ANALYZE (SKIP_LOCKED)` remain unfiled.
-//   - doltgresql#3877, a 1.5.1 regression still on main: a write to a table with a partial
-//     index panics ("pending edits ... were read while being materialized") and the
-//     transaction's rows are lost. It reproduced only with a `varchar(n)` predicate column
-//     after writes to about 70 other tables in the transaction; `text`, `boolean` and
-//     `IS NULL` predicates, and 30 tables, did not. TypeGraph's partial indexes use the
-//     latter predicate types, so it is not pinned.
+// What 1.6.1 supports for TypeGraph: `row` / `conflict: "commit-time"` is a true fence
+// declaration (doltgresql#3887), and schema bootstrap, CRUD, transactions, traversal,
+// recorded history and Dolt branch/diff/merge all run under it.
 //
-// RE-MEASURED 2026-11-12 on TypeGraph main 33cd294a against 1.5.1 (released 2026-11-11).
-//   - TypeGraph #807 is merged, so the walk is green on main without a patch: 1.5.1 scores
-//     63 passed, 0 failed, 2 skipped. doltgresql main is four Dolt dependency bumps past
-//     1.5.1 and PR #3634 has not moved from ad6e1d72, so neither was rebuilt.
-//   - 1.5.1 stops reading a partial index for a sort or a lookup join the query does not
-//     imply (doltgresql#3812, #3813; before it such a query silently lost rows). TypeGraph
-//     keeps partial unique indexes on its schema-version and identity tables, so the sort
-//     form is now a support check and 1.5.1 is the floor: 1.5.0 scores 62 / 1 / 2.
-//   - Still present on 1.5.1: `ON CONFLICT DO UPDATE SET col = EXCLUDED.col` on a table
-//     with an expression index writes another column's value, without an error
-//     (doltgresql#3789). A declared index over `props` is such an index, and the atomic
-//     node mutation statement behind `bulkUpsertById` is such an upsert. It cannot reach
-//     the corruption today only because it fails first: it names its target with
-//     `INSERT INTO ... AS`, which Doltgres refuses (below). With a `props` index
-//     materialized, single-node create over a soft-deleted id, `upsertById` and `update`
-//     store the right row. The match-identity edge upsert beside a declared edge index
-//     is not measured.
-//   - Three gaps the walk had not reached, none filed upstream yet, each pinned:
-//     `INSERT INTO t AS alias` (`aliased inserts are not yet supported`), which fails
-//     every `bulkUpsertById`; `ILIKE`, which the case-insensitive string predicates
-//     compile to; and `ANALYZE (SKIP_LOCKED)`, so `materializeIndexes()` creates its
-//     indexes and then warns that the statistics refresh failed.
-//   - Unchanged: #2600, #3335, #3389, #3771, #3772 and the data-modifying INSERT CTE.
-//
-// RE-MEASURED 2026-11-06 against 1.5.0 (released 2026-11-05) and PR #3634 at ad6e1d72.
-//   - 1.5.0 releases every fix that was pinned `fixed-unreleased`: SET LOCAL (#3099's
-//     efSearch item), CREATE INDEX CONCURRENTLY (#3532), to_regprocedure (#3466), TG_ARGV
-//     (#3545), PostgreSQL format() (#3546), the scalar FOR query target (#3409) and CHECK
-//     beside an expression index (#3680). Those pins are now plain support checks, so 1.5.0
-//     is the floor and 1.4.0 fails them. With no unreleased fix left to track, the
-//     `fixed-unreleased` expectation is gone.
-//   - On 1.5.0 the revision journal installs and stops at its first write on #3771, as
-//     main did. Unchanged: #2600, #3335, #3389, #3772 and the data-modifying INSERT CTE.
-//   - Scores with TypeGraph #807 applied: 1.5.0 58 passed, 0 failed, 2 skipped; 1.4.0
-//     51 / 8 / 1 (the seven promoted checks, plus revision tracking failing at bootstrap
-//     on to_regprocedure); #3634 at ad6e1d72 56 / 2 / 2. #3634's base predates #3681 and
-//     #3680, so CIC and the CHECK fail there; every fence probe and the endpoint race pass.
-//     Merging 1.5.0 into it conflicts on the Dolt pin, which carries the still-open Dolt
-//     #12145. Without #807, 1.5.0 scores 53 / 6 / 1 on the node-row locking clauses.
-//   - Upstream fixed doltgresql#3723 after 1.5.0: INSERT ... SELECT over two aliases of
-//     one table stored the second alias's values in both columns. TypeGraph's edge
-//     inserts select FROM nodes AS from_node CROSS JOIN nodes AS to_node, but every
-//     inserted value is a bound parameter and the aliases appear only in WHERE, so they
-//     never had that shape.
-//
-// RE-MEASURED 2026-11-04 on TypeGraph main 0df38d8e against 1.4.0 (still the latest
-// release), doltgresql main 4841363d and PR #3634 at ad6e1d72.
-//   - Upstream: CREATE INDEX CONCURRENTLY landed on main (#3681, closes #3532) and builds
-//     an hnsw index the planner reads in vector order; inside a transaction block it
-//     refuses with 25001, as PostgreSQL does. `USING ivfflat` is still stored as hnsw.
-//     #3680 (CHECK never evaluated beside an expression index) is fixed on main; 1.4.0
-//     accepts the violating row. #3634 at ad6e1d72 still rejects the later fence-row
-//     committer with 40001 and the typed retry stores 2. Unchanged: #2600 (row locks,
-//     LOCK TABLE, two-argument advisory lock), #3335, #3389, and the journal's `$1`
-//     inside format() (bind substitution is still an unrestricted ReplaceAll; filed as #3771).
-//   - Vector stays off. With CIC fixed, TypeGraph's ANN build now stops at the
-//     `ALTER TABLE ... RESET (parallel_workers)` it runs before every build (#3772), and
-//     every node create with an embedding fails earlier still: it writes the vector row
-//     through a data-modifying CTE (#3099). Both are pinned below.
-//   - TypeGraph: #797 keys subgraph roots on (kind, id); the walk passes the node. #796
-//     now takes `FOR KEY SHARE` on edge endpoints and `FOR UPDATE` before deletes on every
-//     PostgreSQL-dialect backend that does not serialize writers, including the `row`
-//     mechanism, so create edge, the multi-write transaction, soft delete, delete
-//     protection and the branch write fail on `locking clauses are not yet supported`.
-//     Under permit_unsupported_locking_statements they pass, because the clauses are
-//     accepted and ignored. TypeGraph #807 makes those locks follow the write fence: a
-//     `row` backend takes one keyed fence row per node instead. With #807 applied the
-//     battery scores 57 passed, 0 failed, 2 skipped on all three builds (#3634 with
-//     DOLTGRES_EXPECT_ROW_CONFLICT=commit-time); without it, 53 / 5 / 1.
-//   - 2026-11-05: added the typed endpoint race (edge create vs. delete of its endpoint
-//     on an unmanaged store, both writes done before either commits). With #807, #3634
-//     fails the later COMMIT on the shared node fence row and the replay leaves no
-//     dangling edge; main commits both and the edge dangles (pinned, as for the raw
-//     fence races; 1.4.0 behaves as main). Taking no node fence rows under #807 turns it
-//     red on #3634. The battery now scores 58 / 0 / 2 on all three builds with #807,
-//     53 / 6 / 1 without.
-//   - Before the rebase the battery scored 54 passed, 0 failed, 2 skipped on 1.4.0 and
-//     PR #3634, and main 53 / 1 / 2, the failure being the CIC pin turning red.
-//
-// RE-MEASURED 2026-10-20: main 9f8ea4c1 versus unmerged PR #3634 at 66f71f5b.
-// Both builds: 54 passed, 0 failed, 2 skipped in default and permissive-locking modes.
-// Main still silently loses fence-row increments. PR #3634 supplies a commit-time
-// fence: later COMMIT fails 40001, its payload rolls back, and a retry reads the
-// winning generation. The typed counter test stores 2 after three callback attempts
-// on the PR, versus 1 after two successful attempts on main.
-// Run the PR build with DOLTGRES_EXPECT_ROW_CONFLICT=commit-time pnpm smoke:doltgres.
-// This opts the walk into row/commit-time; its probes must verify that declaration.
-// The default remains main's deliberately unsound row/wait baseline.
-// The old race probe discarded Promise.allSettled's commit results. It now checks
-// both commit outcomes, rollback and retry for a new AND an existing fence row.
-// Wrong conflict expectations and disabling typed retry both turn the probes red.
-// Row locks, table-lock drain, journal, fulltext, ANN and error-field gaps remain.
-//
-// RE-MEASURED 2026-10-18 against 1.4.0 and doltgresql main 9b2a3345.
-// Both builds report 52 passed, 0 failed, 2 skipped in both locking-option modes.
-// Added a value-checked scalar FOR query-target probe for #3409 / PR #3420:
-// 1.4.0 fails to find the unnamed row variable; main returns the expected total.
-// The revision-journal format-string binding gap, fence-row lost update, and missing
-// row/table locks, two-argument advisory lock, fulltext, ANN index and error fields
-// are unchanged. The typed branch/isolation/diff/merge walk still passes after the
-// multi-branch transaction dependency update (#3615).
-// Separate checks on this main build confirm #3434's SET LOCAL scope/warning and
-// DISCARD ALL transaction refusal. A two-branch dolt_commit_all advances both heads;
-// its PostgreSQL function result returns only one branch/hash row. These direct SQL
-// checks are described in the PR; the smoke's typed walk remains single-branch.
-//
-// RE-MEASURED 2026-10-15 against 1.4.0 and doltgresql main 56750eaf.
-// #3545 (trigger variables, PR #3556) and #3546 (format, PR #3558) are fixed on main,
-// still unreleased. The probes now verify the trigger value and identifier quoting.
-// Revision tracking remains blocked: format('SELECT $1 FROM %I', TG_ARGV[0]) in a
-// trigger fails at "{"; removing $1 makes it work. This points to PL/pgSQL bind
-// substitution reaching the format string while binding TG_ARGV. The journal's revision lookup hits this
-// newly exposed gap. Both builds report 51 passed, 0 failed, 2 skipped.
-// A successful revision write must also leave the expected journal row.
-// The locking, fulltext, ANN-index and wire-error-metadata gaps remain unchanged.
-//
-// RE-MEASURED 2026-10-06 on TypeGraph main 1672a5e8 against BOTH the 1.4.0 release
-// (fbeef2fd, 2026-10-01) and a doltgresql main build at 3134f14d (43 commits later).
-// Deltas since 2026-09-30:
-//   - 1.4.0 RELEASED everything that was main-only: #3324 (the match-identity CHECK),
-//     #3388 (`ASC NULLS LAST`) and the #3405 locking option. The typed walk therefore runs
-//     on a published image for the first time; the "1.3.3 is blocked at the first edge
-//     write" history below describes the older release, not the current one.
-//   - doltgresql#3466 is FIXED on main (PR #3506, merged 2026-10-06, unreleased):
-//     `to_regprocedure` exists and the `regproc` family resolves user-defined functions.
-//     1.4.0 still lacks it. The probe is pinned `fixed-unreleased` and passes on both.
-//   - That fix UNMASKS two more gaps on the same path, present on 1.4.0 and main alike.
-//     With `to_regprocedure` in place `revisionTracking: true` bootstraps and installs
-//     the revision-change journal's triggers, and then EVERY write to the node, edge and
-//     identity tables fails, because the trigger function cannot run:
-//       1. doltgresql#3545 — `TG_ARGV` is not resolvable inside a trigger function:
-//          `column "tg_argv" could not be found in any table in scope`. Of the trigger
-//          special variables only `TG_OP` is bound; `TG_NARGS`, `TG_NAME`,
-//          `TG_TABLE_NAME` and the rest are missing too. The arguments are stored
-//          (`pg_trigger.tgargs`/`tgnargs` are right) and `NEW`, `OLD` and `to_jsonb(NEW)`
-//          work, so it is the variable binding alone. The previous revision of this file
-//          claimed TG_ARGV worked; it had checked the catalog, not the variable.
-//       2. doltgresql#3546 — `format()` is MySQL's number formatter `FORMAT(X, D)`, not PostgreSQL's
-//          `format(formatstr, ...)`. One argument is an arity error; two return a
-//          formatted number, so `format('%I', 'x')` is silently `'0'` and the journal's
-//          `EXECUTE format('INSERT INTO %I ...', TG_ARGV[0])` would execute the text `0`.
-//     The rest of the function is fine: with both spelled out by hand (literal table
-//     names, no `format`) the same body journals a row identical to PostgreSQL 18.4's,
-//     dynamic `EXECUTE ... INTO ... USING` included. On main this is WORSE than the
-//     to_regprocedure refusal it replaces — a store that bootstraps and then cannot
-//     write, rather than one refused at construction — so the posture gate now performs
-//     a journaled write, reports the gap as SKIP, and drops the triggers again so the
-//     rest of the walk measures what it measured before.
-//   - `SET LOCAL` is accepted on main (#3445, unreleased) and is transaction-scoped, so
-//     the per-search `efSearch` override no longer errors there. There is still no real
-//     ANN index for it to tune. Pinned `fixed-unreleased`.
-//   - #2600 is still open and nothing about locking moved: row-locking clauses,
-//     `LOCK TABLE` and the two-argument advisory lock are missing on both builds.
-// Both builds report 51 passed, 0 failed, 2 skipped, in both locking-option modes.
-//
-// RE-MEASURED 2026-09-30 on TypeGraph main b85a3379 against a doltgresql main build at
-// 4f1448bd (no release since 1.3.3). Deltas since 2026-09-16:
-//   - #3388 (`ASC NULLS LAST`) is FIXED on main (33519eb); the ordered-query step passes.
-//   - NEW gap (doltgresql#3466, also covers regproc not resolving user-defined functions): main's revision-change journal (#738) calls
-//     `to_regprocedure`, which Doltgres lacks, so `revisionTracking: true` is refused at
-//     bootstrap. Triggers, PL/pgSQL functions and pg_trigger all work; only that function.
-//   - NEW server option `behavior.permit_unsupported_locking_statements` (#3405) accepts
-//     and IGNORES `FOR UPDATE`/`FOR SHARE`. It makes the bundled and advisory postures
-//     CONSTRUCT, but the clause excludes nothing, so they are not fenced. The row-locking
-//     probe pins both server modes. Do not read "constructs and walks" as "fenced".
-//   - #2600 is still open; maintainers said row-level locking is being prioritized.
-//
-// Measured 2026-09-16 against BOTH the 1.3.3 release and a build of doltgresql main at
-// 734e58b. For the first time the two builds DIVERGE through this battery, and the
-// divergence is the story: everything the latest release fixed is released, but the one
-// remaining blocker for the typed walk is fixed only on main.
-//
-// TypeGraph main itself moved under this spike, and moved far. The write-fence model is
-// no longer the `pessimisticLocks` triple this file used to declare. It is now
-// `capabilities.writeFence`, a single declaration whose `mechanism` is one of
-// `"advisory"` (a keyed `pg_advisory_xact_lock`), `"row"` (TypeGraph's own keyed
-// exclusion against a fences relation — the mechanism added precisely for an engine with
-// no advisory-lock primitive), `"engine-serialized"` (SQLite), or `"caller-serialized"`
-// (a deployment promise: this process serializes every write unit it issues and no other
-// client writes to the database while the backend is open). `fulltext: false` now exists
-// too, so the hand-rolled stub strategy this file used to carry is gone.
-//
-// THE HEADLINE: 1.3.3 IS BLOCKED AT THE FIRST EDGE WRITE, MAIN IS NOT.
-//
-// With 1.3.3, the walk bootstraps (1.3.1's fixes for `ON CONFLICT ... DO UPDATE ...
-// WHERE` and `INSERT ... SELECT $1` are published, and the capability model now offers a
-// fence that a store can construct under), and then dies on the first edge insert:
-//
-//   operator does not exist: boolean = text
-//
-// That is doltgresql#3324, and TypeGraph's own DDL triggers it. The bundled Postgres
-// schema carries a match-identity CHECK constraint, spelled with explicit grouping:
-//
-//   CHECK (("match_identity_name" IS NULL) = ("match_identity_key" IS NULL))
-//
-// Doltgres parses `a IS NULL = b IS NULL` with the wrong precedence, reading the `=` first
-// and comparing a `boolean` to `text`. The bracket-dropping defect means even the
-// parenthesized form is stored without its grouping, so the CHECK refuses every row on
-// 1.3.3. `(a IS NULL AND b IS NULL) OR (a IS NOT NULL AND b IS NOT NULL)` works, but that
-// is TypeGraph's DDL to change, not this spike's.
-//
-// doltgresql#3324 was filed 2026-09-11 and closed 2026-09-16T09:06:54Z by PR #3348 —
-// after 1.3.3 was cut. Built main at 734e58b and the constraint round-trips intact:
-// `CHECK ("a" IS NULL) = ("b" IS NULL)` is stored with its brackets, and the inserts
-// behave. With that, `createAdapterStoreWithSchema` bootstraps and the full typed walk
-// runs — schema, CRUD, transactions, JSON predicates, traversal, WITH RECURSIVE subgraph
-// extraction, soft delete, system indexes, then commit, branch, branch-pinned writes,
-// branch isolation, dolt_diff and dolt_merge back to main, all through the typed API.
-// This is the first build on which any of that executes. Two steps are still skipped for
-// engine gaps the walk surfaces for the first time (see below): ascending `ORDER BY` and
-// the connected-edge delete diagnosis.
-//
-// BUT A RUNNING STORE IS NOT A FENCED STORE, AND THE DIFFERENCE IS PINNED.
-//
-// The walk runs under `writeFence: { mechanism: "row", drain: "none", conflict: "wait" }`
-// because it is the mechanism TypeGraph added for an engine without advisory locks. Its
-// keyed exclusion is an UPSERT against the fences relation:
-//
-//   INSERT INTO typegraph_fences (key, generation) VALUES ($1, 1)
-//   ON CONFLICT (key) DO UPDATE SET generation = typegraph_fences.generation + 1
-//   RETURNING generation
-//
-// Doltgres ACCEPTS that statement and does not enforce it. Two concurrent acquirers of
-// the same key both return generation `1` and the final row reads `1`: Dolt's engine
-// merges concurrent transactions rather than serializing them, and `ON CONFLICT DO
-// UPDATE` neither waits (so `conflict: "wait"` is a false claim) nor fails the loser at
-// commit (so `conflict: "commit-time"` is false too — nothing is ever detected to retry).
-// The battery's race probe is a PIN on that: it passes while Doltgres provides no
-// exclusion, and turns red the day upstream implements one.
-//
-// So the honest posture is unchanged from the last revision, only sharper: TypeGraph now
-// RUNS on Doltgres, but the engine still cannot FENCE it. `caller-serialized` is the one
-// declaration whose exclusion TypeGraph actually enforces (an in-process queue), and it
-// too is a promise about the deployment, not a fact about Doltgres — a promise this
-// battery's branch-pinned second backend would itself violate if both wrote at once.
-//
-// THE DECLARATION MATRIX (Act 1) measures every posture. On main:
-//
-//   - omitted (bundled advisory + table-lock) — dies at `SELECT ... FOR UPDATE`
-//   - `writeFence: undefined`                 — refused at construction, typed code
-//   - `advisory`                              — dies at `SELECT ... FOR UPDATE`
-//   - `row` / `"wait"` or `"commit-time"`     — constructs and walks, UNSOUND
-//   - `caller-serialized`                     — constructs and walks, sound in-process
-//
-// On 1.3.3 the three constructible postures all die at the edge write above; the two
-// advisory postures die at `FOR UPDATE` first. That is the build divergence.
-//
-// WHAT STILL BLOCKS A HONEST STORE IS doltgresql#2600.
-//
-// `FOR UPDATE` / `FOR SHARE`, `LOCK TABLE`, and the two-argument
-// `pg_advisory_xact_lock(int4, int4)` are all still missing. #2600 remains open, narrowed
-// by 1.3.1's `pg_advisory_xact_lock(bigint)` to exactly those. The schema-commit fence
-// takes the row lock first, so the advisory arity gap stays unobservable through the
-// store path until the row-lock half lands.
-//
-// Identity is a separate casualty of the same gap: constructing an identity graph under
-// `row`/`drain: "none"` refuses with `WRITE_FENCE_UNAVAILABLE` ("identity enablement drain
-// requires a table lock"), because identity DDL is a table-lock drain site — and
-// `drain: "table-lock"` would only get as far as the `LOCK TABLE` that Doltgres cannot
-// parse. `history` constructs and runs, since a keyed lock is all it needs;
-// `revisionTracking` needs no more of the fence but is blocked on its trigger function
-// (see the 2026-10-06 deltas above).
-//
-// WHAT ELSE 1.3.3 CHANGED, AND WHAT DID NOT.
-//
-// Newly released since the last revision:
-//   - `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` WORKS. It was the last named system-index
-//     gap; `store.materializeSystemIndexes()` now succeeds, and the battery pins it.
-//   - `ON CONFLICT ... DO UPDATE ... WHERE` (#3235), `INSERT ... SELECT` with uncast bind
-//     params (#3234) and the `excluded` alias (#1258) are all published in 1.3.1 and hold
-//     in 1.3.3 — all three previously pinned `fixed-unreleased`.
-//
-// Still missing, and what each costs:
-//   - #2600 — THE blocker; costs a sound store. Row locks, `LOCK TABLE`, and the
-//     two-argument advisory form.
-//   - #3335 — `to_tsvector`/`to_tsquery` and `@@`: costs fulltext.
-//   - #3099 — `SET LOCAL`: costs the per-search `efSearch` override.
-//   - `CREATE INDEX CONCURRENTLY` (#3099): costs ANN index materialization. Worth knowing
-//     separately: `CREATE INDEX ... USING ivfflat` is accepted and silently recorded as
-//     `USING hnsw`; neither real index type is implemented, so an ANN index is not what
-//     you asked for even where the DDL would succeed.
-//
-// Two more gaps turn up only once the walk runs. Both are filed upstream from this
-// branch and both are pinned by the walk as SKIP rather than PASS:
-//
-//   - doltgresql#3388 — `ORDER BY ... ASC NULLS LAST` (and `DESC NULLS FIRST`) is
-//     rejected with "at or near \"last\": syntax error: unimplemented". The explicit
-//     spelling of PostgreSQL's DEFAULT null ordering is the one that fails; the
-//     non-default forms (`ASC NULLS FIRST`, `DESC NULLS LAST`) parse. TypeGraph emits
-//     `ASC NULLS LAST` for every ascending order, so no ordered query runs.
-//   - doltgresql#3389 — the wire `ErrorResponse` omits the `table`, `column`, `schema`
-//     and `constraint` protocol fields (for every mapped error, not only 23502). The
-//     guarded delete fires correctly — it is the raw NOT NULL sentinel that refuses the
-//     write — but `isNotNullColumnViolation` keys on those fields, so it cannot classify
-//     the refusal and the raw engine error surfaces instead of the typed connected-edge
-//     refusal. Correctness is intact; the diagnosis is what is lost.
-//
-// At that revision a run on main reported 48 passed, 0 failed, 2 skipped; on 1.3.3, 27
-// passed, 0 failed, 23 skipped (the walk is reported step-by-step as skipped, never
-// dropped). The current numbers are in the 2026-10-06 block at the top.
-//
-// pgvector is real and read-side works: `CREATE EXTENSION vector` reports extversion
-// 0.8.6, `vector(N)` columns, `<=>`/`<->`/`<#>` and `ORDER BY <distance> LIMIT` all work,
-// and with #1258 fixed the embedding upsert works too. `vector: false` stays for the two
-// capability reasons above, not for the extension.
-//
-// Notes for anyone writing against Doltgres directly:
-//   - 0.57.3 changed the `dolt_*` function return types to idiomatic Postgres —
-//     `dolt_commit` returns `text`, `dolt_merge` returns a `record`, `dolt_branch`
-//     returns `bigint`. Code written against the older array shapes misreads results.
-//   - 1.1.0 made multiple statements in one message an implicit transaction and made an
-//     error abort the rest of it. TypeGraph sends one statement per message, so nothing
-//     here changed.
-//   - 1.2.0 narrowed many error codes off the `XX` prefix. The ones that matter here did
-//     NOT narrow: the locking-clause and unsupported-DDL refusals are both still `XX000`
-//     where PostgreSQL would use `0A000`.
-//   - Building main on macOS needs ICU headers for a cgo dependency:
-//     `CGO_CFLAGS=-I$(brew --prefix icu4c)/include`,
-//     `CGO_CXXFLAGS="-I$(brew --prefix icu4c)/include -std=c++17"`,
-//     `CGO_LDFLAGS=-L$(brew --prefix icu4c)/lib`, and `DYLD_LIBRARY_PATH` set to that
-//     `lib` when running the binary.
+// What the backend has to declare, because the bundled PostgreSQL defaults promise more
+// than the engine does:
+//   - `recordedCommit: "per-step"`: no data-modifying CTE. `"atomic-clock"` is out of
+//     reach too, because its statement calls `isfinite()`.
+//   - `atomicNodeInsertClaims: false`: the claim and the node are one such CTE.
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Client, Pool } from "pg";
 import { z } from "zod";
@@ -415,6 +32,7 @@ import {
   defineGraph,
   defineNode,
   EndpointNotFoundError,
+  type Store,
 } from "../src";
 import { type WriteFenceDeclaration } from "../src/backend";
 import { createPostgresBackend } from "../src/backend/postgres";
@@ -428,19 +46,8 @@ const DOLTGRES_CONNECTION = {
 } as const;
 const DEMO_BRANCH = "experiment";
 
-// Only opt into this expectation for a build carrying doltgresql#3887, which is on main
-// and in no release yet. A version string cannot prove that it is installed.
-const ROW_CONFLICT_EXPECTATION = process.env["DOLTGRES_EXPECT_ROW_CONFLICT"];
-const EXPECT_COMMIT_TIME_CONFLICT = ROW_CONFLICT_EXPECTATION === "commit-time";
-if (ROW_CONFLICT_EXPECTATION !== undefined && !EXPECT_COMMIT_TIME_CONFLICT) {
-  throw new Error("DOLTGRES_EXPECT_ROW_CONFLICT must be unset or commit-time");
-}
-
-// The default walk keeps the deliberately unsound row/wait baseline the releases need.
-// The explicit commit-time expectation switches it to row/commit-time and optimistic retry;
-// the race and typed-increment probes must prove that expectation on the server.
-// caller-serialized stays in the matrix because a second branch-pinned backend
-// would violate its single-backend deployment promise.
+// caller-serialized stays in the matrix only: a second branch-pinned backend would violate
+// its single-backend deployment promise.
 const DOLTGRES_BACKEND_OPTIONS = {
   vector: false,
   // No `to_tsvector` and no GIN (doltgresql#3335), so fulltext is off. `fulltext: false`
@@ -450,8 +57,12 @@ const DOLTGRES_BACKEND_OPTIONS = {
     writeFence: {
       mechanism: "row",
       drain: "none",
-      conflict: EXPECT_COMMIT_TIME_CONFLICT ? "commit-time" : "wait",
+      conflict: "commit-time",
     },
+    // `WITH` refuses data-modifying members, so history commits statement by statement
+    // and a uniqueness claim is a statement of its own.
+    recordedCommit: "per-step",
+    atomicNodeInsertClaims: false,
   },
 } as const satisfies Parameters<typeof createPostgresBackend>[1];
 
@@ -517,9 +128,7 @@ function observedFenceDetail(posture: Posture): string {
   if (fence.conflict === "wait") {
     return " — UNSOUND: fence acquisition did not block";
   }
-  return EXPECT_COMMIT_TIME_CONFLICT ?
-      " — commit-time conflict, rollback and retry measured on this build"
-    : " — UNSOUND: both racing COMMITs succeeded";
+  return " — commit-time conflict, rollback and retry measured above";
 }
 
 const Person = defineNode("Person", {
@@ -547,6 +156,13 @@ const identityGraph = defineGraph({
   nodes: { Person: { type: Person } },
   edges: { knows: { type: knows, from: [Person], to: [Person] } },
   identity: { sameIdAcrossKinds: "fold" },
+});
+
+/** A graph of its own, so recorded writes leave the walk's graph untouched. */
+const historyGraph = defineGraph({
+  id: "doltgres-smoke-history",
+  nodes: { Person: { type: Person } },
+  edges: { knows: { type: knows, from: [Person], to: [Person] } },
 });
 
 /** A graph of its own, so the journaled write leaves the walk's graph untouched. */
@@ -613,8 +229,9 @@ async function step(
 ): Promise<boolean> {
   try {
     const detail = (await fn()) ?? "ok";
-    results.push({ step: name, outcome: "pass", detail });
-    return true;
+    const outcome = detail.startsWith("ERROR:") ? "fail" : "pass";
+    results.push({ step: name, outcome, detail });
+    return outcome === "pass";
   } catch (error) {
     results.push({ step: name, outcome: "fail", detail: describeError(error) });
     return false;
@@ -639,7 +256,11 @@ async function stepAllowingPinnedGap(
 ): Promise<void> {
   try {
     const detail = await fn();
-    results.push({ step: name, outcome: "pass", detail });
+    results.push({
+      step: name,
+      outcome: detail.startsWith("ERROR:") ? "fail" : "pass",
+      detail,
+    });
   } catch (error) {
     const detail = describeError(error);
     const gap = pinnedGap(detail);
@@ -696,19 +317,9 @@ const FORMAT_BIND_SUBSTITUTION = 'at or near "{": syntax error';
 type Expectation =
   | Readonly<{ kind: "supported" }>
   /** The engine must reject it, with an error containing `message`. */
-  | Readonly<{ kind: "unsupported"; message: string; issue: string }>
-  /**
-   * Rejected by the latest release with `message`, accepted by a build of main. Passes on
-   * both and names which one it observed, so the battery is right against the published
-   * image while tracking main.
-   */
-  | Readonly<{ kind: "fixed-unreleased"; message: string; issue: string }>;
+  | Readonly<{ kind: "unsupported"; message: string; issue: string }>;
 
 const SUPPORTED: Expectation = { kind: "supported" };
-
-function fixedUnreleased(message: string, issue: string): Expectation {
-  return { kind: "fixed-unreleased", message, issue };
-}
 
 function unsupported(message: string, issue: string): Expectation {
   return { kind: "unsupported", message, issue };
@@ -765,21 +376,12 @@ async function probe(
       );
       return;
     }
-    const fixedOnMain = expectation.kind === "fixed-unreleased";
     if (failure === undefined) {
-      results.push(
-        fixedOnMain ?
-          {
-            step: name,
-            outcome: "pass",
-            detail: `supported on this build (${expectation.issue}, fixed on main, unreleased)`,
-          }
-        : {
-            step: name,
-            outcome: "fail",
-            detail: `NOW SUPPORTED — ${expectation.issue} looks fixed; re-run the walk`,
-          },
-      );
+      results.push({
+        step: name,
+        outcome: "fail",
+        detail: `NOW SUPPORTED — ${expectation.issue} looks fixed; re-run the walk`,
+      });
       return;
     }
     const detail = describeError(failure);
@@ -788,10 +390,7 @@ async function probe(
         {
           step: name,
           outcome: "pass",
-          detail:
-            fixedOnMain ?
-              `unsupported on this build as pinned (${expectation.issue}, fixed on main, unreleased)`
-            : `unsupported as pinned (${expectation.issue})`,
+          detail: `gap as pinned (${expectation.issue})`,
         }
       : {
           step: name,
@@ -823,67 +422,6 @@ const PROBE_SETUP: readonly string[] = [
   `INSERT INTO "probe_rows" ("id", "version", "embedding") VALUES ('a', 1, '[1,2,3]')`,
 ];
 
-/**
- * Whether this build round-trips the grouping in a saved CHECK expression — TypeGraph's
- * own match-identity constraint, reduced to its two columns. `true` on a build carrying
- * the doltgresql#3324 fix (merged to main after 1.3.3); `false` on 1.3.3, where every edge
- * write refuses. Sets the build flag the walk's bootstrap reads.
- */
-let matchIdentityCheckParses = false;
-
-async function probeMatchIdentityCheck(): Promise<void> {
-  const name =
-    "managed writes: match-identity CHECK (brackets in saved expressions)";
-  const client = new Client(DOLTGRES_CONNECTION);
-  try {
-    await client.connect();
-    await client.query(`DROP TABLE IF EXISTS "probe_check"`);
-    await client.query(
-      `CREATE TABLE "probe_check" (
-         "a" TEXT,
-         "b" TEXT,
-         CONSTRAINT "probe_check_pair" CHECK (("a" IS NULL) = ("b" IS NULL))
-       )`,
-    );
-    const saved = await client.query<{ def: string }>(
-      `SELECT pg_get_constraintdef(oid) AS def
-         FROM pg_constraint
-        WHERE conrelid = 'probe_check'::regclass`,
-    );
-    const definition = saved.rows[0]?.def ?? "";
-    try {
-      await client.query(
-        `INSERT INTO "probe_check" ("a", "b") VALUES (NULL, NULL)`,
-      );
-    } catch (error) {
-      matchIdentityCheckParses = false;
-      results.push({
-        step: name,
-        outcome: "pass",
-        detail:
-          `unsupported as pinned — the engine parses the saved ` +
-          `"a IS NULL = b IS NULL" as boolean = text ` +
-          `(doltgresql#3324, fixed on main after 1.3.3): ${describeError(error)}`,
-      });
-      return;
-    }
-    matchIdentityCheckParses = true;
-    results.push({
-      step: name,
-      outcome: "pass",
-      detail: `supported (doltgresql#3324 fix present in this build; saved as ${definition})`,
-    });
-  } catch (error) {
-    results.push({ step: name, outcome: "fail", detail: describeError(error) });
-  } finally {
-    try {
-      await client.end();
-    } catch {
-      // Intentionally ignored: see the probe comment above.
-    }
-  }
-}
-
 /** True once `probeRowLocking` saw row-locking clauses accepted but not enforced. */
 let rowLocksInert = false;
 
@@ -892,8 +430,7 @@ let rowLocksInert = false;
  * answer two ways, both expected:
  *
  *   - default config: refused with "locking clauses are not yet supported" (#2600);
- *   - `behavior.permit_unsupported_locking_statements: true` (doltgresql#3405, after
- *     1.3.3): ACCEPTED AND IGNORED. The second locker returns immediately, so there is
+ *   - `behavior.permit_unsupported_locking_statements: true` (doltgresql#3405): ACCEPTED AND IGNORED. The second locker returns immediately, so there is
  *     still no exclusion. A declaration that leans on the clause is not fenced by it.
  *
  * It turns red only if the clause is accepted AND the second locker blocks, which is
@@ -972,9 +509,10 @@ async function probeRowLocking(): Promise<void> {
 }
 
 /**
- * Pin both acquisition AND commit outcomes. Releases through 1.5.2 silently merge the
- * two writes. A build with doltgresql#3887 instead aborts the second committer with
- * 40001, rolls back its unrelated payload, and lets a fresh attempt acquire generation 2.
+ * Both acquisitions proceed, and COMMIT decides: the second committer fails with 40001, its
+ * unrelated payload rolls back, and a fresh attempt acquires generation 2
+ * (doltgresql#3887). This is what makes `row` / `conflict: "commit-time"` a true
+ * declaration.
  */
 async function probeFenceRowRace(seeded: boolean): Promise<void> {
   const name = `write fence: ${seeded ? "existing" : "new"} fence row (commit outcomes + rollback)`;
@@ -1039,66 +577,44 @@ async function probeFenceRowRace(seeded: boolean): Promise<void> {
         `unexpected fence generations: ${JSON.stringify({ first: firstResult.rows, second: secondResult.rows, final: final.rows })}`,
       );
     }
-    if (EXPECT_COMMIT_TIME_CONFLICT) {
-      if (sqlState(commitFailure) !== "40001") {
-        throw new Error(
-          `expected second COMMIT to fail with 40001, got ${commitFailure === undefined ? "success" : describeError(commitFailure)}`,
-        );
-      }
-      if (
-        JSON.stringify(payload.rows) !== JSON.stringify([{ writer: "first" }])
-      ) {
-        throw new Error(
-          `loser's payload survived rollback: ${JSON.stringify(payload.rows)}`,
-        );
-      }
-      await second.query(`BEGIN`);
-      const retry = await second.query<{ generation: string }>(upsert);
-      await second.query(`INSERT INTO "probe_race_payload" VALUES ('second')`);
-      await second.query(`COMMIT`);
-      const afterRetry = await first.query<{ generation: string }>(
-        `SELECT "generation" FROM "probe_race" WHERE "key" = 'k'`,
+    if (sqlState(commitFailure) !== "40001") {
+      throw new Error(
+        `expected second COMMIT to fail with 40001, got ${commitFailure === undefined ? "success" : describeError(commitFailure)}`,
       );
-      const payloadAfterRetry = await first.query<{ writer: string }>(
-        `SELECT "writer" FROM "probe_race_payload" ORDER BY "writer"`,
-      );
-      if (
-        retry.rows[0]?.generation !== "2" ||
-        afterRetry.rows[0]?.generation !== "2" ||
-        JSON.stringify(payloadAfterRetry.rows) !==
-          JSON.stringify([{ writer: "first" }, { writer: "second" }])
-      ) {
-        throw new Error(
-          "retry did not observe the winner and commit exactly one payload",
-        );
-      }
-      results.push({
-        step: name,
-        outcome: "pass",
-        detail:
-          "both acquired generation 1; first COMMIT succeeded, second failed 40001; loser payload rolled back; fresh retry committed generation 2 (doltgresql#3887)",
-      });
-    } else {
-      if (commitFailure !== undefined) {
-        throw new Error(
-          `NOW A COMMIT-TIME CONFLICT (${sqlState(commitFailure) ?? "unknown code"}): ${describeError(commitFailure)}; remeasure with DOLTGRES_EXPECT_ROW_CONFLICT=commit-time`,
-        );
-      }
-      if (
-        JSON.stringify(payload.rows) !==
-        JSON.stringify([{ writer: "first" }, { writer: "second" }])
-      ) {
-        throw new Error(
-          `unexpected committed payloads: ${JSON.stringify(payload.rows)}`,
-        );
-      }
-      results.push({
-        step: name,
-        outcome: "pass",
-        detail:
-          'both COMMITs succeeded, both payloads persisted, final generation 1: lost update; neither conflict "wait" nor "commit-time" is enforced',
-      });
     }
+    if (
+      JSON.stringify(payload.rows) !== JSON.stringify([{ writer: "first" }])
+    ) {
+      throw new Error(
+        `loser's payload survived rollback: ${JSON.stringify(payload.rows)}`,
+      );
+    }
+    await second.query(`BEGIN`);
+    const retry = await second.query<{ generation: string }>(upsert);
+    await second.query(`INSERT INTO "probe_race_payload" VALUES ('second')`);
+    await second.query(`COMMIT`);
+    const afterRetry = await first.query<{ generation: string }>(
+      `SELECT "generation" FROM "probe_race" WHERE "key" = 'k'`,
+    );
+    const payloadAfterRetry = await first.query<{ writer: string }>(
+      `SELECT "writer" FROM "probe_race_payload" ORDER BY "writer"`,
+    );
+    if (
+      retry.rows[0]?.generation !== "2" ||
+      afterRetry.rows[0]?.generation !== "2" ||
+      JSON.stringify(payloadAfterRetry.rows) !==
+        JSON.stringify([{ writer: "first" }, { writer: "second" }])
+    ) {
+      throw new Error(
+        "retry did not observe the winner and commit exactly one payload",
+      );
+    }
+    results.push({
+      step: name,
+      outcome: "pass",
+      detail:
+        "both acquired generation 1; first COMMIT succeeded, second failed 40001; loser payload rolled back; fresh retry committed generation 2 (doltgresql#3887)",
+    });
   } catch (error) {
     results.push({ step: name, outcome: "fail", detail: describeError(error) });
   } finally {
@@ -1152,12 +668,12 @@ async function runDeviationBattery(): Promise<void> {
      ON CONFLICT ("id") DO UPDATE SET "embedding" = EXCLUDED."embedding"`,
   ]);
   // The per-search `efSearch` override is applied with `SET LOCAL` inside the search's own
-  // transaction. 1.5.0 accepts it and scopes it to the transaction.
+  // transaction.
   await probe("pgvector: per-search efSearch (SET LOCAL)", SUPPORTED, [
     `BEGIN`,
     `SET LOCAL hnsw.ef_search = 40`,
   ]);
-  // `materializeIndexes()` builds the ANN index CONCURRENTLY. Since 1.5.0 the index is a
+  // `materializeIndexes()` builds the ANN index CONCURRENTLY. The index is a
   // real one: EXPLAIN of `ORDER BY embedding <=> $1 LIMIT k` reads it in vector order.
   await probe(
     "pgvector: ANN index build (CREATE INDEX CONCURRENTLY)",
@@ -1220,7 +736,7 @@ async function runDeviationBattery(): Promise<void> {
   await probeRowLocking();
   await probe(
     "write fence: LOCK TABLE still missing",
-    unsupported('at or near "lock": syntax error', "doltgresql#2600"),
+    unsupported("LOCK TABLE is not yet supported", "doltgresql#2600"),
     [...PROBE_SETUP, `BEGIN`, `LOCK TABLE "probe_rows" IN SHARE MODE`],
   );
   await probe("revision journal: to_regprocedure", SUPPORTED, [
@@ -1253,7 +769,7 @@ async function runDeviationBattery(): Promise<void> {
     ],
     [{ greeting: "hello", identifier: '"journal table"' }],
   );
-  // Scalar FOR .. IN query targets (#3420, #3409), released in 1.5.0.
+  // Scalar FOR .. IN query targets (#3420, #3409).
   await probe(
     "PL/pgSQL: scalar FOR query target",
     SUPPORTED,
@@ -1290,8 +806,7 @@ async function runDeviationBattery(): Promise<void> {
     ],
   );
 
-  // The system-index gap closed in 1.3.3: `materializeSystemIndexes()` now works, so
-  // TypeGraph no longer degrades here.
+  // `materializeSystemIndexes()` adds its columns this way.
   await probe(
     "system indexes: ALTER TABLE ... ADD COLUMN IF NOT EXISTS",
     SUPPORTED,
@@ -1315,8 +830,17 @@ async function runDeviationBattery(): Promise<void> {
     ],
   );
 
-  // The blocker for the typed walk on 1.3.3, and the build divergence. Fixed on main.
-  await probeMatchIdentityCheck();
+  // TypeGraph's match-identity constraint, reduced to its two columns: the saved
+  // expression has to keep its grouping (doltgresql#3324).
+  await probe("managed writes: match-identity CHECK", SUPPORTED, [
+    `DROP TABLE IF EXISTS "probe_check"`,
+    `CREATE TABLE "probe_check" (
+       "a" TEXT,
+       "b" TEXT,
+       CONSTRAINT "probe_check_pair" CHECK (("a" IS NULL) = ("b" IS NULL))
+     )`,
+    `INSERT INTO "probe_check" ("a", "b") VALUES (NULL, NULL)`,
+  ]);
   await probeCheckBesideExpressionIndex();
   // Before 1.5.1 the planner replaced this sort with a scan of the partial index, so only
   // the three rows inside the index predicate came back (doltgresql#3813).
@@ -1353,19 +877,16 @@ async function runDeviationBattery(): Promise<void> {
   );
   // The atomic node mutation statement behind `bulkUpsertById` aliases its target so the
   // conflict arm can read the stored row.
-  await probe(
-    "bulk node upsert: INSERT INTO ... AS alias",
-    unsupported("aliased inserts are not yet supported", "doltgresql#3917"),
-    [
-      `DROP TABLE IF EXISTS "probe_aliased_insert"`,
-      `CREATE TABLE "probe_aliased_insert" ("id" INT PRIMARY KEY, "version" INT NOT NULL)`,
-      `INSERT INTO "probe_aliased_insert" AS "stored" ("id", "version") VALUES (1, 1)
+  await probe("bulk node upsert: INSERT INTO ... AS alias", SUPPORTED, [
+    `DROP TABLE IF EXISTS "probe_aliased_insert"`,
+    `CREATE TABLE "probe_aliased_insert" ("id" INT PRIMARY KEY, "version" INT NOT NULL)`,
+    `INSERT INTO "probe_aliased_insert" AS "stored" ("id", "version") VALUES (1, 1)
        ON CONFLICT ("id") DO UPDATE SET "version" = "stored"."version" + 1`,
-    ],
-  );
+  ]);
   // Every compiled LIKE and ILIKE declares its escape character, so `contains`,
-  // `startsWith`, `endsWith`, `like` and `ilike` all fail. Bare `ILIKE` is refused too,
-  // but TypeGraph never emits that form.
+  // `startsWith`, `endsWith`, `like` and `ilike` all fail. The character is the one
+  // PostgreSQL assumes when none is declared, and the next probe shows that Doltgres
+  // assumes it too: without the clause the same patterns match correctly.
   await probe(
     "queries: LIKE ... ESCAPE (like)",
     unsupported("function: 'like_escape' not found", "doltgresql#3099"),
@@ -1376,13 +897,132 @@ async function runDeviationBattery(): Promise<void> {
     unsupported("function: 'ilike_escape' not found", "doltgresql#3099"),
     [String.raw`SELECT 'Alice' ILIKE 'a%' ESCAPE '\' AS matched`],
   );
-  // `materializeIndexes()` refreshes statistics this way after it creates an index, and
-  // degrades to a warning when the statement fails. Plain `ANALYZE t` is accepted. Fixed
-  // on main by #3920, after 1.5.2.
   await probe(
-    "statistics: ANALYZE (SKIP_LOCKED)",
-    fixedUnreleased('at or near "(": syntax error', "doltgresql#3918"),
-    [...PROBE_SETUP, `ANALYZE (SKIP_LOCKED) "probe_rows"`],
+    "queries: LIKE and ILIKE escape with a backslash by default",
+    SUPPORTED,
+    [
+      String.raw`SELECT 'a%b' LIKE 'a\%b' AS a, 'axb' LIKE 'a\%b' AS b,
+        'a_b' ILIKE 'A\_b' AS c, 'axb' ILIKE 'A\_b' AS d`,
+    ],
+    [{ a: true, b: false, c: true, d: false }],
+  );
+  // `materializeIndexes()` refreshes statistics this way after it creates an index.
+  await probe("statistics: ANALYZE (SKIP_LOCKED)", SUPPORTED, [
+    ...PROBE_SETUP,
+    `ANALYZE (SKIP_LOCKED) "probe_rows"`,
+  ]);
+  await probeQueryDefects();
+  await probeMissingStatementForms();
+}
+
+const UNFILED = "no upstream issue";
+
+/** Statements the engine accepts and answers wrongly, or breaks on because of an index. */
+async function probeQueryDefects(): Promise<void> {
+  // Silent: one stored row comes back twice when the planner reads `v IS NULL OR v <= k`
+  // through this composite index. Every current or valid-time read carries that shape on
+  // `valid_from`, and the edge endpoint indexes have it as a key column, so `degree()`
+  // over-counts. Present since at least 1.5.2.
+  await probe(
+    "queries: IS NULL OR <= through a composite index returns a row twice",
+    unsupported('unexpected probe rows: [{"id":1},{"id":1}]', UNFILED),
+    [
+      `DROP TABLE IF EXISTS "probe_null_range"`,
+      `CREATE TABLE "probe_null_range" ("id" INT PRIMARY KEY, "g" INT, "a" INT, "b" INT, "v" INT)`,
+      `CREATE INDEX "probe_null_range_i" ON "probe_null_range" ("g", "a", "b", "v")`,
+      `INSERT INTO "probe_null_range" VALUES (1, 1, 1, 1, 1)`,
+      `SELECT "id" FROM "probe_null_range" WHERE "g" = 1 AND ("v" IS NULL OR "v" <= 5)`,
+    ],
+    [{ id: 1 }],
+  );
+  // A declared property index is an expression index, and `bulkFindByIndex` orders by an
+  // alias beside it.
+  await probe(
+    "queries: ORDER BY an output alias beside an expression index",
+    unsupported('column "!hidden!probe_alias_sort_i!0!0"', UNFILED),
+    [
+      `DROP TABLE IF EXISTS "probe_alias_sort"`,
+      `CREATE TABLE "probe_alias_sort" ("id" INT PRIMARY KEY, "n" INT)`,
+      `CREATE INDEX "probe_alias_sort_i" ON "probe_alias_sort" ((CASE WHEN "n" > 0 THEN "n" END))`,
+      `SELECT "id", "n" AS "p" FROM "probe_alias_sort" ORDER BY "p"`,
+    ],
+  );
+}
+
+/** Functions and statement forms that TypeGraph's PostgreSQL paths send. */
+async function probeMissingStatementForms(): Promise<void> {
+  await probe(
+    "writes: UPDATE ... RETURNING inside WITH",
+    unsupported(
+      "unsupported CTE statement type: *tree.Update",
+      "doltgresql#3099",
+    ),
+    [
+      ...PROBE_SETUP,
+      `WITH "updated" AS (UPDATE "probe_rows" SET "version" = 2 RETURNING *)
+       SELECT "id" FROM "updated"`,
+    ],
+  );
+  await probe("writes: INSERT, UPDATE and DELETE after WITH", SUPPORTED, [
+    ...PROBE_SETUP,
+    `WITH "given" AS (SELECT 'b' AS "id", 5 AS "version")
+     INSERT INTO "probe_rows" ("id", "version") SELECT "id", "version" FROM "given"`,
+    `WITH "given" AS (SELECT 'b' AS "id", 6 AS "version")
+     UPDATE "probe_rows" SET "version" = "given"."version" FROM "given"
+     WHERE "probe_rows"."id" = "given"."id"`,
+    `WITH "given" AS (SELECT 'b' AS "id")
+     DELETE FROM "probe_rows" WHERE "id" IN (SELECT "id" FROM "given")`,
+  ]);
+  await probe(
+    "bulk writes: json_populate_recordset",
+    unsupported("table function: 'json_populate_recordset' not found", UNFILED),
+    [
+      ...PROBE_SETUP,
+      `SELECT "id" FROM json_populate_recordset(
+         (SELECT stored FROM "probe_rows" AS stored WHERE FALSE), '[{"id":"b"}]'::json)`,
+    ],
+  );
+  await probe(
+    "erase() and packed lists: jsonb_array_elements_text",
+    unsupported(
+      "table function: 'jsonb_array_elements_text' not found",
+      UNFILED,
+    ),
+    [`SELECT value FROM jsonb_array_elements_text('["a"]'::jsonb) AS t(value)`],
+  );
+  await probe(
+    "erase(): jsonb_path_query",
+    unsupported("function: 'jsonb_path_query' not found", UNFILED),
+    [`SELECT jsonb_path_query('{"a":["b"]}'::jsonb, '$.**')`],
+  );
+  await probe(
+    "history: isfinite (the atomic-clock commit)",
+    unsupported("function: 'isfinite' not found", UNFILED),
+    [`SELECT isfinite(now())`],
+  );
+  await probe(
+    "queries: jsonb @> (array contains, containsAny, containsAll)",
+    unsupported("JSON contains is not yet supported", UNFILED),
+    [`SELECT '["a"]'::jsonb @> '["a"]'::jsonb`],
+  );
+  await probe(
+    "queries: make_interval (date predicates)",
+    unsupported("named argument notation is not yet supported", UNFILED),
+    [`SELECT make_interval(hours => 1)`],
+  );
+  // `SELECT $1 * 1.5` works: only beside the subquery is the parameter taken for text.
+  await probe(
+    "algorithms: untyped parameter beside a scalar subquery (pageRank)",
+    unsupported("operator does not exist: text * double precision", UNFILED),
+    [
+      `DROP TABLE IF EXISTS "probe_untyped"`,
+      `CREATE TABLE "probe_untyped" ("a" DOUBLE PRECISION)`,
+      `INSERT INTO "probe_untyped" VALUES (1)`,
+      {
+        text: `SELECT $1 * (SELECT COALESCE(SUM("a"), 0.0) FROM "probe_untyped")`,
+        values: [0.8],
+      },
+    ],
   );
 }
 
@@ -1443,7 +1083,7 @@ async function probeCheckBesideExpressionIndex(): Promise<void> {
     try {
       await client.end();
     } catch {
-      // Intentionally ignored: see probeMatchIdentityCheck.
+      // Intentionally ignored: a failed connection is already closed.
     }
   }
 }
@@ -1523,13 +1163,10 @@ async function runDeclarationMatrix(pool: Pool): Promise<void> {
       });
     } catch (error) {
       const detail = describeError(error);
-      // The two recognized build-dependent blockers are expected states, not failures: a
-      // `FOR UPDATE` refusal is the row-lock half of #2600, and the boolean/text parse is
-      // #3324 on a build without its fix.
+      // A missing row lock or two-argument advisory lock (doltgresql#2600) is a pin.
       const expected =
         detail.includes("locking clauses are not yet supported") ||
-        detail.includes("pg_advisory_xact_lock(integer, integer)") ||
-        (detail.includes("boolean = text") && !matchIdentityCheckParses);
+        detail.includes("pg_advisory_xact_lock(integer, integer)");
       results.push({
         step: name,
         outcome: expected ? "pass" : "fail",
@@ -1551,14 +1188,24 @@ const WALK_STEPS: readonly string[] = [
   "query whereNode predicate (JSON extract)",
   "query orderBy + limit",
   "update node",
+  "update node (inside a transaction)",
   "transaction (multi-write commit)",
   "1-hop traversal query",
   "edge findFrom",
   "subgraph extraction (WITH RECURSIVE)",
   "soft delete + visibility",
   "delete protection (connected edges refuse delete)",
+  "string predicate (contains)",
+  "edge update + delete (inside a transaction)",
+  "edge getOrCreateByEndpoints (create)",
+  "bulkCreate nodes",
+  "history: create + update, then read the earlier revision",
+  "history: bulkCreate",
+  "history: bulkUpsertById over an existing node",
+  "history: erase()",
   "system indexes: materialized (ADD COLUMN IF NOT EXISTS)",
   "typed row/commit-time: concurrent increments + retry",
+  "typed row/commit-time: edge create racing an endpoint delete",
   "dolt: commit baseline on main",
   `dolt: create branch '${DEMO_BRANCH}'`,
   "dolt: TypeGraph store on branch-pinned connection",
@@ -1572,8 +1219,7 @@ const WALK_STEPS: readonly string[] = [
 
 /**
  * Why a `revisionTracking: true` store cannot journal a write, by the error that surfaces.
- * Ordered as an engine meets them: each one masks the next. 1.5.0 released the fixes for
- * the three earlier gaps (#3466, #3545, #3546), so their probes above are support checks.
+ * Ordered as an engine meets them: each one masks the next.
  */
 const REVISION_JOURNAL_GAPS: readonly Readonly<{
   message: string;
@@ -1795,20 +1441,14 @@ async function probeTypedCommitTimeRetry(pool: Pool): Promise<void> {
         0,
       );
       const retried = counter?.value === 2 && totalAttempts === 3;
-      const lost = counter?.value === 1 && totalAttempts === 2;
-      // On main, differing metadata timestamps can incidentally cause a conflict.
-      // The raw same-value fence races, not this typed update alone, pin the fence.
-      if (
-        count !== 3 ||
-        (EXPECT_COMMIT_TIME_CONFLICT ? !retried : !retried && !lost)
-      ) {
+      // Differing metadata timestamps can cause a conflict of their own. The raw
+      // same-value fence races, not this typed update alone, pin the fence.
+      if (count !== 3 || !retried) {
         throw new Error(
           `unexpected typed retry result: ${JSON.stringify({ value: counter?.value, count, attempts })}`,
         );
       }
-      return retried ?
-          "two successful increments, value 2, three callback attempts, exactly two writer markers: loser retried on fresh state"
-        : "two successful increments, value 1, two callback attempts: the declared optimistic tier cannot repair an undetected conflict";
+      return "two successful increments, value 2, three callback attempts, exactly two writer markers: loser retried on fresh state";
     },
   );
 }
@@ -1821,10 +1461,9 @@ async function probeTypedCommitTimeRetry(pool: Pool): Promise<void> {
  * fence row and hide whether the node fences work. Each transaction finishes its write
  * and waits for the other before committing, so neither can see the other's commit.
  *
- * With doltgresql#3887 the later COMMIT fails 40001 on bob's fence row and the loser replays: a
- * replayed edge create is refused (EndpointNotFoundError), a replayed delete cascades
- * the edge it now sees. On releases through 1.5.2 both commit and the edge dangles; that is the same
- * undetected conflict the raw fence races pin, so the default run accepts it.
+ * The later COMMIT fails 40001 on bob's fence row and the loser replays: a replayed edge
+ * create is refused (EndpointNotFoundError), a replayed delete cascades the edge it now
+ * sees.
  */
 async function probeTypedEndpointRace(pool: Pool): Promise<void> {
   await step(
@@ -1937,23 +1576,187 @@ async function probeTypedEndpointRace(pool: Pool): Promise<void> {
         observed.dangling === 0 &&
         !observed.bobLive &&
         (edgeRefusedOnReplay || deleteCascadedOnReplay);
-      const leaked =
-        edgeOutcome.status === "fulfilled" &&
-        attempts.edge === 1 &&
-        attempts.delete === 1 &&
-        observed.dangling === 1;
-      if (EXPECT_COMMIT_TIME_CONFLICT ? !sound : !sound && !leaked) {
+      if (!sound) {
         throw new Error(
           `unexpected endpoint race result: ${JSON.stringify(observed)}`,
         );
-      }
-      if (!sound) {
-        return "both committed, one live edge on deleted bob: the declared optimistic tier cannot repair an undetected fence-row conflict";
       }
       return edgeRefusedOnReplay ?
           "delete committed first; the edge create's COMMIT failed on bob's fence row and its replay was refused with EndpointNotFoundError; no dangling edge"
         : "edge committed first; the delete's COMMIT failed on bob's fence row and its replay cascaded the edge; no dangling edge";
     },
+  );
+}
+
+type WalkStore = Store<typeof graph>;
+
+/** Two fresh people, so a step's edge does not change what the walk counts. */
+async function createPair(store: WalkStore) {
+  const from = await store.nodes.Person.create({
+    name: "Pair from",
+    email: "from@example.com",
+  });
+  const to = await store.nodes.Person.create({
+    name: "Pair to",
+    email: "to@example.com",
+  });
+  return [from, to] as const;
+}
+
+function writeInsideWithGap(detail: string): string | undefined {
+  return detail.includes("unsupported CTE statement type: *tree.") ?
+      "blocked (doltgresql#3099): the statement places a write inside WITH. TypeGraph has " +
+        "the separate statements and chooses them by dialect, with no declaration for it."
+    : undefined;
+}
+
+function jsonRowsGap(detail: string): string | undefined {
+  return detail.includes("'json_populate_recordset' not found") ?
+      `blocked (${UNFILED}): batch rows travel as one JSON parameter. TypeGraph has the ` +
+        "VALUES form and chooses it by dialect, with no declaration for it."
+    : undefined;
+}
+
+function rowLockGap(detail: string): string | undefined {
+  return detail.includes("locking clauses are not yet supported") ?
+      "blocked in TypeGraph: this statement takes its row lock from the dialect instead of " +
+        "from the declared `row` write fence, which has no row-lock clause."
+    : undefined;
+}
+
+/**
+ * The write paths that send the most PostgreSQL-specific SQL. A history store runs the
+ * recorded commit beside each write, so it gets a graph of its own.
+ */
+async function runWritePathSteps(
+  store: WalkStore,
+  backend: ReturnType<typeof createPostgresBackend>,
+): Promise<void> {
+  await stepAllowingPinnedGap(
+    "string predicate (contains)",
+    async () => {
+      const rows = await store
+        .query()
+        .from("Person", "p")
+        .whereNode("p", (person) => person.name.contains("ALICE"))
+        .select((ctx) => ctx.p.name)
+        .execute();
+      return rows.length === 1 ?
+          "one match"
+        : `ERROR: ${String(rows.length)} matches`;
+    },
+    (detail) =>
+      detail.includes("'ilike_escape' not found") ?
+        "blocked (doltgresql#3099): the compiled ILIKE declares its escape character. " +
+        "PostgreSQL and Doltgres both assume that character when none is declared."
+      : undefined,
+  );
+
+  await step("edge update + delete (inside a transaction)", async () => {
+    const [from, to] = await createPair(store);
+    const edge = await store.edges.knows.create(from, to, { since: "1" });
+    await store.transaction((tx) =>
+      tx.edges.knows.update(edge.id, { since: "2" }),
+    );
+    const updated = await store.edges.knows.getById(edge.id);
+    await store.transaction((tx) => tx.edges.knows.delete(edge.id));
+    const deleted = await store.edges.knows.getById(edge.id);
+    return updated?.since === "2" && deleted === undefined ?
+        "updated, then deleted"
+      : "ERROR: the edge does not hold what was written";
+  });
+
+  await stepAllowingPinnedGap(
+    "edge getOrCreateByEndpoints (create)",
+    async () => {
+      const [from, to] = await createPair(store);
+      const result = await store.edges.knows.getOrCreateByEndpoints(from, to, {
+        since: "1",
+      });
+      return result.action;
+    },
+    writeInsideWithGap,
+  );
+
+  await stepAllowingPinnedGap(
+    "bulkCreate nodes",
+    async () => {
+      const created = await store.nodes.Person.bulkCreate([
+        { props: { name: "Bulk 1", email: "bulk1@example.com" } },
+        { props: { name: "Bulk 2", email: "bulk2@example.com" } },
+      ]);
+      return `created ${String(created.length)}`;
+    },
+    jsonRowsGap,
+  );
+
+  const [history] = await createAdapterStoreWithSchema(historyGraph, backend, {
+    history: true,
+  });
+  const person = await history.nodes.Person.create({
+    name: "Before",
+    email: "history@example.com",
+  });
+
+  await step(
+    "history: create + update, then read the earlier revision",
+    async () => {
+      const before = await history.recordedNow();
+      if (before === undefined) return "ERROR: the create recorded nothing";
+      await history.nodes.Person.update(person.id, { name: "After" });
+      const earlier = await history
+        .asOfRecorded(before)
+        .nodes.Person.getById(person.id);
+      const current = await history.nodes.Person.getById(person.id);
+      return earlier?.name === "Before" && current?.name === "After" ?
+          "the earlier revision reads Before, the current one After"
+        : `ERROR: read ${String(earlier?.name)}, then ${String(current?.name)}`;
+    },
+  );
+
+  await stepAllowingPinnedGap(
+    "history: bulkCreate",
+    async () => {
+      const created = await history.nodes.Person.bulkCreate([
+        { props: { name: "Bulk 1", email: "bulk1@example.com" } },
+        { props: { name: "Bulk 2", email: "bulk2@example.com" } },
+      ]);
+      return `created ${String(created.length)}`;
+    },
+    jsonRowsGap,
+  );
+
+  await stepAllowingPinnedGap(
+    "history: bulkUpsertById over an existing node",
+    async () => {
+      const [upserted] = await history.nodes.Person.bulkUpsertById([
+        {
+          id: person.id,
+          props: { name: "Upserted", email: "history@example.com" },
+        },
+      ]);
+      return upserted?.name === "Upserted" ?
+          `version ${String(upserted.meta.version)}`
+        : "ERROR: the upsert did not apply";
+    },
+    rowLockGap,
+  );
+
+  // Three engine or TypeGraph gaps in turn: this one, then jsonb_path_query, and the row lock
+  // on edge claims (see `rowLockGap`) when the node has edges.
+  await stepAllowingPinnedGap(
+    "history: erase()",
+    async () => {
+      const report = await history.erase([{ kind: "Person", id: person.id }]);
+      const found = await history.nodes.Person.getById(person.id);
+      return found === undefined && report.removed.recordedNodes > 0 ?
+          `removed ${String(report.removed.recordedNodes)} recorded rows`
+        : "ERROR: the node or its history is still there";
+    },
+    (detail) =>
+      detail.includes("jsonb_array_elements_text") ?
+        `blocked (${UNFILED}): the statement unpacks its id list with jsonb_array_elements_text`
+      : undefined,
   );
 }
 
@@ -1967,30 +1770,6 @@ async function runSmoke(pool: Pool, branchPool: Pool): Promise<void> {
   await runDeclarationMatrix(pool);
 
   // === The typed store walk ===
-  //
-  // The walk now RUNS on a build carrying the doltgresql#3324 fix, and is skipped with a
-  // named reason on one that does not. It is not pinned to "blocked": a build where it
-  // passes is the desired end state, and a build where it fails on the match-identity CHECK
-  // says exactly which upstream issue stands in the way.
-  if (!matchIdentityCheckParses) {
-    const reason =
-      "not measured: this build lacks the doltgresql#3324 bracket fix (released in 1.4.0), so every edge write " +
-      "fails on the match-identity CHECK (the declaration matrix above records the block; " +
-      "the store does construct and node writes do run)";
-    results.push({
-      step: "schema bootstrap (DDL + ensureSchema)",
-      outcome: "skip",
-      detail: reason,
-    });
-    for (const name of WALK_STEPS) {
-      skip(name, reason);
-    }
-    // Act 2 does not depend on the walk: history constructs, revisionTracking reports its
-    // own gap, and identity is refused, whether or not edge writes work.
-    await runPostureGates(backend);
-    return;
-  }
-
   const bootstrap = await createAdapterStoreWithSchema(graph, backend, {}).then(
     (value) => ({ ok: true as const, value }),
     (error: unknown) => ({ ok: false as const, detail: describeError(error) }),
@@ -2076,11 +1855,28 @@ async function runSmoke(pool: Pool, branchPool: Pool): Promise<void> {
       : undefined,
   );
 
-  await step("update node", async () => {
+  await stepAllowingPinnedGap(
+    "update node",
+    async () => {
+      if (!alice) throw new Error("prerequisite create failed");
+      await store.nodes.Person.update(alice.id, { name: "Alice Prime" });
+      const found = await store.nodes.Person.getById(alice.id);
+      return `name now: ${found?.name ?? "MISSING"}`;
+    },
+    writeInsideWithGap,
+  );
+
+  // The same update joins its transaction as separate statements, with no write in a CTE.
+  await step("update node (inside a transaction)", async () => {
     if (!alice) throw new Error("prerequisite create failed");
-    await store.nodes.Person.update(alice.id, { name: "Alice Prime" });
-    const found = await store.nodes.Person.getById(alice.id);
-    return `name now: ${found?.name ?? "MISSING"}`;
+    const { id } = alice;
+    await store.transaction((tx) =>
+      tx.nodes.Person.update(id, { name: "Alice Prime" }),
+    );
+    const found = await store.nodes.Person.getById(id);
+    return found?.name === "Alice Prime" ?
+        "name now: Alice Prime"
+      : `ERROR: name is ${found?.name ?? "MISSING"}`;
   });
 
   await step("transaction (multi-write commit)", async () => {
@@ -2160,8 +1956,8 @@ async function runSmoke(pool: Pool, branchPool: Pool): Promise<void> {
       : undefined,
   );
 
-  // 1.3.3 closed the system-index gap: `ADD COLUMN IF NOT EXISTS` works, so this now
-  // materializes rather than degrading.
+  await runWritePathSteps(store, backend);
+
   await step(
     "system indexes: materialized (ADD COLUMN IF NOT EXISTS)",
     async () => {
