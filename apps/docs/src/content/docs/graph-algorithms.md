@@ -731,13 +731,19 @@ seed identities. `widestPathScores` likewise takes a source with both kind and I
 ```typescript
 const alice = await store.nodes.Person.getById(aliceId);
 
-// All equivalent
+// Equivalent while no other kind has a node with these IDs
 store.algorithms.canReach(alice, bobId, { edges: ["knows"] });
 store.algorithms.canReach(alice.id, bobId, { edges: ["knows"] });
 store.algorithms.canReach(aliceId, { id: bobId }, {
   edges: ["knows"],
 });
 ```
+
+Nodes of different kinds can share an ID. An object that carries a `kind` names exactly that
+`(kind, id)` node, and a kind the graph does not register throws `KindNotFoundError`. A raw ID, or an
+object without a `kind`, names every visible node that holds the ID: traversals start from or stop at any
+of them, and `degree` counts the edges of all of them. A zero-hop path exists only when the source and the
+target name the same node, not when two nodes merely share an ID.
 
 ## Direction and Cycles
 

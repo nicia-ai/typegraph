@@ -3,8 +3,13 @@ import {
   asCompiledControlRowsSql,
   asCompiledReadRowsSql,
 } from "../../query/sql-intent";
-import { requireDefined } from "../../utils/presence";
-import type { AlgorithmContext, InternalTraversalOptions } from "./context";
+import {
+  type AlgorithmContext,
+  compileEndpointFilter,
+  endpointNames,
+  type InternalTraversalOptions,
+  type ResolvedNodeEndpoint,
+} from "./context";
 import {
   compareNodeIdentity,
   compileWorkingTableEdgeExpansion,
@@ -18,6 +23,7 @@ import {
   nodeIdentityKeyFromRow,
   reduceExpandedWorkingSet,
   runIterativeGraphOperation,
+  smallestSharedNode,
   supportsTemporaryIteration,
   withInlineIterativeGraphOperation,
 } from "./iterative-graph-operation";
@@ -73,38 +79,38 @@ type FrontierRound = Readonly<{
 
 export async function findReachableNodes(
   ctx: AlgorithmContext,
-  sourceId: string,
+  source: ResolvedNodeEndpoint,
   maxHops: number,
   options: InternalTraversalOptions,
 ): Promise<readonly ReachableNode[]> {
   if (supportsTemporaryIteration(ctx)) {
-    return findReachableNodesInWorkingTable(ctx, sourceId, maxHops, options);
+    return findReachableNodesInWorkingTable(ctx, source, maxHops, options);
   }
-  return findReachableNodesInline(ctx, sourceId, maxHops, options);
+  return findReachableNodesInline(ctx, source, maxHops, options);
 }
 
 export async function findShortestPath(
   ctx: AlgorithmContext,
-  sourceId: string,
-  targetId: string,
+  source: ResolvedNodeEndpoint,
+  target: ResolvedNodeEndpoint,
   maxHops: number,
   options: InternalTraversalOptions,
 ): Promise<ShortestPathResult | undefined> {
   if (supportsTemporaryIteration(ctx)) {
     return findShortestPathInWorkingTable(
       ctx,
-      sourceId,
-      targetId,
+      source,
+      target,
       maxHops,
       options,
     );
   }
-  return findShortestPathInline(ctx, sourceId, targetId, maxHops, options);
+  return findShortestPathInline(ctx, source, target, maxHops, options);
 }
 
 async function findReachableNodesInWorkingTable(
   ctx: AlgorithmContext,
-  sourceId: string,
+  source: ResolvedNodeEndpoint,
   maxHops: number,
   options: InternalTraversalOptions,
 ): Promise<readonly ReachableNode[]> {
@@ -113,7 +119,7 @@ async function findReachableNodesInWorkingTable(
     maxIterations: maxHops,
     createWorkingTable,
     async initialize(context) {
-      const seeded = await seedWorkingSide(context, sourceId, "forward");
+      const seeded = await seedWorkingSide(context, source, "forward");
       return {
         depth: 0,
         frontierCount: seeded.length,
@@ -156,8 +162,8 @@ async function findReachableNodesInWorkingTable(
 
 async function findShortestPathInWorkingTable(
   ctx: AlgorithmContext,
-  sourceId: string,
-  targetId: string,
+  source: ResolvedNodeEndpoint,
+  target: ResolvedNodeEndpoint,
   maxHops: number,
   options: InternalTraversalOptions,
 ): Promise<ShortestPathResult | undefined> {
@@ -166,14 +172,15 @@ async function findShortestPathInWorkingTable(
     maxIterations: maxHops,
     createWorkingTable,
     async initialize(context) {
-      const forwardSeeds = await seedWorkingSide(context, sourceId, "forward");
-      const reverseSeeds = await seedWorkingSide(context, targetId, "reverse");
+      const forwardSeeds = await seedWorkingSide(context, source, "forward");
+      const reverseSeeds = await seedWorkingSide(context, target, "reverse");
+      const shared = smallestSharedNode(forwardSeeds, reverseSeeds);
       return {
         forwardDepth: 0,
         reverseDepth: 0,
         forwardFrontierCount: forwardSeeds.length,
         reverseFrontierCount: reverseSeeds.length,
-        meeting: findSeedMeeting(forwardSeeds, reverseSeeds),
+        meeting: shared === undefined ? undefined : { ...shared, depth: 0 },
         workingTableSize: forwardSeeds.length + reverseSeeds.length,
       };
     },
@@ -253,11 +260,11 @@ function createWorkingTable(context: IterativeGraphRunContext) {
  */
 async function seedWorkingSide(
   context: IterativeGraphRunContext,
-  nodeId: string,
+  endpoint: ResolvedNodeEndpoint,
   side: WorkingSide,
-): Promise<readonly SeededRow[]> {
+): Promise<readonly PathNode[]> {
   const { operation, workingTable, graphId, runId } = context;
-  return context.backend.execute<SeededRow>(
+  const rows = await context.backend.execute<SeededRow>(
     asCompiledControlRowsSql(sql`
       INSERT INTO ${workingTable}
         (graph_id, run_id, side, node_id, node_kind, depth,
@@ -265,39 +272,13 @@ async function seedWorkingSide(
       SELECT ${graphId}, ${runId}, ${side}, n.id, n.kind, 0, NULL, NULL
       FROM ${operation.schema.nodesTable} n
       WHERE n.graph_id = ${graphId}
-        AND n.id = ${nodeId}
+        AND ${compileEndpointFilter(endpoint, sql`n.id`, sql`n.kind`)}
         AND ${operation.nodeTemporalFilter}
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     `),
   );
-}
-
-/**
- * Detects the depth-zero meeting for bidirectional search: a node seeded on
- * both sides (source equals target, possibly across kinds sharing that id).
- * Ties break by node id then kind in code-point order — deterministic
- * and identical on both backends, unlike the collation-dependent SQL probe
- * this replaced.
- */
-function findSeedMeeting(
-  forwardSeeds: readonly SeededRow[],
-  reverseSeeds: readonly SeededRow[],
-): MeetingNode | undefined {
-  const reverseKeys = new Set(
-    reverseSeeds.map((row) =>
-      nodeIdentityKey({ id: row.node_id, kind: row.node_kind }),
-    ),
-  );
-  let meeting: MeetingNode | undefined;
-  for (const row of forwardSeeds) {
-    const candidate = { id: row.node_id, kind: row.node_kind, depth: 0 };
-    if (!reverseKeys.has(nodeIdentityKey(candidate))) continue;
-    if (meeting === undefined || compareNodeIdentity(candidate, meeting) < 0) {
-      meeting = candidate;
-    }
-  }
-  return meeting;
+  return rows.map((row) => ({ id: row.node_id, kind: row.node_kind }));
 }
 
 /**
@@ -509,18 +490,18 @@ async function readWorkingRows(
 
 async function findReachableNodesInline(
   ctx: AlgorithmContext,
-  sourceId: string,
+  source: ResolvedNodeEndpoint,
   maxHops: number,
   options: InternalTraversalOptions,
 ): Promise<readonly ReachableNode[]> {
   return withInlineIterativeGraphOperation(ctx, options, async (operation) => {
-    const sources = await fetchVisibleWorkingNodes(operation, [sourceId]);
+    const sources = await fetchVisibleWorkingNodes(operation, [source]);
     if (sources.length === 0) return [];
 
     const reached = new Map<NodeIdentityKey, ReachableNode>(
-      sources.map((source) => [
-        nodeIdentityKey(source),
-        { id: source.id, kind: source.kind, depth: 0 },
+      sources.map((node) => [
+        nodeIdentityKey(node),
+        { id: node.id, kind: node.kind, depth: 0 },
       ]),
     );
     let workingSet: readonly PathNode[] = sources;
@@ -552,21 +533,21 @@ async function findReachableNodesInline(
 
 async function findShortestPathInline(
   ctx: AlgorithmContext,
-  sourceId: string,
-  targetId: string,
+  source: ResolvedNodeEndpoint,
+  target: ResolvedNodeEndpoint,
   maxHops: number,
   options: InternalTraversalOptions,
 ): Promise<ShortestPathResult | undefined> {
   return withInlineIterativeGraphOperation(ctx, options, async (operation) => {
     const visibleNodes = await fetchVisibleWorkingNodes(operation, [
-      sourceId,
-      targetId,
+      source,
+      target,
     ]);
-    const sources = visibleNodes.filter((node) => node.id === sourceId);
-    const targets = visibleNodes.filter((node) => node.id === targetId);
+    const sources = visibleNodes.filter((node) => endpointNames(source, node));
+    const targets = visibleNodes.filter((node) => endpointNames(target, node));
     if (sources.length === 0 || targets.length === 0) return;
-    if (sourceId === targetId)
-      return { nodes: [requireDefined(sources[0])], depth: 0 };
+    const shared = smallestSharedNode(sources, targets);
+    if (shared !== undefined) return { nodes: [shared], depth: 0 };
 
     const forwardVisited = createVisitedMap(sources);
     const reverseVisited = createVisitedMap(targets);

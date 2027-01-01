@@ -5,10 +5,12 @@ import { assertRegisteredEdgeKinds } from "../registered-kinds";
 import {
   type AlgorithmContext,
   type InternalTemporalOptions,
+  type ResolvedNodeEndpoint,
+  resolveNodeEndpoint,
   resolveReadSchema,
   resolveTemporalFilter,
 } from "./context";
-import type { TraversalDirection } from "./types";
+import type { NodeIdentifier, TraversalDirection } from "./types";
 
 type InternalDegreeOptions = InternalTemporalOptions &
   Readonly<{
@@ -18,9 +20,10 @@ type InternalDegreeOptions = InternalTemporalOptions &
 
 export async function executeDegree(
   ctx: AlgorithmContext,
-  nodeId: string,
+  node: NodeIdentifier,
   options: InternalDegreeOptions = {},
 ): Promise<number> {
+  const endpoint = resolveNodeEndpoint(ctx, node);
   const direction = options.direction ?? "both";
   assertRegisteredEdgeKinds(ctx.graph, options.edges ?? []);
   const edgeKinds = options.edges ?? Object.keys(ctx.graph.edges);
@@ -28,86 +31,77 @@ export async function executeDegree(
   // without a round trip.
   if (edgeKinds.length === 0) return 0;
 
-  const schema = resolveReadSchema(ctx, options);
-  const whereClauses: SqlFragment[] = [
-    sql`graph_id = ${ctx.graphId}`,
-    resolveTemporalFilter(ctx, options),
-    compileDirectionFilter(ctx, direction, nodeId, schema.nodesTable),
-  ];
-  if (options.edges !== undefined) {
-    whereClauses.push(compileKindFilter(sql.raw("kind"), options.edges));
-  }
-
-  // COUNT(DISTINCT id) collapses self-loops (from === to === nodeId) to a
-  // single edge so they don't double-count under `"both"`.
-  const countExpr =
-    direction === "both" ? sql`COUNT(DISTINCT id)` : sql`COUNT(*)`;
-
-  const query = sql`SELECT ${countExpr} AS count FROM ${schema.edgesTable} WHERE ${sql.join(whereClauses, sql` AND `)}`;
-
   const rows = await ctx.backend.execute<Readonly<{ count: number | string }>>(
-    asCompiledReadRowsSql(query),
+    asCompiledReadRowsSql(
+      compileDegreeQuery(ctx, endpoint, direction, options),
+    ),
   );
   return Number(rows[0]?.count ?? 0);
 }
 
 /**
- * The counted node's own kind, as a scalar subquery.
- *
- * Every edge row stores the *actual* kind of each endpoint node — the write
- * path takes `from_kind` straight off the `from` node reference, and a node's
- * kind is immutable for the life of its id. So for any edge incident to
- * `nodeId`, the endpoint kind on `nodeId`'s side equals `nodeId`'s kind, and
- * nothing else. That makes this an equality the composite edge indexes seek on
- * directly, and it stays true no matter how the graph's endpoint declarations
- * evolve.
- *
- * (Enumerating the *declared* endpoint kinds instead — the shape this replaced
- * — held only for rows written under the current declaration. Narrow an edge's
- * `from: [Person]` to `from: [Employee]` and every `Person`-rooted edge already
- * on disk drops out of the filter, silently undercounting.)
- *
- * The subquery is uncorrelated, so both engines evaluate it once and treat the
- * result as a constant: Postgres hoists it to an InitPlan, SQLite runs it as a
- * one-shot scalar subquery. `LIMIT 1` is required in recorded-time mode, where
- * the resolved nodes relation holds one row per recorded version of the node.
- * An unknown `nodeId` yields NULL, and `from_kind = NULL` matches nothing —
- * degree 0, which is what a node that does not exist has.
+ * Counts each direction with its own index seek. Under `"both"` the incoming
+ * count leaves out the edges the outgoing count already holds, so a self-loop
+ * contributes once. Two seeks replace one `OR` over both sides because
+ * PostgreSQL cannot seek an index on a kind subquery inside an `OR`.
  */
-function nodeKindSubquery(
+function compileDegreeQuery(
   ctx: AlgorithmContext,
-  nodeId: string,
-  nodesTable: SqlFragment,
-): SqlFragment {
-  return sql`(SELECT kind FROM ${nodesTable} WHERE graph_id = ${ctx.graphId} AND id = ${nodeId} LIMIT 1)`;
-}
-
-/**
- * Direction filter shaped for the default edge indexes: the endpoint-kind
- * equality comes first so `edges_from_idx (graph_id, from_kind, from_id, …)`
- * / `edges_to_idx (graph_id, to_kind, to_id, …)` can seek — a bare
- * `from_id = ?` scans the whole edge partition because both indexes lead
- * with the kind column.
- */
-function compileDirectionFilter(
-  ctx: AlgorithmContext,
+  endpoint: ResolvedNodeEndpoint,
   direction: TraversalDirection,
-  nodeId: string,
-  nodesTable: SqlFragment,
+  options: InternalDegreeOptions,
 ): SqlFragment {
-  const nodeKind = nodeKindSubquery(ctx, nodeId, nodesTable);
-  const fromSide = sql`(from_kind = ${nodeKind} AND from_id = ${nodeId})`;
-  const toSide = sql`(to_kind = ${nodeKind} AND to_id = ${nodeId})`;
+  const schema = resolveReadSchema(ctx, options);
+  const sharedFilters = [
+    sql`graph_id = ${ctx.graphId}`,
+    resolveTemporalFilter(ctx, options),
+    ...(options.edges === undefined ?
+      []
+    : [compileKindFilter(sql.raw("kind"), options.edges)]),
+  ];
+  const countEdges = (...sideFilters: readonly SqlFragment[]): SqlFragment =>
+    sql`SELECT COUNT(*) AS count FROM ${schema.edgesTable} WHERE ${sql.join([...sharedFilters, ...sideFilters], sql` AND `)}`;
+
+  const kindFilter = compileEndpointKindFilter(
+    ctx,
+    endpoint,
+    schema.nodesTable,
+  );
+  const fromSide = sql`from_kind ${kindFilter} AND from_id = ${endpoint.id}`;
+  const toSide = sql`to_kind ${kindFilter} AND to_id = ${endpoint.id}`;
 
   switch (direction) {
     case "out": {
-      return fromSide;
+      return countEdges(fromSide);
     }
     case "in": {
-      return toSide;
+      return countEdges(toSide);
     }
     case "both": {
-      return sql`(${fromSide} OR ${toSide})`;
+      return sql`SELECT (${countEdges(fromSide)}) + (${countEdges(toSide, sql`NOT (${fromSide})`)}) AS count`;
     }
   }
+}
+
+/**
+ * The kinds the endpoint stands for, as the right-hand side of a comparison
+ * with `from_kind` / `to_kind`. The edge indexes `edges_from_idx (graph_id,
+ * from_kind, from_id, …)` and `edges_to_idx (graph_id, to_kind, to_id, …)`
+ * lead with the kind, so a bare `from_id = ?` scans the whole edge partition.
+ *
+ * An endpoint without a kind stands for every node holding the id. Their kinds
+ * are read from the nodes relation rather than from the declared edge
+ * endpoints: every edge row stores the actual kind of its endpoint node, and
+ * narrowing an edge's `from: [Person]` to `from: [Employee]` must not drop the
+ * `Person` edges already on disk. `IN` also ignores duplicates, which
+ * recorded-time mode produces with one row per recorded version of the node.
+ */
+function compileEndpointKindFilter(
+  ctx: AlgorithmContext,
+  endpoint: ResolvedNodeEndpoint,
+  nodesTable: SqlFragment,
+): SqlFragment {
+  return endpoint.kind === undefined ?
+      sql`IN (SELECT kind FROM ${nodesTable} WHERE graph_id = ${ctx.graphId} AND id = ${endpoint.id})`
+    : sql`= ${endpoint.kind}`;
 }
