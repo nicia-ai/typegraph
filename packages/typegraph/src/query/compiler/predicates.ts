@@ -15,6 +15,7 @@ import {
 } from "../../errors";
 import { requireDefined } from "../../utils/presence";
 import {
+  type AggregateComparisonPredicate,
   type AggregateExpr,
   type ArrayPredicate,
   type ExistsSubquery,
@@ -34,6 +35,7 @@ import {
   inSubqueryComparisonValueType,
   inSubqueryProjectsDateValue,
 } from "../compared-operands";
+import { applyAggregateFilter } from "../dialect/aggregate-filter";
 import {
   LIKE_ESCAPE_CHARACTER,
   nullIfTrailingLikeEscape,
@@ -55,7 +57,7 @@ import {
   isUnsupportedInSubqueryValueType,
 } from "../subquery-utils";
 import { validateAggregateOperand } from "./aggregate-validation";
-import { aliasColumnName } from "./alias-names";
+import { aliasColumnName, aliasCteName } from "./alias-names";
 import { readColumn, readUnresolvedColumn } from "./column-reads";
 import {
   compileDatabaseExpression,
@@ -584,11 +586,16 @@ export type PredicateCompilerContext = Readonly<{
   databaseExpressionAggregates?: boolean;
   /**
    * Resolves completed-match fields to the CTE carrying their columns. Read
-   * by database expressions and by the comparison, tuple-comparison and
-   * null-check predicates a keyset cursor is built from; the other predicate
-   * forms are never placed in a completed-match filter.
+   * by every predicate form: a keyset cursor places comparisons in a
+   * completed-match filter, and an aggregate's own filter may hold any
+   * predicate `whereNode()` accepts except a relevance one.
    */
   resolveFieldCteAlias?: FieldCteAliasResolver;
+  /**
+   * Resolves the alias an aggregate in HAVING reads to the CTE carrying its
+   * columns: an edge alias's columns live in its node's CTE.
+   */
+  resolveAggregateCteAlias?: FieldCteAliasResolver;
   /** Final recursive CTE qualifier used by completed-result expressions. */
   recursiveResultAlias?: string;
   /**
@@ -683,7 +690,7 @@ export function compilePredicateExpression(
       const field = compileFieldTextValue(
         expr.field,
         dialect,
-        undefined,
+        ctx.resolveFieldCteAlias?.(expr.field),
         undefined,
         cteColumnPrefix,
       );
@@ -759,7 +766,7 @@ export function compilePredicateExpression(
         expr.field,
         dialect,
         valueType,
-        undefined,
+        ctx.resolveFieldCteAlias?.(expr.field),
         undefined,
         cteColumnPrefix,
       );
@@ -821,15 +828,25 @@ export function compilePredicateExpression(
     }
 
     case "array_op": {
-      return compileArrayPredicate(expr, dialect, cteColumnPrefix);
+      return compileArrayPredicate(
+        expr,
+        dialect,
+        cteColumnPrefix,
+        ctx.resolveFieldCteAlias?.(expr.field),
+      );
     }
 
     case "object_op": {
-      return compileObjectPredicate(expr, dialect, cteColumnPrefix);
+      return compileObjectPredicate(
+        expr,
+        dialect,
+        cteColumnPrefix,
+        ctx.resolveFieldCteAlias?.(expr.field),
+      );
     }
 
     case "aggregate_comparison": {
-      return compileAggregatePredicate(expr, dialect);
+      return compileAggregatePredicate(expr, ctx);
     }
 
     case "exists": {
@@ -1089,11 +1106,12 @@ function compileArrayPredicate(
   expr: ArrayPredicate,
   dialect: DialectAdapter,
   cteColumnPrefix?: string,
+  cteAlias?: string,
 ): SqlFragment {
   const field = compileFieldJsonValue(
     expr.field,
     dialect,
-    undefined,
+    cteAlias,
     undefined,
     cteColumnPrefix,
   );
@@ -1145,10 +1163,11 @@ function compileObjectPredicate(
   expr: ObjectPredicate,
   dialect: DialectAdapter,
   cteColumnPrefix?: string,
+  cteAlias?: string,
 ): SqlFragment {
   const basePointer = getFieldPointer(expr.field);
   const pointer = joinJsonPointers(basePointer, expr.pointer);
-  const column = compileFieldColumn(expr.field, undefined, cteColumnPrefix);
+  const column = compileFieldColumn(expr.field, cteAlias, cteColumnPrefix);
 
   switch (expr.op) {
     case "hasKey":
@@ -1172,7 +1191,7 @@ function compileObjectPredicate(
         expr.field,
         dialect,
         valueType,
-        undefined,
+        cteAlias,
         pointer,
         cteColumnPrefix,
       );
@@ -1188,7 +1207,7 @@ function compileObjectPredicate(
       const arrayField = compileFieldJsonValue(
         expr.field,
         dialect,
-        undefined,
+        cteAlias,
         pointer,
         cteColumnPrefix,
       );
@@ -1209,27 +1228,18 @@ function compileObjectPredicate(
 }
 
 /**
- * AggregateExpr structure from AST.
- */
-type AggregateExprInput = Readonly<{
-  __type: "aggregate";
-  function: AggregateExpr["function"];
-  field: FieldRef;
-}>;
-
-/**
  * Compiles an aggregate comparison predicate.
  */
 function compileAggregatePredicate(
-  expr: {
-    __type: "aggregate_comparison";
-    op: string;
-    aggregate: AggregateExprInput;
-    value: LiteralValue;
-  },
-  dialect: DialectAdapter,
+  expr: AggregateComparisonPredicate,
+  ctx: PredicateCompilerContext,
 ): SqlFragment {
-  const aggregate = compileAggregateExpr(expr.aggregate, dialect);
+  const resolveFieldCteAlias =
+    ctx.resolveAggregateCteAlias ?? ctx.resolveFieldCteAlias;
+  const aggregate = compileAggregateExpr(expr.aggregate, {
+    ...ctx,
+    ...(resolveFieldCteAlias === undefined ? {} : { resolveFieldCteAlias }),
+  });
 
   const op = COMPARISON_OP_SQL[expr.op];
   if (!op) {
@@ -1238,24 +1248,35 @@ function compileAggregatePredicate(
     );
   }
 
-  const convertedValue = convertValueForSql(expr.value.value, dialect);
+  const convertedValue = convertValueForSql(expr.value.value, ctx.dialect);
   return sql`${aggregate} ${sql.raw(op)} ${convertedValue}`;
 }
 
 /**
- * Compiles an aggregate expression.
+ * Compiles an aggregate over completed matches, where an alias's columns are
+ * read from the CTE `ctx.resolveFieldCteAlias` names. The aggregate's own
+ * filter reads the same relation as its operand.
  */
-function compileAggregateExpr(
-  expr: AggregateExprInput,
-  dialect: DialectAdapter,
+export function compileAggregateExpr(
+  expr: AggregateExpr,
+  ctx: PredicateCompilerContext,
 ): SqlFragment {
   validateAggregateOperand(expr);
-  return compileLegacyAggregateExpression(expr, {
-    dialect,
-    resolveFieldCteAlias() {
-      return `cte_${expr.field.alias}`;
-    },
-  });
+  const resolveFieldCteAlias =
+    ctx.resolveFieldCteAlias ?? ((field) => aliasCteName(field.alias));
+  return applyAggregateFilter(
+    compileLegacyAggregateExpression(expr, {
+      dialect: ctx.dialect,
+      resolveFieldCteAlias,
+    }),
+    expr.filter === undefined ?
+      undefined
+    : compilePredicateExpression(expr.filter, {
+        ...ctx,
+        databaseExpressionAggregates: false,
+        resolveFieldCteAlias,
+      }),
+  );
 }
 
 /**
@@ -1317,7 +1338,7 @@ function compileInSubquery(
     expr.field,
     ctx.dialect,
     valueType,
-    undefined,
+    ctx.resolveFieldCteAlias?.(expr.field),
     undefined,
     ctx.cteColumnPrefix,
   );
@@ -1459,9 +1480,3 @@ export function extractFulltextMatchPredicates(
       "Use top-level AND combinations instead.",
   );
 }
-
-// ============================================================
-// Exports for aggregate compilation
-// ============================================================
-
-export { compileAggregateExpr };

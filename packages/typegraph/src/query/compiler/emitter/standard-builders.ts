@@ -35,7 +35,6 @@ import {
   reverseOrder,
 } from "../../order";
 import { sql, type SqlFragment } from "../../sql-fragment";
-import { validateAggregateOperand } from "../aggregate-validation";
 import {
   aliasColumnName,
   aliasCteName,
@@ -51,10 +50,7 @@ import {
   readEveryColumnOf,
   readUnqualifiedColumn,
 } from "../column-reads";
-import {
-  compileDatabaseExpression,
-  compileLegacyAggregateExpression,
-} from "../database-expressions";
+import { compileDatabaseExpression } from "../database-expressions";
 import { planIdentityFrontierExpansion } from "../identity-traversal";
 import { compileInverseTraversalDuplicateGuard } from "../inverse-traversal-guard";
 import { compileLimitOffsetClauses } from "../limit-offset";
@@ -69,6 +65,7 @@ import {
   type PredicateIndex,
 } from "../predicate-utils";
 import {
+  compileAggregateExpr,
   compileFieldValue,
   compilePredicateExpression,
   extractFulltextMatchPredicates,
@@ -665,21 +662,6 @@ export function buildStandardTraversalCte(
   `;
 }
 
-function compileAggregateExprFromSource(
-  expr: AggregateExpr,
-  dialect: DialectAdapter,
-  cteAliasOverride?: string,
-): SqlFragment {
-  validateAggregateOperand(expr);
-  const { field } = expr;
-  return compileLegacyAggregateExpression(expr, {
-    dialect,
-    resolveFieldCteAlias() {
-      return cteAliasOverride ?? aliasCteName(field.alias);
-    },
-  });
-}
-
 function compileProjectedSource(
   field: {
     cteAlias?: string;
@@ -711,7 +693,11 @@ function compileProjectedValue(
     return compileStandardDatabaseExpression(ast, field.source, ctx, cteAlias);
   }
   if (isAggregateExpr(field.source)) {
-    return compileAggregateExprFromSource(field.source, dialect, cteAlias);
+    return compileAggregateExpr(field.source, {
+      ...ctx,
+      resolveFieldCteAlias: (operand) =>
+        cteAlias ?? aliasCteName(operand.alias),
+    });
   }
   return compileFieldValue(
     field.source,
@@ -1471,9 +1457,12 @@ export function buildStandardHaving(
     return undefined;
   }
 
+  const aliases = buildAliasToCteMap(ast);
   const condition = compilePredicateExpression(ast.having, {
     ...ctx,
     databaseExpressionAggregates: true,
+    resolveAggregateCteAlias: (field) =>
+      aliases.get(field.alias) ?? aliasCteName(field.alias),
   });
   return sql`HAVING ${condition}`;
 }

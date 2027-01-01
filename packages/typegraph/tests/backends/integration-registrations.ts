@@ -84,6 +84,7 @@ import {
   registerErasureAuditIntegrationTests,
   registerErasureFloorIntegrationTests,
   registerExpressionSubqueryQueryIntegrationTests,
+  registerFilteredAggregateIntegrationTests,
   registerFirstSchemaInstallIntegrationTests,
   registerFreshCommandPortIntegrationTests,
   registerFulltextIntegrationTests,
@@ -235,6 +236,7 @@ const DEFAULT_REGISTRATION_WEIGHT = 8;
 export const INTEGRATION_REGISTRATIONS: readonly IntegrationRegistration[] = [
   { register: registerAggregateIntegrationTests, weight: 10 },
   { register: registerCollectionAggregateIntegrationTests, weight: 6 },
+  { register: registerFilteredAggregateIntegrationTests, weight: 6 },
   { register: registerDatabaseExpressionQueryIntegrationTests, weight: 4 },
   { register: registerMixedCaseAliasIntegrationTests },
   { register: registerGroupedSearchIntegrationTests },

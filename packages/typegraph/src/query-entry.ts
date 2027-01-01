@@ -199,6 +199,10 @@ export type {
   VectorSimilarityPredicate,
 } from "./query/ast";
 export type {
+  AggregateCountField,
+  AggregatePropertyField,
+} from "./query/builder/aggregates";
+export type {
   IsDynamicEdgeType,
   IsDynamicNodeType,
 } from "./query/builder/dynamic";
@@ -214,6 +218,7 @@ export type {
   AliasValue,
   FieldResult,
   PropertyValue,
+  ResolvedAggregateFields,
   WithAliasOptionality,
 } from "./query/builder/executable-aggregate-query";
 export type {
@@ -232,6 +237,14 @@ export type {
   ProjectedExpressionValue,
   ScalarExpressionSubqueryRelation,
 } from "./query/builder/expression-subqueries";
+export type {
+  AggregateFields,
+  AggregateFilterAccessor,
+  AggregateOptions,
+  AnyFilteredAggregateExpr,
+  FilteredAggregateComparison,
+  FilteredAggregateExpr,
+} from "./query/builder/filtered-aggregate";
 export type {
   AddedEntries,
   AliasKindIdentity,

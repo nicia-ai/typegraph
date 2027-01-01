@@ -65,6 +65,7 @@ export { registerEdgeTargetCardinalityTemporalIntegrationTests } from "./edge-ta
 export { registerErasureAuditIntegrationTests } from "./erasure-audit";
 export { registerErasureFloorIntegrationTests } from "./erasure-floor";
 export { registerExpressionSubqueryQueryIntegrationTests } from "./expression-subquery-queries";
+export { registerFilteredAggregateIntegrationTests } from "./filtered-aggregates";
 export { registerFirstSchemaInstallIntegrationTests } from "./first-schema-install";
 export type { IntegrationStore } from "./fixtures";
 export { integrationTestGraph } from "./fixtures";

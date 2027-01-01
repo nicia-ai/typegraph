@@ -1,5 +1,6 @@
 import { UnsupportedPredicateError } from "../../errors";
 import type {
+  AggregateExpr,
   FieldRef,
   NodePredicate,
   PredicateExpression,
@@ -42,8 +43,69 @@ function assertAliasPredicateReadsOnlyItsTarget(
 }
 
 /**
+ * The same rule for an aggregate's own filter: it reads only the alias the
+ * aggregate reads. The count fast path compiles the filter beside that
+ * alias's physical table, where another alias's column would be misread.
+ */
+function assertAggregateFilterReadsOnlyItsAlias(
+  aggregate: AggregateExpr,
+): void {
+  if (aggregate.filter === undefined) return;
+  const targetAlias = aggregate.field.alias;
+  visitAliasPredicateFields(aggregate.filter, (field) => {
+    if (field.alias === targetAlias) return;
+    throw new UnsupportedPredicateError(
+      `The where of ${aggregate.function}("${targetAlias}") reads alias "${field.alias}"; an aggregate's where can read only the alias it aggregates.`,
+      { targetAlias, readAlias: field.alias },
+      {
+        suggestion:
+          "To compare aliases, aggregate a conditional expression with aggregate((e) => ({ ... })).",
+      },
+    );
+  });
+}
+
+function visitComparedAggregates(
+  expression: PredicateExpression,
+  visit: (aggregate: AggregateExpr) => void,
+): void {
+  switch (expression.__type) {
+    case "aggregate_comparison": {
+      visit(expression.aggregate);
+      break;
+    }
+    case "not": {
+      visitComparedAggregates(expression.predicate, visit);
+      break;
+    }
+    case "and":
+    case "or": {
+      for (const operand of expression.predicates)
+        visitComparedAggregates(operand, visit);
+      break;
+    }
+    case "array_op":
+    case "between":
+    case "comparison":
+    case "database_expression_predicate":
+    case "exists":
+    case "fulltext_match":
+    case "in_subquery":
+    case "null_check":
+    case "object_op":
+    case "relevance_comparison":
+    case "string_op":
+    case "tuple_comparison":
+    case "vector_similarity": {
+      break;
+    }
+  }
+}
+
+/**
  * Applies {@link assertAliasPredicateReadsOnlyItsTarget} to every alias
- * predicate of a statement and of every subquery nested anywhere in it.
+ * predicate, and {@link assertAggregateFilterReadsOnlyItsAlias} to every
+ * aggregate, of a statement and of every subquery nested anywhere in it.
  *
  * It runs on the tree as the caller built it, before the compiler renames a
  * subquery's aliases: a rename can make a read of an outer alias spelled like
@@ -53,6 +115,14 @@ function assertAliasPredicateReadsOnlyItsTarget(
 export function assertAliasPredicatesReadOnlyTheirTarget(ast: QueryAst): void {
   for (const predicate of ast.predicates)
     assertAliasPredicateReadsOnlyItsTarget(predicate);
+  for (const { source } of ast.projection.fields) {
+    if (source.__type === "aggregate")
+      assertAggregateFilterReadsOnlyItsAlias(source);
+  }
+  if (ast.having !== undefined)
+    visitComparedAggregates(ast.having, (aggregate) => {
+      assertAggregateFilterReadsOnlyItsAlias(aggregate);
+    });
   visitNestedSubqueries(ast, (subquery) => {
     assertAliasPredicatesReadOnlyTheirTarget(subquery);
   });
@@ -135,6 +205,8 @@ function visitAliasPredicateFields(
     }
     case "aggregate_comparison": {
       visit(expression.aggregate.field);
+      if (expression.aggregate.filter !== undefined)
+        visitAliasPredicateFields(expression.aggregate.filter, visit);
       return;
     }
     case "and":

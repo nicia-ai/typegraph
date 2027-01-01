@@ -27,6 +27,10 @@ import { parseJsonPointer } from "../json-pointer";
 import { type CompiledSelectSql } from "../sql-intent";
 import { buildRowQueryAst } from "./ast-builder";
 import { buildCompileOptions } from "./compile-options";
+import {
+  type AggregateFields,
+  type AnyFilteredAggregateExpr,
+} from "./filtered-aggregate";
 import { getQueryBuilderInternalContext } from "./internal-context";
 import type {
   PreparedBindings,
@@ -136,17 +140,24 @@ export type AggregateFieldResult<
 
 /** Result type for aggregate queries, including SQL empty-set nullability. */
 export type AggregateResult<
-  R extends Record<string, FieldRef | AggregateExpr>,
+  R extends AggregateFields,
   Aliases extends AggregateAliasMap = AggregateAliasMap,
 > = {
   [K in keyof R]: R[K] extends AggregateExpr ?
     AggregateFieldResult<R[K], Aliases>
+  : R[K] extends AnyFilteredAggregateExpr ?
+    AggregateFieldResult<R[K]["aggregate"], Aliases>
   : R[K] extends FieldRef ? FieldResult<R[K], Aliases>
   : never;
 };
 
+/** The outputs of an aggregate query, their filters resolved to predicates. */
+export type ResolvedAggregateFields<R extends AggregateFields> = Readonly<
+  Record<keyof R, FieldRef | AggregateExpr>
+>;
+
 export type AggregateRelationFields<
-  R extends Record<string, FieldRef | AggregateExpr>,
+  R extends AggregateFields,
   Aliases extends AggregateAliasMap,
 > = { [K in keyof R]: DatabaseExpression<AggregateResult<R, Aliases>[K]> };
 
@@ -156,17 +167,21 @@ export type AggregateRelationFields<
 export class ExecutableAggregateQuery<
   G extends GraphDef,
   Aliases extends AggregateAliasMap,
-  R extends Record<string, FieldRef | AggregateExpr>,
+  R extends AggregateFields,
 > {
   readonly #config: QueryBuilderConfig;
   readonly #state: QueryBuilderState;
-  readonly #fields: R;
+  readonly #fields: ResolvedAggregateFields<R>;
   // Per-instance compiled placeholder template, reused across execute() calls
   // (see #resolveTemplate). NOT_COMPUTED = not yet built; undefined = no fast
   // path.
   #template: StatementTemplate | typeof NOT_COMPUTED | undefined = NOT_COMPUTED;
 
-  constructor(config: QueryBuilderConfig, state: QueryBuilderState, fields: R) {
+  constructor(
+    config: QueryBuilderConfig,
+    state: QueryBuilderState,
+    fields: ResolvedAggregateFields<R>,
+  ) {
     this.#config = config;
     this.#state = state;
     this.#fields = fields;
@@ -492,12 +507,12 @@ export class ExecutableAggregateQuery<
     }
 
     const ast = this.toAst();
-    // Aggregate queries expose no `.prepare()`, so a param() ref can never be
-    // bound — reject it with clear guidance instead of a downstream "missing
-    // binding" error once it reaches the template's placeholder fill.
+    // execute() takes no bindings, so reject a param() ref with clear guidance
+    // instead of a downstream "missing binding" error once it reaches the
+    // template's placeholder fill.
     if (hasParameterReferences(ast)) {
       throw new Error(
-        "Aggregate queries do not support param() references; bind a concrete value instead.",
+        "Aggregate queries do not support param() references in execute(); use .prepare().execute({...}) or bind a concrete value instead.",
       );
     }
 
