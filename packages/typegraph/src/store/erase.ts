@@ -21,6 +21,7 @@
 import { resolveCatalog } from "../backend/capabilities/catalog";
 import {
   MERGE_PROVENANCE_KIND,
+  type MergeProvenanceProps,
   provenanceGraphId,
   WORKING_COPY_LEDGER_TABLE,
 } from "../backend/copies-outside-graph";
@@ -50,6 +51,8 @@ import {
   type SqlSchema,
   storeOperationsTableName,
 } from "../query/compiler/schema";
+import { getDialect } from "../query/dialect";
+import { jsonPointer } from "../query/json-pointer";
 import { sql, type SqlFragment } from "../query/sql-fragment";
 import {
   asCompiledReadRowsSql,
@@ -121,13 +124,17 @@ export type ErasedRelation =
  * - `unattributedWorkingCopies`: working copies whose record does not say which
  *   graph they were made from.
  * - `storeOperations`: stored requests and results of durable operations.
- * - `provenanceSidecar`: stored contributions of earlier merges.
+ * - `provenanceSidecar`: stored contributions of earlier merges. `naming` is how
+ *   many of them name a node the call was given or deleted, or an edge it
+ *   removed, as the canonical entity or as a branch's source. A source id has no
+ *   kind, so one that only looks like an erased node's counts too. Edges a
+ *   previous call removed are not known, and not counted.
  * - `unattributedJournalEntries`: revision journal entries of deleted edges
  *   that have no recorded version, as of a time without history. An
  *   entry holds the edge's kind and id, and nothing says which nodes it joined.
  *
- * The counts are of the whole graph. They do not say that an erased node is in
- * any of them.
+ * Every `count` is of the whole graph. It does not say that an erased node is
+ * in any of them.
  */
 export type ErasureNotReached =
   | Readonly<{ place: "workingCopy"; allocationId: string }>
@@ -135,10 +142,10 @@ export type ErasureNotReached =
       place:
         | "unattributedWorkingCopies"
         | "storeOperations"
-        | "provenanceSidecar"
         | "unattributedJournalEntries";
       count: number;
-    }>;
+    }>
+  | Readonly<{ place: "provenanceSidecar"; count: number; naming: number }>;
 
 /** What one `store.erase()` did. It names none of the nodes it erased. */
 export type ErasureReport = Readonly<{
@@ -231,6 +238,7 @@ function createErasureStatements(
     target,
     graphId,
   );
+  const dialect = getDialect(target.dialect);
   const journal = sql.identifier(
     resolveRevisionChangesTableName(schema.tables),
   );
@@ -459,18 +467,71 @@ function createErasureStatements(
     },
     countStoreOperations: () =>
       count(sql.identifier(storeOperationsTableName(schema)), sql`TRUE`),
-    countProvenance: () =>
-      count(
-        schema.nodesTable,
-        sql`kind = ${MERGE_PROVENANCE_KIND}`,
-        provenanceGraphId(graphId),
-      ),
+
+    /** See {@link ErasureNotReached}, `provenanceSidecar`. */
+    async readProvenance(
+      references: readonly NodeKey[],
+      edgeIds: ReadonlySet<string>,
+    ): Promise<readonly ErasureNotReached[]> {
+      const countContributions = (where: SqlFragment): Promise<number> =>
+        count(
+          schema.nodesTable,
+          sql`kind = ${MERGE_PROVENANCE_KIND} AND ${where}`,
+          provenanceGraphId(graphId),
+        );
+      const contributions = await countContributions(sql`TRUE`);
+      if (contributions === 0) return [];
+      const field = (name: keyof MergeProvenanceProps): SqlFragment =>
+        dialect.jsonExtractText(sql`props`, jsonPointer([name]));
+      const names = (
+        role: MergeProvenanceProps["role"],
+        matches: readonly SqlFragment[],
+      ): SqlFragment =>
+        sql`(${field("role")} = ${role} AND (${sql.join(matches, sql` OR `)}))`;
+      const named = [
+        ...(references.length === 0 ?
+          []
+        : [
+            names("node", [
+              ...groupByKind(references).map(
+                ({ kind, ids }) =>
+                  sql`(${field("canonicalKind")} = ${kind} AND ${isPacked(field("canonicalId"), ids)})`,
+              ),
+              isPacked(
+                field("sourceId"),
+                references.map(({ id }) => id),
+              ),
+            ]),
+          ]),
+        ...(edgeIds.size === 0 ?
+          []
+        : [
+            names("edge", [
+              isPacked(field("canonicalId"), [...edgeIds]),
+              isPacked(field("sourceId"), [...edgeIds]),
+            ]),
+          ]),
+      ];
+      return [
+        {
+          place: "provenanceSidecar",
+          count: contributions,
+          naming:
+            named.length === 0 ?
+              0
+            : await countContributions(sql`(${sql.join(named, sql` OR `)})`),
+        },
+      ];
+    },
   };
 }
 
 /** `place` with its count, when there is something in it. */
 function counted(
-  place: Exclude<ErasureNotReached["place"], "workingCopy">,
+  place: Exclude<
+    ErasureNotReached["place"],
+    "workingCopy" | "provenanceSidecar"
+  >,
   count: number,
 ): readonly ErasureNotReached[] {
   return count === 0 ? [] : [{ place, count }];
@@ -562,6 +623,8 @@ type PendingErasure = Readonly<{
   requested: number;
   found: number;
   nodes: readonly NodeKey[];
+  /** `nodes`, and the nodes the call named that the graph does not hold. */
+  named: readonly NodeKey[];
   cascadedParts: number;
   live: LiveHoldings;
   identityRelations: PresentIdentityRelations;
@@ -628,6 +691,10 @@ export async function eraseNodes<G extends GraphDef>(
         remaining: 0,
         notReached: [
           ...notReached,
+          ...(await statements.readProvenance(
+            pending.named,
+            history.ids.edgeIds,
+          )),
           ...counted(
             "unattributedJournalEntries",
             await statements.countUnattributedEntries(),
@@ -669,7 +736,6 @@ export async function eraseNodes<G extends GraphDef>(
     const notReached: readonly ErasureNotReached[] = [
       ...(await readWorkingCopies(backend, graphId)),
       ...counted("storeOperations", await statements.countStoreOperations()),
-      ...counted("provenanceSidecar", await statements.countProvenance()),
     ];
     if (held.length === 0) {
       report = {
@@ -684,6 +750,7 @@ export async function eraseNodes<G extends GraphDef>(
         remaining: 0,
         notReached: [
           ...notReached,
+          ...(await statements.readProvenance(subjects, new Set())),
           ...counted(
             "unattributedJournalEntries",
             await statements.countUnattributedEntries(),
@@ -711,6 +778,7 @@ export async function eraseNodes<G extends GraphDef>(
         requested: subjects.length,
         found: held.length,
         nodes,
+        named: [...subjects, ...parts],
         cascadedParts: parts.length,
         live: await statements.readLive(nodes),
         identityRelations,

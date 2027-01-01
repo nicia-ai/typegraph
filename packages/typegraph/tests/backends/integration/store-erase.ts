@@ -32,6 +32,8 @@ import {
   openProvenanceStore,
   operateStore,
   persistProvenanceRecords,
+  readProvenance,
+  readProvenanceStore,
   unwrap,
 } from "../../../src/graph-merge";
 import { inspectGraphStorage } from "../../../src/maintenance";
@@ -111,12 +113,13 @@ const person = (id: string) =>
 /** Every row of every relation of the store's graph, as text. */
 export async function dumpGraph<G extends GraphDef>(
   store: Store<G> & Readonly<{ backend: GraphBackend }>,
+  backend = store.backend,
 ): Promise<Readonly<Record<string, readonly string[]>>> {
   const { relations } = await inspectGraphStorage(store);
   const dump: Record<string, readonly string[]> = {};
   for (const { relation, table, rows: count } of relations) {
     if (count === 0) continue;
-    const rows = await store.backend.execute<Readonly<Record<string, unknown>>>(
+    const rows = await backend.execute<Readonly<Record<string, unknown>>>(
       asCompiledRowsSql(
         sql`SELECT * FROM ${sql.identifier(table)} WHERE graph_id = ${store.graphId}`,
       ),
@@ -207,6 +210,29 @@ export function registerStoreEraseIntegrationTests(
     (await context.createHistoryStore(
       buildGraph(nextGraphId()),
     )) as unknown as EraseStore;
+
+  /** Stores what a merge with `persistProvenance` would, for a made-up branch. */
+  const persistContributions = async (
+    store: EraseStore,
+    contributions: readonly (readonly [
+      role: "node" | "edge",
+      canonicalKind: string,
+      canonicalId: string,
+      sourceId: string,
+    ])[],
+  ): Promise<void> => {
+    await persistProvenanceRecords(
+      await openProvenanceStore(context.getBackend(), store.graphId),
+      store.graphId,
+      contributions.map(([role, canonicalKind, canonicalId, sourceId]) => ({
+        role,
+        canonicalKind,
+        canonicalId,
+        branchId: asBranchId("branch"),
+        sourceId,
+      })),
+    );
+  };
 
   /** A journal keeps entries for every graph of its database. */
   const installJournal = () =>
@@ -490,26 +516,135 @@ export function registerStoreEraseIntegrationTests(
           },
         ),
       );
-      const sidecar = await openProvenanceStore(
-        context.getBackend(),
-        store.graphId,
-      );
-      await persistProvenanceRecords(sidecar, store.graphId, [
-        {
-          role: "node",
-          canonicalId: "annalise",
-          canonicalKind: "SePerson",
-          branchId: asBranchId("branch"),
-          sourceId: "annalise",
-        },
+      await persistContributions(store, [
+        ["node", "SePerson", "annalise", "annalise"],
       ]);
 
       const { notReached } = await store.erase([person("annalise")]);
 
       expect(notReached).toEqual([
         { place: "storeOperations", count: 1 },
-        { place: "provenanceSidecar", count: 1 },
+        { place: "provenanceSidecar", count: 1, naming: 1 },
       ]);
+    });
+
+    it("counts which merge contributions name what it erased", async () => {
+      const store = await createHistory();
+      await seedPeople(store);
+      // Only its recorded version still names this edge's end.
+      await store.edges.seKnows.hardDelete("annalise-bob" as never);
+      await persistContributions(store, [
+        ["node", "SePerson", "annalise", "other"],
+        ["node", "SePerson", "bob", "annalise"],
+        ["node", "SePerson", "never-held", "other"],
+        ["edge", "seKnows", "cid-annalise", "other"],
+        ["edge", "seKnows", "annalise-bob", "other"],
+        ["edge", "seKnows", "bob-cid", "cid-annalise"],
+        // None of these names an erased node or edge.
+        ["node", "SePerson", "bob", "bob"],
+        ["node", "SeVault", "annalise", "other"],
+        ["node", "SePerson", "cid-annalise", "cid-annalise"],
+        ["edge", "seKnows", "annalise", "annalise"],
+        ["edge", "seKnows", "bob-cid", "bob-cid"],
+      ]);
+      const sidecar = async (...references: readonly string[]) => {
+        const { notReached } = await store.erase(
+          references.map((id) => person(id)),
+        );
+        return notReached;
+      };
+
+      const report = await sidecar("annalise", "never-held");
+      expect(report).toEqual([
+        { place: "provenanceSidecar", count: 11, naming: 6 },
+      ]);
+      // The graph no longer knows the edges, but the nodes are still named.
+      expect(await sidecar("annalise", "never-held")).toEqual([
+        { place: "provenanceSidecar", count: 11, naming: 3 },
+      ]);
+      expect(await sidecar("nobody")).toEqual([
+        { place: "provenanceSidecar", count: 11, naming: 0 },
+      ]);
+    });
+
+    it("counts merge contributions that name an erased composition part", async () => {
+      const store = await createHistory();
+      const album = await store.nodes.SeAlbum.create(
+        { title: "Whole" },
+        { id: "whole" },
+      );
+      const track = await store.nodes.SeTrack.create(
+        { title: "Part" },
+        { id: "part" },
+      );
+      await store.edges.seTrackOf.create(track, album);
+      await persistContributions(store, [
+        ["node", "SeTrack", "part", "other"],
+        ["node", "SeTrack", "elsewhere", "other"],
+      ]);
+
+      const report = await store.erase([album]);
+
+      expect(report).toMatchObject({
+        subjects: { cascadedParts: 1 },
+        notReached: [{ place: "provenanceSidecar", count: 2, naming: 1 }],
+      });
+    });
+
+    it("leaves merge contributions that the sidecar's own store can remove", async () => {
+      await installJournal();
+      const store = await createHistory();
+      await seedPeople(store);
+      await persistContributions(store, [
+        ["node", "SePerson", "annalise", "other"],
+        ["node", "SePerson", "bob", "annalise"],
+        ["edge", "seKnows", "cid-annalise", "other"],
+        ["node", "SePerson", "bob", "bob"],
+      ]);
+      const first = await store.erase([person("annalise")]);
+
+      // The steps of the erasure runbook, with published functions only.
+      const sidecar = requireDefined(
+        await readProvenanceStore(context.getBackend(), store.graphId),
+      );
+      const edgeIds = new Set(["annalise-bob", "cid-annalise"]);
+      const contributions = await readProvenance(sidecar);
+      const matching = contributions.filter((row) =>
+        row.role === "edge" ?
+          edgeIds.has(row.canonicalId) || edgeIds.has(row.sourceId)
+        : row.sourceId === "annalise" ||
+          (row.canonicalKind === "SePerson" && row.canonicalId === "annalise"),
+      );
+      expect(first.notReached).toEqual([
+        { place: "provenanceSidecar", count: 4, naming: matching.length },
+      ]);
+      await sidecar.nodes.Provenance.bulkHardDelete(
+        matching.map((row) => row.id),
+      );
+
+      const { notReached } = await store.erase([person("annalise")]);
+      expect(notReached).toEqual([
+        { place: "provenanceSidecar", count: 1, naming: 0 },
+      ]);
+      const sidecarStore = sidecar as unknown as EraseStore;
+      const left = await dumpGraph(sidecarStore, context.getBackend());
+      expect(JSON.stringify(left)).not.toMatch(/annalise/i);
+      const { revisionChanges: entries } = left;
+      // The journal keeps each removed contribution's id, which is a hash.
+      expect(JSON.stringify(entries)).toContain(requireDefined(matching[0]).id);
+
+      // Clearing the sidecar removes the journal entries too, and it opens again.
+      await sidecar.clear();
+      const cleared = Object.keys(
+        await dumpGraph(sidecarStore, context.getBackend()),
+      );
+      expect(cleared).not.toContain("nodes");
+      expect(cleared).not.toContain("revisionChanges");
+      const reopened = await openProvenanceStore(
+        context.getBackend(),
+        store.graphId,
+      );
+      expect(await readProvenance(reopened)).toEqual([]);
     });
 
     it("changes nothing when a statement after the history is removed fails", async () => {

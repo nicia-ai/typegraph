@@ -29,6 +29,7 @@ export const documentationSidebar: readonly SidebarItem[] = [
       { label: "Read-Set Fence", slug: "read-set-fence" },
       { label: "Multiple Graphs", slug: "multiple-graphs" },
       { label: "Import/export", slug: "interchange" },
+      { label: "Erasing Data", slug: "erasing-data" },
       { label: "Testing", slug: "testing" },
     ],
   },

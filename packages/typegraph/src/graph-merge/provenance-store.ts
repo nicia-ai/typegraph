@@ -179,6 +179,7 @@ import {
   defineNode,
   GRAPH_RELATIONS,
   MERGE_PROVENANCE_KIND,
+  type MergeProvenanceProps,
   provenanceGraphId,
   requireFenceLockTables,
   requireWriteFence,
@@ -206,7 +207,7 @@ const Provenance = defineNode(MERGE_PROVENANCE_KIND, {
     canonicalKind: z.string(),
     branchId: z.string(),
     sourceId: z.string(),
-  }),
+  }) satisfies z.ZodType<MergeProvenanceProps>,
 });
 
 const PROVENANCE_OWNER = "@nicia-ai/typegraph/merge-provenance";

@@ -2193,8 +2193,12 @@ type ErasureNotReached = Readonly<{
     place: "workingCopy";
     allocationId: string;
 }> | Readonly<{
-    place: "unattributedWorkingCopies" | "storeOperations" | "provenanceSidecar" | "unattributedJournalEntries";
+    place: "unattributedWorkingCopies" | "storeOperations" | "unattributedJournalEntries";
     count: number;
+}> | Readonly<{
+    place: "provenanceSidecar";
+    count: number;
+    naming: number;
 }>;
 
 // @public

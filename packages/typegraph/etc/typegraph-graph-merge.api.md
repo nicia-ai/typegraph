@@ -2162,6 +2162,15 @@ export class DurableOperationOwnerMismatchError extends DurableOperationError {
 }
 
 // @public
+export class DurableOperationRedactedError extends DurableOperationError {
+    constructor(idempotencyKey: string);
+    // (undocumented)
+    readonly code: "GRAPH_MERGE_OPERATION_REDACTED";
+    // (undocumented)
+    protected static readonly errorCategory = "constraint";
+}
+
+// @public
 export type DurableOperationRequest = Readonly<{
     idempotencyKey: string;
     metadata: JsonValue;
@@ -2978,8 +2987,12 @@ type ErasureNotReached = Readonly<{
     place: "workingCopy";
     allocationId: string;
 }> | Readonly<{
-    place: "unattributedWorkingCopies" | "storeOperations" | "provenanceSidecar" | "unattributedJournalEntries";
+    place: "unattributedWorkingCopies" | "storeOperations" | "unattributedJournalEntries";
     count: number;
+}> | Readonly<{
+    place: "provenanceSidecar";
+    count: number;
+    naming: number;
 }>;
 
 // @public
@@ -5368,6 +5381,13 @@ type ListAliasNodeType<G extends GraphDef, K extends string> = K extends unknown
 // @public
 type ListPolymorphicNodeType<G extends GraphDef, K extends string> = K extends unknown ? PolymorphicNodeType<G["nodes"][K]["type"]> : never;
 
+// @public
+export function listStoreOperationsQuoting<G extends GraphDef>(store: Store<G>, options: Readonly<{
+    ids: readonly string[];
+    after?: StoreOperationLookup | undefined;
+    limit?: number | undefined;
+}>): Promise<Result<StoreOperationQuotes, DurableOperationError>>;
+
 // @public (undocumented)
 type LiteralExpressionNode = Readonly<{
     kind: "literal";
@@ -5605,6 +5625,7 @@ export const MERGE_ERROR_CODES: {
     readonly operation: "GRAPH_MERGE_OPERATION";
     readonly operationRequest: "GRAPH_MERGE_OPERATION_REQUEST";
     readonly operationConflict: "GRAPH_MERGE_OPERATION_CONFLICT";
+    readonly operationRedacted: "GRAPH_MERGE_OPERATION_REDACTED";
     readonly operationUnsupported: "GRAPH_MERGE_OPERATION_UNSUPPORTED";
     readonly operationEvidence: "GRAPH_MERGE_OPERATION_EVIDENCE";
     readonly operationUndelivered: "GRAPH_MERGE_OPERATION_UNDELIVERED";
@@ -8116,6 +8137,9 @@ type RecursiveTraversalVerdict = Readonly<{
 })>;
 
 // @public
+export function redactStoreOperation<G extends GraphDef>(store: Store<G>, input: StoreOperationLookup): Promise<Result<StoreOperationRedaction, DurableOperationError>>;
+
+// @public
 type ReembedFunction = (nodes: readonly Node[]) => Promise<ReadonlyMap<string, readonly number[]>> | ReadonlyMap<string, readonly number[]>;
 
 // @public
@@ -9212,6 +9236,17 @@ export type StoreOperationLookup = Readonly<{
 export type StoreOperationOutcome = Readonly<{
     outcome: "applied" | "replayed";
     evidence: StoreOperationEvidence;
+}>;
+
+// @public
+export type StoreOperationQuotes = Readonly<{
+    operations: readonly StoreOperationLookup[];
+    hasMore: boolean;
+}>;
+
+// @public
+export type StoreOperationRedaction = Readonly<{
+    outcome: "redacted" | "already-redacted" | "absent";
 }>;
 
 // @public (undocumented)

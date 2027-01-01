@@ -12,6 +12,7 @@ export {
 } from "../backend/capabilities/write-fence";
 export {
   MERGE_PROVENANCE_KIND,
+  type MergeProvenanceProps,
   provenanceGraphId,
 } from "../backend/copies-outside-graph";
 export {
