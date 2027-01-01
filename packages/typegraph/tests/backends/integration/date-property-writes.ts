@@ -822,7 +822,7 @@ export function registerDatePropertyWriteIntegrationTests(
       );
     });
 
-    it("an update of another property and an import keep a date whose wrapper rewrites it", async () => {
+    it("an update of another property refuses a date whose wrapper rewrites it, and an import keeps it", async () => {
       const source = await context.createStore(
         buildEdgeCaseGraph("date_property_shifted_source"),
       );
@@ -838,31 +838,16 @@ export function registerDatePropertyWriteIntegrationTests(
       const exported = await exportGraph(source);
       const lane = { dialect: source.backend.dialect };
 
-      // An update re-parses the untouched stored date through the wrapper's
-      // `.overwrite()`, which shifts it again; main does the same. The
-      // update-validation change writes the stored value back for a key the
-      // patch does not state, and flips this marker.
-      const updated = await source.nodes.ShiftedDateDoc.update(document.id, {
-        title: "a2",
-      });
-      expectObservation({
-        lane,
-        observed: {
-          title: updated.title,
-          at: updated.at as unknown as string,
-        },
-        correct: { title: "a2", at: stored },
-        defects: [
-          {
-            label: "update re-parses an untouched stored value",
-            on: {},
-            today: { title: "a2", at: shiftedAgain },
-          },
-        ],
-      });
+      // The wrapper's `.overwrite()` would shift the untouched stored date
+      // again, so the update is refused.
+      await expect(
+        source.nodes.ShiftedDateDoc.update(document.id, { title: "a2" }),
+      ).rejects.toThrow(/does not keep the stored value of "at"/u);
+      const kept = await source.nodes.ShiftedDateDoc.getById(document.id);
+      expect([kept?.title, kept?.at]).toEqual(["a", stored]);
 
-      // Import parses the document's stored row as an update re-parses one,
-      // so the same `.overwrite()` shifts the exported date. Main refused the
+      // Import of a row the target lacks parses the document's stored row, so
+      // the same `.overwrite()` shifts the exported date. Main refused the
       // row instead (every exported date was refused).
       const target = await context.createStore(
         buildEdgeCaseGraph("date_property_shifted_target"),

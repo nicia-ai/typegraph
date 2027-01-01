@@ -59,45 +59,53 @@ it("rejects invalid adoption cache options before creating a file", () => {
 });
 
 describe.each([
-  { entrypoint: "backend", open: openBackend },
-  { entrypoint: "store", open: openStore },
-])("local SQLite $entrypoint", ({ open }) => {
-  it.each(["absent.db", "absent-dir/graph.db"])(
-    "refuses missing file %s without creating it",
-    async (relativePath) => {
-      const databasePath = path.join(directory, relativePath);
-      const result = open({ path: databasePath, openMode: "existing" });
+  { entrypoint: "backend", open: openBackend, openMode: "existing" },
+  { entrypoint: "store", open: openStore, openMode: "existing" },
+  { entrypoint: "backend", open: openBackend, openMode: "read-only" },
+  { entrypoint: "store", open: openStore, openMode: "read-only" },
+] as const)(
+  "local SQLite $entrypoint in $openMode mode",
+  ({ open, openMode }) => {
+    it.each(["absent.db", "absent-dir/graph.db"])(
+      "refuses missing file %s without creating it",
+      async (relativePath) => {
+        const databasePath = path.join(directory, relativePath);
+        const result = open({ path: databasePath, openMode });
 
-      try {
-        await expect(result).rejects.toBeInstanceOf(ConfigurationError);
-        await expect(result).rejects.toMatchObject({
-          details: {
-            code: "LOCAL_SQLITE_DATABASE_NOT_FOUND",
-            path: databasePath,
-          },
-        });
-        await expect(result).rejects.toHaveProperty("cause", expect.any(Error));
-      } finally {
-        expect(existsSync(databasePath)).toBe(false);
-      }
-    },
-  );
+        try {
+          await expect(result).rejects.toBeInstanceOf(ConfigurationError);
+          await expect(result).rejects.toMatchObject({
+            details: {
+              code: "LOCAL_SQLITE_DATABASE_NOT_FOUND",
+              path: databasePath,
+            },
+          });
+          await expect(result).rejects.toHaveProperty(
+            "cause",
+            expect.any(Error),
+          );
+        } finally {
+          expect(existsSync(databasePath)).toBe(false);
+        }
+      },
+    );
 
-  it.each([
-    {},
-    { path: ":memory:" },
-    { path: "" },
-    { path: "  " },
-    { path: " :memory: " },
-    { path: "graph.db\0other" },
-  ])("requires a valid file path in existing mode with %j", async (options) => {
-    const result = open({ ...options, openMode: "existing" });
-    await expect(result).rejects.toMatchObject({
-      name: "ConfigurationError",
-      details: { code: "LOCAL_SQLITE_OPEN_MODE_REQUIRES_FILE_PATH" },
+    it.each([
+      {},
+      { path: ":memory:" },
+      { path: "" },
+      { path: "  " },
+      { path: " :memory: " },
+      { path: "graph.db\0other" },
+    ])("requires a valid file path with %j", async (options) => {
+      const result = open({ ...options, openMode });
+      await expect(result).rejects.toMatchObject({
+        name: "ConfigurationError",
+        details: { code: "LOCAL_SQLITE_OPEN_MODE_REQUIRES_FILE_PATH" },
+      });
     });
-  });
-});
+  },
+);
 
 it("refuses an unknown open mode before creating a file", () => {
   const databasePath = path.join(directory, "invalid-mode.db");

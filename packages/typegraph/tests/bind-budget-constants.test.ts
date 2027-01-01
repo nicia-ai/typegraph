@@ -412,9 +412,11 @@ describe("RESERVED_TEMPORAL_BIND_PARAMETERS_PER_BRANCH (src/store/algorithms/ite
    * given bind ceiling, captured through a canned-row backend overlay: the
    * real compiler and the real `createOperation` chunk math run, but the
    * seed lookup's `seedNodeCount` working-set rows are supplied rather than
-   * read from a live database. The boundary test supplies eight rows so
-   * `maxWorkingSetSize` chunking, rather than fixture size, limits each
-   * statement. This canned-row technique also lets the recorded case run:
+   * read from a live database. The boundary tests supply eight rows, more
+   * than `maxWorkingSetSize`: ids JSON carries unchanged travel packed in one
+   * parameter, and any other id in `VALUES` lists of `maxWorkingSetSize` rows,
+   * so there the chunking, rather than fixture size, limits each statement.
+   * This canned-row technique also lets the recorded case run:
    * a `recordedRelation` binding reads an externally populated relation
    * that a plain write never fills.
    */
@@ -423,6 +425,7 @@ describe("RESERVED_TEMPORAL_BIND_PARAMETERS_PER_BRANCH (src/store/algorithms/ite
     maxBindParameters: number,
     recorded: boolean,
     seedNodeCount = 1,
+    seedId: (index: number) => string = (index) => `person-${index + 1}`,
   ): Promise<readonly number[]> {
     const schema = createSqlSchema();
     const captured: number[] = [];
@@ -443,7 +446,7 @@ describe("RESERVED_TEMPORAL_BIND_PARAMETERS_PER_BRANCH (src/store/algorithms/ite
           if (captured.length === 1) {
             return Promise.resolve(
               Array.from({ length: seedNodeCount }, (_, index) => ({
-                id: `person-${index + 1}`,
+                id: seedId(index),
                 kind: "Person",
               })) as unknown as readonly T[],
             );
@@ -477,14 +480,24 @@ describe("RESERVED_TEMPORAL_BIND_PARAMETERS_PER_BRANCH (src/store/algorithms/ite
         { length: 6 },
         (_, offset) => boundary + offset,
       )) {
-        const widths = await expansionStatementWidths(
+        const packed = await expansionStatementWidths(
           ["knows"],
           ceiling,
           recorded,
           8,
         );
-        expect(widths.length).toBeGreaterThan(2);
-        for (const width of widths) {
+        // A NUL cannot be packed, so these ids take the chunked lists.
+        const chunked = await expansionStatementWidths(
+          ["knows"],
+          ceiling,
+          recorded,
+          8,
+          (index) => `person-\u0000-${index + 1}`,
+        );
+        // The seed lookup, then the expansion.
+        expect(packed).toHaveLength(2);
+        expect(chunked.length).toBeGreaterThan(2);
+        for (const width of [...packed, ...chunked]) {
           expect(width).toBeLessThanOrEqual(ceiling);
         }
       }

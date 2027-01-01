@@ -603,6 +603,36 @@ function wrapCollections<T extends object>(
   );
 }
 
+/** Puts `recorder`'s write gate in front of every node collection write. */
+export function wrapTransactionNodes<G extends GraphDef>(
+  nodes: GraphNodeCollections<G>,
+  recorder: Pick<TransactionReceiptRecorder, "assertWritable">,
+): GraphNodeCollections<G> {
+  return wrapCollections(nodes, (collection, kind) =>
+    wrapWriteCollection(
+      collection,
+      kind,
+      NODE_WRITE_SURFACE,
+      recorder.assertWritable,
+    ),
+  );
+}
+
+/** {@link wrapTransactionNodes} for edge collections. */
+export function wrapTransactionEdges<G extends GraphDef>(
+  edges: GraphEdgeCollections<G>,
+  recorder: Pick<TransactionReceiptRecorder, "assertWritable">,
+): GraphEdgeCollections<G> {
+  return wrapCollections(edges, (collection, kind) =>
+    wrapWriteCollection(
+      collection,
+      kind,
+      EDGE_WRITE_SURFACE,
+      recorder.assertWritable,
+    ),
+  );
+}
+
 export function wrapTransactionCollections<G extends GraphDef>(
   nodes: GraphNodeCollections<G>,
   edges: GraphEdgeCollections<G>,
@@ -612,21 +642,7 @@ export function wrapTransactionCollections<G extends GraphDef>(
   edges: GraphEdgeCollections<G>;
 }> {
   return {
-    nodes: wrapCollections(nodes, (collection, kind) =>
-      wrapWriteCollection(
-        collection,
-        kind,
-        NODE_WRITE_SURFACE,
-        recorder.assertWritable,
-      ),
-    ),
-    edges: wrapCollections(edges, (collection, kind) =>
-      wrapWriteCollection(
-        collection,
-        kind,
-        EDGE_WRITE_SURFACE,
-        recorder.assertWritable,
-      ),
-    ),
+    nodes: wrapTransactionNodes(nodes, recorder),
+    edges: wrapTransactionEdges(edges, recorder),
   };
 }

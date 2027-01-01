@@ -15,7 +15,10 @@ import {
 } from "../errors";
 import { canonicalDatabaseTimestampText } from "../utils/date";
 import { sha256HexSync } from "../utils/hash";
-import { LONE_SURROGATE } from "../utils/well-formed-text";
+import {
+  bindsTextUnchanged,
+  type TextBinding,
+} from "../utils/well-formed-text";
 import {
   type FieldRef,
   type NumericRelevanceSortSource,
@@ -512,19 +515,13 @@ export function validateCursorColumns(
 }
 
 /**
- * What a dialect's text can hold (`DialectCapabilities.textAdmitsNul`): the
- * text a cursor carries is bound only when the database can hold it.
- */
-type CursorTextBinding = Readonly<{ textAdmitsNul: boolean }>;
-
-/**
  * What a dialect can hold of a cursor's field keys: its text
- * ({@link CursorTextBinding}), and whether a JavaScript number past
+ * ({@link TextBinding}), and whether a JavaScript number past
  * `Number.MAX_SAFE_INTEGER` can carry an integer key
  * ({@link cursorCarriesFieldKeyExactly}), which no terminal issues a cursor
  * for, so a cursor holding one is refused as one not issued for the query.
  */
-export type CursorFieldBinding = CursorTextBinding &
+export type CursorFieldBinding = TextBinding &
   Pick<DialectCapabilities, "jsonIntegersReadAsInt64">;
 
 /**
@@ -536,10 +533,9 @@ const CURSOR_VALUE_MAX_NESTING = 1000;
 
 /**
  * Whether every string in `value` (itself, or one inside an array or object
- * a key of unknown type carries) is text the database binds unchanged: no
- * lone surrogate on any dialect (a driver re-encodes it, or sends bytes
- * PostgreSQL refuses as invalid UTF-8, and no database returns one, so no
- * terminal issued it), and no NUL where the dialect's text cannot hold one.
+ * a key of unknown type carries) is text the database binds unchanged
+ * ({@link bindsTextUnchanged}; no database returns a lone surrogate, so no
+ * terminal issued a cursor holding one).
  * An array or object nested more than {@link CURSOR_VALUE_MAX_NESTING}
  * deep is not: walking it further could exhaust the stack, so a cursor
  * carrying one is refused rather than escaping validation as a
@@ -549,14 +545,10 @@ const CURSOR_VALUE_MAX_NESTING = 1000;
  */
 function isBindableCursorText(
   value: unknown,
-  text: CursorTextBinding,
+  text: TextBinding,
   nesting = 0,
 ): boolean {
-  if (typeof value === "string")
-    return (
-      !LONE_SURROGATE.test(value) &&
-      (text.textAdmitsNul || !value.includes("\u0000"))
-    );
+  if (typeof value === "string") return bindsTextUnchanged(value, text);
   if (typeof value !== "object" || value === null) return true;
   if (nesting >= CURSOR_VALUE_MAX_NESTING) return false;
   if (Array.isArray(value))
@@ -785,7 +777,7 @@ export type KeysetKey =
  * text a numeric relevance key is carried as
  * (`DialectAdapter.relevanceCursorKey.bind`).
  */
-export type SearchCursorBinding = CursorTextBinding &
+export type SearchCursorBinding = TextBinding &
   Readonly<{
     fingerprint: string;
     bindRelevanceKey: (

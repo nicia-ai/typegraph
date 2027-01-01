@@ -45,7 +45,6 @@ import {
   UniquenessError,
   ValidationError,
 } from "../../errors";
-import { validateStoredNodeProps } from "../../errors/validation";
 import type { CompiledSelectSql } from "../../query/sql-intent";
 import { canonicalEqual } from "../../schema/canonical";
 import { assertsStoredLowerBound } from "../../utils/date";
@@ -94,8 +93,8 @@ import {
   type StatementBackend,
 } from "../operation-scope";
 import { type GraphWriteLock } from "../recorded-capture/clock";
-import { reviveStoredDateProps } from "../stored-date-revival";
 import { type NodeDeletePlan } from "../types";
+import { resolveUpdateImage } from "../update-image";
 import { hardDeleteEdgeRows, softDeleteEdgeRows } from "./edge-write-pipeline";
 import {
   assertRowVersionHonored,
@@ -1497,15 +1496,18 @@ export function validateReturnedSetRows(
 ): readonly NodeInsertSyncItem[] {
   return rows.map((row) => {
     const props = rowPropsToObject(row.props);
-    const validatedProps = validateStoredNodeProps(
+    const validatedProps = resolveUpdateImage({
       schema,
-      reviveStoredDateProps(schema, props),
-      {
+      stored: props,
+      patch: {},
+      context: {
+        entityType: "node",
         kind,
-        operation: "update",
         id: row.id,
+        suggestion:
+          "A set update stores each stated value and then reads the whole row back through the schema, so the schema's output must parse to itself. Update these nodes one at a time with update(), stating the property there.",
       },
-    );
+    });
     if (!canonicalEqual(validatedProps, props)) {
       throw new ValidationError(
         `Set update would persist a non-canonical ${kind} row`,

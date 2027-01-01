@@ -119,6 +119,7 @@ export {
   SQL_IDENTIFIER_TOO_LONG_CODE,
   StaleVersionError,
   type StaleVersionErrorDetails,
+  STORED_PROPERTY_NOT_PRESERVED_CODE,
   StoreNotInitializedError,
   type StoreNotInitializedErrorDetails,
   type StoreNotInitializedReason,

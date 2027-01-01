@@ -12,7 +12,7 @@ import {
   IdentityEndpointValidityError,
   isTransactionStateRefusal,
 } from "../errors";
-import { validateStoredNodeProps } from "../errors/validation";
+import { canonicalEqual } from "../schema/canonical";
 import type { EvolutionPlan } from "../schema/evolution-plan";
 import { runEnteredCall } from "../store/call-runner";
 import {
@@ -29,6 +29,7 @@ import { settleRootCalls } from "../store/root-savepoint-units";
 import { resolveEvolvedTransactionStore } from "../store/runtime-port";
 import { reviveStoredDateProps } from "../store/stored-date-revival";
 import type { TransactionContext } from "../store/types";
+import { resolveUpdateImage } from "../store/update-image";
 import { groupBy } from "../utils/array";
 import { nowIso } from "../utils/date";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
@@ -2438,47 +2439,26 @@ async function applyNodeRows<G extends GraphDef>(
       if (node !== undefined) currentById.set(node.id, nodeProps(node));
     }
     for (const item of items) {
-      const props = createDataKeyedBag<unknown>();
-      const unset = new Set(
-        Object.entries(item.props)
-          .filter(([, value]) => value === undefined)
-          .map(([key]) => key),
-      );
-      for (const [key, value] of Object.entries(
-        currentById.get(item.id) ?? {},
-      )) {
-        if (!unset.has(key)) props[key] = value;
-      }
-      for (const [key, value] of Object.entries(item.props)) {
-        if (value !== undefined) props[key] = value;
-      }
-      // Revived as the store's own update revives the row it overwrites,
-      // then validated into the stored rendering that write stores, so the
-      // claim is keyed from the value the row holds: keyed from the revived
-      // props, a schema that rewrites its value on every parse (an
-      // `.overwrite()` on a wrapper) reserved a date the row never holds,
-      // beside the claim the row write took for the date it stored.
-      // Parsed from a data-keyed copy: on an ordinary object an absent
-      // field named after an `Object.prototype` member (`toString`) would
-      // read as the inherited function.
-      // Parsed from an independent copy: the planned props already hold the
+      // The image the row write below stores, resolved by the owner that
+      // write resolves it with, so the claim is keyed from the value the row
+      // holds. A recreation replaces its row, so it keeps nothing of it.
+      // Resolved from a copy of the planned props: they already hold the
       // revived `Date`s the row write parses, so an `.overwrite()` that
       // advances its `Date` in place would otherwise shift it here and again
       // in that write, and the claim would reserve a date no row holds.
       const schema = nodeSchemaFor(target, kind);
-      const revived = revivedPlannedProps(schema, props);
+      const stored =
+        item.recreate === true ? {} : (currentById.get(item.id) ?? {});
       afterImages.set(
         mergeKey(kind, item.id),
-        schema === undefined ? revived : (
-          validateStoredNodeProps(
+        schema === undefined ?
+          Object.assign(createDataKeyedBag<unknown>(), stored, item.props)
+        : resolveUpdateImage({
             schema,
-            Object.assign(
-              createDataKeyedBag<unknown>(),
-              structuredClone(revived),
-            ),
-            { kind, operation: "update", id: item.id },
-          )
-        ),
+            stored,
+            patch: structuredClone(item.props),
+            context: { entityType: "node", kind, id: item.id },
+          }),
       );
     }
   }
@@ -2531,10 +2511,21 @@ async function applyNodeRows<G extends GraphDef>(
       }
       const committed = new Set<MergeKey>();
       for (const upsert of upserts) {
-        await nodeCollection(nodesApi, upsert.kind).upsertByIdFromRecord(
+        // Rendered before the write: its parse may change a `Date` in place.
+        const planned = storedRendering(upsert.props) as StoredProps;
+        const written = await nodeCollection(
+          nodesApi,
+          upsert.kind,
+        ).upsertByIdFromRecord(
           upsert.id,
           upsert.props,
           nodeWriteWindowOptions(upsert),
+        );
+        assertPlannedPropsKept(
+          nodeSchemaFor(target, upsert.kind),
+          { entityType: "node", kind: upsert.kind, id: upsert.id },
+          planned,
+          nodeProps(written),
         );
         committed.add(mergeKey(upsert.kind, upsert.id));
       }
@@ -2551,7 +2542,8 @@ async function applyNodeRows<G extends GraphDef>(
  * refused, and no `cascade` / `disconnect` removes an edge the plan owns. New
  * endpoints still exist before their edges are written.
  */
-async function applyMergeRowWrites<T>(
+async function applyMergeRowWrites<G extends GraphDef, T>(
+  target: Store<G>,
   edgesApi: TxEdges,
   edgeDeletions: readonly MergePlanEntityRef[],
   writeNodes: () => Promise<T>,
@@ -2560,7 +2552,12 @@ async function applyMergeRowWrites<T>(
 ): Promise<Readonly<{ nodes: T; edges: number }>> {
   await applyEdgeDeletes(edgesApi, edgeDeletions);
   const nodes = await writeNodes();
-  const edges = await applyEdgeUpserts(edgesApi, edgeUpserts, releasingEdgeIds);
+  const edges = await applyEdgeUpserts(
+    target,
+    edgesApi,
+    edgeUpserts,
+    releasingEdgeIds,
+  );
   return { nodes, edges };
 }
 
@@ -2583,7 +2580,8 @@ async function applyEdgeDeletes(
  * A write stating an end is not therefore a release: an edge inserted already
  * ended claims its window, so it lands with the claims.
  */
-async function applyEdgeUpserts(
+async function applyEdgeUpserts<G extends GraphDef>(
+  target: Store<G>,
   edgesApi: TxEdges,
   upserts: readonly MechanicalEdgeWrite[],
   releasingEdgeIds: ReadonlySet<string>,
@@ -2592,17 +2590,20 @@ async function applyEdgeUpserts(
     releasingEdgeIds.has(upsert.item.id);
   return (
     (await upsertEdgeRows(
+      target,
       edgesApi,
       upserts.filter((upsert) => onlyReleases(upsert)),
     )) +
     (await upsertEdgeRows(
+      target,
       edgesApi,
       upserts.filter((upsert) => !onlyReleases(upsert)),
     ))
   );
 }
 
-async function upsertEdgeRows(
+async function upsertEdgeRows<G extends GraphDef>(
+  target: Store<G>,
   edgesApi: TxEdges,
   upserts: readonly MechanicalEdgeWrite[],
 ): Promise<number> {
@@ -2613,7 +2614,20 @@ async function upsertEdgeRows(
     else items.push(upsert.item);
   }
   for (const [kind, items] of byKind) {
-    await edgeCollection(edgesApi, kind).bulkUpsertById(items);
+    // Rendered before the write: its parse may change a `Date` in place.
+    const planned = items.map(
+      (item) => storedRendering(item.props ?? {}) as StoredProps,
+    );
+    const written = await edgeCollection(edgesApi, kind).bulkUpsertById(items);
+    const schema = edgeSchemaFor(target, kind);
+    for (const [index, item] of items.entries()) {
+      assertPlannedPropsKept(
+        schema,
+        { entityType: "edge", kind, id: item.id },
+        requireDefined(planned[index]),
+        edgeProps(requireDefined(written[index])),
+      );
+    }
   }
   return upserts.length;
 }
@@ -2795,6 +2809,7 @@ async function applyGraphRows<G extends GraphDef>(
     () =>
       withEdgeUpsertDecision(txBackend, edgeUpsertDecision, async () => {
         const applied = await applyMergeRowWrites(
+          target,
           edgesApi,
           rows.writes.edgeDeletes,
           () =>
@@ -3315,7 +3330,7 @@ type NodeCollectionLike = Readonly<{
     id: string,
     data: Record<string, unknown>,
     options?: Readonly<{ validFrom?: string | null }> & ValidityEndMutation,
-  ) => Promise<unknown>;
+  ) => Promise<Node>;
 }>;
 
 /** The edge-collection surface the commit uses (runtime, kind-string keyed). */
@@ -3333,7 +3348,7 @@ type EdgeCollectionLike = Readonly<{
       validFrom?: string | null;
     }> &
       ValidityEndMutation)[],
-  ) => Promise<unknown>;
+  ) => Promise<readonly Edge[]>;
   delete: (id: string) => Promise<void>;
 }>;
 
@@ -6948,6 +6963,45 @@ function analyzeRevalidatingWrite(
     stripsCurrentProps:
       canonicalizeProps(normalizedCurrent) !== canonicalizeProps(current),
   };
+}
+
+/** A row's props in their stored rendering. */
+type StoredProps = Readonly<Record<string, unknown>>;
+
+/**
+ * Refuses a planned row the target's schema rewrote and would rewrite again.
+ *
+ * A plan carries each property as a branch STORED it, which is schema output,
+ * and the write hands it to the schema as input. A schema that keeps its own
+ * output stores what the plan states. One that does not (a transform that
+ * appends) would store a value no branch held, for a property no branch may
+ * have edited, so the apply is refused and its transaction takes the rows
+ * back. A value the schema normalizes once (a resolver's untrimmed text) and
+ * then keeps is accepted. Judged from the row the write returned, which is
+ * the image it stored.
+ */
+function assertPlannedPropsKept(
+  schema: PropsSchema | undefined,
+  row: Readonly<{ entityType: "node" | "edge"; kind: string; id: string }>,
+  planned: StoredProps,
+  written: StoredProps,
+): void {
+  if (schema === undefined) return;
+  const isWrittenAsPlanned = Object.entries(planned).every(
+    ([property, value]) =>
+      value === undefined || canonicalEqual(value, written[property]),
+  );
+  if (isWrittenAsPlanned) return;
+  resolveUpdateImage({
+    schema,
+    stored: written,
+    patch: {},
+    context: {
+      ...row,
+      suggestion:
+        "A merge writes each property as the branch stored it, so the schema's output must parse to itself. Make the schema's transforms idempotent before merging this kind.",
+    },
+  });
 }
 
 /** Mutation postimages must survive the existing executor's revalidation unchanged. */

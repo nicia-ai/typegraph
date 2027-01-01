@@ -778,10 +778,9 @@ function registerOwnerClaimReleaseCases(
     // A piped date's input is text and its output a `Date`. The key owner
     // follows the pipe to its output, so a tombstone's stored text keys as
     // the `Date` a create claimed and the lookup finds it. The get-or-create
-    // update and resurrection legs then hand the matched row the props the
-    // lookup validated, which the update re-validates as input and refuses, as
-    // on main. Pinned, not repaired here.
-    it("getOrCreateByConstraint finds a soft-deleted row holding a piped date and refuses to resurrect it", async () => {
+    // update and resurrection legs then apply the props as the caller stated
+    // them, which the pipe's input accepts.
+    it("getOrCreateByConstraint finds a soft-deleted row holding a piped date and resurrects it", async () => {
       const { store } = await createGraphStore(context, port);
       await store.nodes.OcrPipedEvent.create(
         { name: "row", at: A.toISOString() },
@@ -798,76 +797,48 @@ function registerOwnerClaimReleaseCases(
         }),
       );
 
-      expectObservation({
-        lane: { driver: context.driver },
-        observed:
-          typeof result === "string" ? result : (
-            { action: result.action, revivedRow: result.node.id === "row" }
-          ),
-        correct: { action: "resurrected", revivedRow: true },
-        defects: [
-          {
-            label: "get-or-create update re-validates validated props",
-            on: {},
-            today: "ValidationError",
-          },
-        ],
-      });
+      expect(
+        typeof result === "string" ? result : (
+          { action: result.action, revivedRow: result.node.id === "row" }
+        ),
+      ).toEqual({ action: "resurrected", revivedRow: true });
       await expectNoViolations(store);
     });
 
-    it("bulkGetOrCreateByConstraint refuses to update a row holding a piped date", async () => {
+    it("bulkGetOrCreateByConstraint updates a row holding a piped date", async () => {
       const { store } = await createGraphStore(context, port);
       await store.nodes.OcrPipedEvent.create(
         { name: "live", at: B.toISOString() },
         { id: "live" },
       );
 
-      expectObservation({
-        lane: { driver: context.driver },
-        observed: await outcome(() =>
+      expect(
+        await outcome(() =>
           store.nodes.OcrPipedEvent.bulkGetOrCreateByConstraint(
             "OcrPipedEvent_at",
             [{ props: { name: "renamed", at: B.toISOString() } }],
             { ifExists: "update" },
           ),
         ),
-        correct: "written",
-        defects: [
-          {
-            label: "get-or-create update re-validates validated props",
-            on: {},
-            today: "ValidationError",
-          },
-        ],
-      });
+      ).toEqual("written");
     });
 
-    it("getOrCreateByConstraint refuses to update a live row holding a piped date", async () => {
+    it("getOrCreateByConstraint updates a live row holding a piped date", async () => {
       const { store } = await createGraphStore(context, port);
       await store.nodes.OcrPipedEvent.create(
         { name: "row", at: A.toISOString() },
         { id: "row" },
       );
 
-      expectObservation({
-        lane: { driver: context.driver },
-        observed: await outcome(() =>
+      expect(
+        await outcome(() =>
           store.nodes.OcrPipedEvent.getOrCreateByConstraint(
             "OcrPipedEvent_at",
             { name: "renamed", at: A.toISOString() },
             { ifExists: "update" },
           ),
         ),
-        correct: "written",
-        defects: [
-          {
-            label: "get-or-create update re-validates validated props",
-            on: {},
-            today: "ValidationError",
-          },
-        ],
-      });
+      ).toEqual("written");
     });
 
     // An import under "allow" writes the document's value verbatim, and the
