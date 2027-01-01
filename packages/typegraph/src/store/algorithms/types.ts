@@ -107,6 +107,21 @@ export type InternalBaseTraversalOptions<G extends GraphDef> =
     Omit<BaseTraversalOptions<G>, keyof TemporalAlgorithmOptions>;
 
 /**
+ * Raw node id or any object with an `id: string` field. Covers `Node`,
+ * `NodeRef`, and the lightweight `ReachableNode` / `PathNode` shapes
+ * returned by the algorithms themselves.
+ *
+ * Nodes of different kinds may share an id. An object that carries a `kind`
+ * names exactly that `(kind, id)` node, and the kind must be registered on the
+ * graph. A raw id, or an object without a kind, names every visible node
+ * holding the id, whatever its kind.
+ *
+ * The kind is not tied to the graph's type parameter on purpose, so that
+ * `ReachableNode`, cache entries and `{ id }` records pass straight through.
+ */
+export type NodeIdentifier = string | Readonly<{ id: string; kind?: string }>;
+
+/**
  * A node reached during traversal, annotated with the shortest depth at which
  * it was first discovered.
  */
