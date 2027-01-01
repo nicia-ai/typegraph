@@ -33,7 +33,7 @@
         "src/identity/erasure.ts": "1071e6d9e856cca1da7aaf727b001d5120386387dbbd1aa77cdee0d33bf6135b",
         "src/identity/replay.ts": "b6a0bd8dfd7f05779942247b24b258b0d495fdfc76c505cde3babc8fef67d841",
         "src/identity/transition-log.ts": "24334a4fc04c231b4ee2ce1e62e1f360c2f565e7fecf830777fffbecbcd61a63",
-        "src/store/erase-statements.ts": "da46ce2eb891de32ce2eaaa61579a8c5e6ef278f03ef085d950c8cf1ac5fbcd8",
+        "src/store/erase-statements.ts": "58dade9b555a132c0b77342daaf7fdb4052d7c61b6ec674ccb6da1aba1d2f7fe",
         "src/store/erase.ts": "e5dd15be9c2e52fe65c2c57b9b3a5aad39d90e652ac52bd483997597b267323f",
         "src/store/recorded-capture/erasure-floor.ts": "76216ef0d29282a0832ae236ccc1a5f0ee2c0d0d9e794b63012f8c951350e9b0",
         "src/store/recorded-capture/lineage.ts": "b85aaf700cd343b0e1f5f70a755f22f771aa84616db276833ab625667792aec9"

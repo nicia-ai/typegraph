@@ -56,7 +56,7 @@ export function statementGroups(
 
 /** The statement shapes every relation an erasure touches is read and cleared with. */
 export function createEraseStatements(
-  target: Pick<OperationBackend, "execute" | "dialect">,
+  target: OperationBackend,
   graphId: string,
 ) {
   const dialect = getDialect(target.dialect);
