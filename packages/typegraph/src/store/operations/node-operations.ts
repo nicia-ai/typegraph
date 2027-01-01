@@ -145,6 +145,7 @@ import {
   indexNeedsOwnKind,
   pairIndexFieldValueTypes,
 } from "../../indexes/compiler";
+import { type ExplainWriteFailure } from "../../indexes/row-too-large";
 import { type NodeIndexDeclaration } from "../../indexes/types";
 import { type ValueType } from "../../query/ast";
 import { compileScannedKindFilter } from "../../query/compiler/predicate-utils";
@@ -451,6 +452,8 @@ export type NodeOperationContext<G extends GraphDef> = Readonly<{
   uniqueSidecarBatch: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>;
   /** Threaded from `store.ts`; exact transaction targets bind separately. */
   statementExecution: BundleVerdictOf<typeof STATEMENT_EXECUTION>;
+  /** `explainIndexRowTooLarge` bound to the store's indexes. */
+  explainWriteFailure: ExplainWriteFailure;
   createOperationContext: (
     operation: "create" | "update" | "delete",
     entity: KindEntity,

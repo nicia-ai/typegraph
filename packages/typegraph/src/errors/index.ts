@@ -3564,6 +3564,64 @@ export class DatabaseOperationError extends TypeGraphError {
   }
 }
 
+/** One declared index named by an {@link IndexRowTooLargeError}. */
+export type IndexRowTooLargeIndex = Readonly<{
+  /** The index's name in the database. */
+  physicalName: string;
+  /** The declaration's name. */
+  indexName: string;
+  entity: KindEntity;
+  /** The kind that declares the index. */
+  kind: string;
+  /** JSON pointers of the indexed properties that can hold long values. */
+  fields: readonly string[];
+}>;
+
+/**
+ * Details for IndexRowTooLargeError.
+ */
+export type IndexRowTooLargeErrorDetails = Readonly<{
+  /** `"build"` when `materializeIndexes()` could not build the index. */
+  operation: "write" | "build";
+  /**
+   * The index PostgreSQL named, or for a build the one being built. Absent
+   * when PostgreSQL named none, which it does for values over about 8 kB.
+   */
+  reportedIndex?: string;
+  /**
+   * The declared index that refused the value. When `reportedIndex` is absent,
+   * every declared index that may have. Empty when `reportedIndex` names an
+   * index this graph does not declare.
+   */
+  indexes: readonly IndexRowTooLargeIndex[];
+  /** The kinds being written, where they are known. */
+  writtenKinds: readonly string[];
+}>;
+
+/**
+ * Thrown when PostgreSQL refuses a write, or an index build, because a value
+ * is too long for a B-tree index. Node kinds share one table and edge kinds
+ * another, so the index can belong to a kind other than the one written.
+ * `suggestion` says what to change.
+ */
+export class IndexRowTooLargeError extends TypeGraphError {
+  declare readonly details: IndexRowTooLargeErrorDetails;
+
+  constructor(
+    message: string,
+    details: IndexRowTooLargeErrorDetails,
+    options: Readonly<{ suggestion: string; cause: unknown }>,
+  ) {
+    super(message, "INDEX_ROW_TOO_LARGE", {
+      details,
+      category: "user",
+      suggestion: options.suggestion,
+      cause: options.cause,
+    });
+    this.name = "IndexRowTooLargeError";
+  }
+}
+
 // ============================================================
 // Vector / Embedding Errors (category: "user")
 // ============================================================

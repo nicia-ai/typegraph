@@ -23,6 +23,7 @@ import {
 } from "../src/backend/drizzle/operations/shared";
 import { tables as sqliteTables } from "../src/backend/drizzle/sqlite";
 import {
+  classifyIndexRowTooLarge,
   databaseRetryDisposition,
   ENDPOINT_LOCK_REFUSAL,
   isDuplicatePrimaryKeyError,
@@ -1006,4 +1007,40 @@ describe("database retry disposition", () => {
       );
     },
   );
+});
+
+describe("classifyIndexRowTooLarge", () => {
+  const code = "54000";
+
+  it("reads the index from the protocol fields of either driver spelling", () => {
+    for (const fields of [
+      { constraint: "idx_a", table: "typegraph_nodes" },
+      { constraint_name: "idx_a", table_name: "typegraph_nodes" },
+    ]) {
+      expect(
+        classifyIndexRowTooLarge(
+          drizzleQueryError("insert", {
+            code,
+            message: "translated text",
+            ...fields,
+          }),
+        ),
+      ).toEqual({ index: "idx_a", table: "typegraph_nodes" });
+    }
+  });
+
+  it("recognizes the refusal that names no index by its routine", () => {
+    expect(
+      classifyIndexRowTooLarge({ code, routine: "index_form_tuple_context" }),
+    ).toEqual({ index: undefined, table: undefined });
+  });
+
+  it("leaves other program limits and other states alone", () => {
+    const tsvector = { code, routine: "make_tsvector" };
+    const unique = { code: "23505", constraint: "idx_a" };
+    const bare = pgError("index row requires 9048 bytes", code);
+    for (const error of [tsvector, unique, bare]) {
+      expect(classifyIndexRowTooLarge(error)).toBeUndefined();
+    }
+  });
 });

@@ -140,6 +140,7 @@ import {
   parseStoredEdgeProps,
   validateStoredEdgeProps,
 } from "../../errors/validation";
+import { type ExplainWriteFailure } from "../../indexes/row-too-large";
 import { type SqlSchema } from "../../query/compiler/schema";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { canonicalEqual } from "../../schema/canonical";
@@ -373,6 +374,8 @@ export type EdgeOperationContext<G extends GraphDef> = Readonly<{
   uniqueSidecarBatch: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>;
   /** Threaded from `store.ts`; exact transaction targets bind separately. */
   statementExecution: BundleVerdictOf<typeof STATEMENT_EXECUTION>;
+  /** `explainIndexRowTooLarge` bound to the store's indexes. */
+  explainWriteFailure: ExplainWriteFailure;
   createOperationContext: (
     operation: "create" | "update" | "delete",
     entity: KindEntity,

@@ -237,6 +237,10 @@ import type {
   IdentityReadFacade,
 } from "../identity/types";
 import { indexedProperties } from "../indexes/compiler";
+import {
+  explainIndexRowTooLarge,
+  type ExplainWriteFailure,
+} from "../indexes/row-too-large";
 import { type VectorIndexDeclaration } from "../indexes/types";
 import { exportGraphStream } from "../interchange/export";
 import { importGraph, importGraphStream } from "../interchange/import";
@@ -9662,6 +9666,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       validTo,
     );
 
+  /** The one binding of `explainIndexRowTooLarge` to this graph's indexes. */
+  readonly #explainWriteFailure: ExplainWriteFailure = (error, written) =>
+    explainIndexRowTooLarge(error, {
+      backend: this.#baseBackend,
+      declarations: this.#graph.indexes,
+      registry: this.#registry,
+      written,
+    });
+
   /**
    * The slice of a node operation context `applyIdentityWindowEnd` reads, for
    * the import update leg, which holds no operation context of its own.
@@ -9786,6 +9799,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             requireValidityEndCompatible: this.#requireValidityEndCompatible,
           },
         }),
+      explainWriteFailure: this.#explainWriteFailure,
       createOperationContext: (operation, entity, kind, id) =>
         this.#createOperationContext(operation, entity, kind, id, attempt),
       withOperationHooks: runHooks,
@@ -9838,6 +9852,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       batchPointRead: this.#batchPointRead,
       uniqueSidecarBatch: this.#uniqueSidecarBatch,
       statementExecution: this.#statementExecution,
+      explainWriteFailure: this.#explainWriteFailure,
       createOperationContext: (operation, entity, kind, id) =>
         this.#createOperationContext(operation, entity, kind, id, attempt),
       withOperationHooks: runHooks,
@@ -9999,8 +10014,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
       return result;
     } catch (error) {
-      this.#reportError(ctx, asError(error));
-      throw error;
+      throw this.#reportOperationFailure(ctx, error);
     }
   }
 
@@ -10027,9 +10041,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
       return result;
     } catch (error) {
-      this.#reportError(ctx, asError(error));
-      throw error;
+      throw this.#reportOperationFailure(ctx, error);
     }
+  }
+
+  /** Reports a failed write operation and returns the error it rejects with. */
+  #reportOperationFailure(
+    ctx: OperationHookContext | BulkOperationHookContext,
+    error: unknown,
+  ): unknown {
+    const failure = this.#explainWriteFailure(error, {
+      [ctx.entity]: [ctx.kind],
+    });
+    this.#reportError(ctx, asError(failure));
+    return failure;
   }
 
   /**
@@ -10092,8 +10117,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         );
         return result;
       } catch (error) {
-        this.#reportError(ctx, asError(error));
-        throw error;
+        throw this.#reportOperationFailure(ctx, error);
       }
     };
   }
@@ -10128,8 +10152,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         );
         return result;
       } catch (error) {
-        this.#reportError(ctx, asError(error));
-        throw error;
+        throw this.#reportOperationFailure(ctx, error);
       }
     };
   }
