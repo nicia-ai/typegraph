@@ -156,7 +156,9 @@ export type GraphAlgorithms<G extends GraphDef> = Readonly<{
   ) => Promise<readonly ReachableNode[]>;
 
   /**
-   * Counts active edges incident to `node`.
+   * Counts the edges incident to `node`. An edge counts only when it and both
+   * of its endpoint nodes are visible at the read coordinate. Parallel edges
+   * each count.
    *
    * With `direction: "both"` (default), self-loops contribute once.
    */

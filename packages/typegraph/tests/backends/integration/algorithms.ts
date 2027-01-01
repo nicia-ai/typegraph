@@ -32,6 +32,7 @@ import type {
   CompiledRowsSql,
   CompiledTemporaryStatementSql,
 } from "../../../src/query/sql-intent";
+import type { DegreeOptions } from "../../../src/store-entry";
 import { compareCodePoints } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
 import { TEMPORAL_ANCHORS } from "../../test-utils";
@@ -123,11 +124,15 @@ type DegreeReader = Readonly<{
 async function countDegrees(
   algorithms: DegreeReader,
   node: Parameters<DegreeReader["degree"]>[0],
+  options: Pick<
+    DegreeOptions<typeof endpointIdentityGraph>,
+    "temporalMode" | "asOf"
+  > = {},
 ): Promise<readonly number[]> {
   return [
-    await algorithms.degree(node, { direction: "out" }),
-    await algorithms.degree(node, { direction: "in" }),
-    await algorithms.degree(node),
+    await algorithms.degree(node, { ...options, direction: "out" }),
+    await algorithms.degree(node, { ...options, direction: "in" }),
+    await algorithms.degree(node, options),
   ];
 }
 
@@ -2961,14 +2966,13 @@ export function registerAlgorithmIntegrationTests(
 
       it("degree honors temporalMode for the edge count", async () => {
         const store = context.getStore();
-        // Current mode excludes only the expired root→ended edge. The
-        // root→future edge (no explicit validFrom) defaults to "now" at
-        // creation, so it's already valid.
+        // Current mode excludes the expired root→ended edge, and the
+        // root→future edge because its target node is not valid yet.
         const current = await store.algorithms.degree(ids.rootId, {
           edges: ["knows"],
           direction: "out",
         });
-        expect(current).toBe(2);
+        expect(current).toBe(1);
 
         // includeEnded lifts the validity filter and counts all three edges.
         const ended = await store.algorithms.degree(ids.rootId, {
@@ -2987,6 +2991,121 @@ export function registerAlgorithmIntegrationTests(
             temporalMode: "asOf",
           }),
         ).rejects.toThrow(/asOf/);
+      });
+    });
+
+    describe("degree endpoint visibility", () => {
+      const { PAST, BEFORE, EDGE_ENDED } = TEMPORAL_ANCHORS;
+      const ended = { kind: "IdentityCompany", id: "ended" } as const;
+      const open = { validFrom: PAST } as const;
+
+      /**
+       * Every edge stays valid; only the company "ended" has expired.
+       * Person 1 -> Company 9, Person 1 -> ended (twice), ended -> Person 1,
+       * and a self-loop on each of Person 1 and ended.
+       */
+      async function seedEndedEndpoint(
+        store: Store<typeof endpointIdentityGraph>,
+      ): Promise<void> {
+        const { nodes, edges } = store;
+        await nodes.IdentityPerson.create({ name: "P1" }, { id: "1", ...open });
+        await nodes.IdentityCompany.create(
+          { name: "C9" },
+          { id: "9", ...open },
+        );
+        await nodes.IdentityCompany.create(
+          { name: "Ended" },
+          { id: ended.id, ...open },
+        );
+        const weight = { weight: 1 };
+        await edges.linked.create(person1, company9, weight, open);
+        await edges.linked.create(person1, ended, weight, open);
+        await edges.linked.create(person1, ended, weight, open);
+        await edges.linked.create(ended, person1, weight, open);
+        await edges.linked.create(person1, person1, weight, open);
+        await edges.linked.create(ended, ended, weight, open);
+        await nodes.IdentityCompany.update(
+          ended.id as never,
+          { name: "Ended" },
+          { validTo: EDGE_ENDED },
+        );
+      }
+
+      const ALL_EDGES = [4, 2, 5] as const;
+      const VISIBLE_EDGES = [2, 1, 2] as const;
+
+      it("counts an edge only when both of its nodes are visible, in every temporal mode", async () => {
+        const store = await context.createStore(endpointIdentityGraph);
+        await seedEndedEndpoint(store);
+
+        for (const node of [person1, person1.id]) {
+          // Parallel edges each count while their node is visible.
+          for (const temporalMode of [
+            "includeEnded",
+            "includeTombstones",
+          ] as const) {
+            await expect(
+              countDegrees(store.algorithms, node, { temporalMode }),
+            ).resolves.toEqual(ALL_EDGES);
+          }
+          await expect(
+            countDegrees(store.algorithms, node, {
+              temporalMode: "asOf",
+              asOf: BEFORE,
+            }),
+          ).resolves.toEqual(ALL_EDGES);
+          await expect(countDegrees(store.algorithms, node)).resolves.toEqual(
+            VISIBLE_EDGES,
+          );
+        }
+      });
+
+      it("counts nothing for a node that is not itself visible", async () => {
+        const store = await context.createStore(endpointIdentityGraph);
+        await seedEndedEndpoint(store);
+
+        for (const node of [ended, ended.id]) {
+          await expect(countDegrees(store.algorithms, node)).resolves.toEqual([
+            0, 0, 0,
+          ]);
+          await expect(
+            countDegrees(store.algorithms, node, {
+              temporalMode: "includeEnded",
+            }),
+          ).resolves.toEqual([2, 3, 4]);
+        }
+      });
+
+      it("reads endpoint visibility at a recorded instant without multiplying edges", async () => {
+        const store = await context.createHistoryStore(endpointIdentityGraph);
+        await store.nodes.IdentityPerson.create(
+          { name: "P1" },
+          { id: "1", ...open },
+        );
+        await store.nodes.IdentityCompany.create(
+          { name: "C9" },
+          { id: "9", ...open },
+        );
+        await store.edges.linked.create(person1, company9, { weight: 1 }, open);
+        // Several recorded versions of both endpoint nodes.
+        await store.nodes.IdentityPerson.update("1" as never, { name: "P1b" });
+        await store.nodes.IdentityCompany.update("9" as never, { name: "C9b" });
+        const beforeEnd = requireDefined(await store.recordedNow());
+        await store.nodes.IdentityCompany.update(
+          "9" as never,
+          { name: "C9c" },
+          { validTo: EDGE_ENDED },
+        );
+        const afterEnd = requireDefined(await store.recordedNow());
+
+        for (const node of [person1, person1.id]) {
+          await expect(
+            countDegrees(store.asOfRecorded(beforeEnd), node),
+          ).resolves.toEqual([1, 0, 1]);
+          await expect(
+            countDegrees(store.asOfRecorded(afterEnd), node),
+          ).resolves.toEqual([0, 0, 0]);
+        }
       });
     });
 
