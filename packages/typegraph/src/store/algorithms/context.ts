@@ -21,7 +21,7 @@ import {
   currentReadInstant,
   type TemporalFilterOptions,
 } from "../../query/compiler/temporal";
-import { type DialectAdapter } from "../../query/dialect/types";
+import { type BuiltinDialectAdapter } from "../../query/dialect/types";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
 import { type KindRegistry } from "../../registry/kind-registry";
 import {
@@ -45,7 +45,7 @@ export type AlgorithmContext = Readonly<{
   /** Kind registry — expands declared endpoint kinds through subClassOf. */
   registry: KindRegistry;
   backend: GraphBackend;
-  dialect: DialectAdapter;
+  dialect: BuiltinDialectAdapter;
   schema: SqlSchema;
   recordedReadBinding: RecordedReadBinding | undefined;
   defaultTemporalMode: TemporalMode;

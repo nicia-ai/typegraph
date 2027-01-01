@@ -28,6 +28,7 @@ import { type GraphBackend } from "../../backend/types";
 import { ConfigurationError, UnsupportedPredicateError } from "../../errors";
 import { readOwnProperty } from "../../utils/object";
 import {
+  type AggregateExpr,
   type BetweenPredicate,
   type ComparisonOp,
   type ComparisonPredicate,
@@ -242,11 +243,17 @@ function substitutePredicateExpression(
     case "null_check":
     case "array_op":
     case "object_op":
-    case "aggregate_comparison":
     case "vector_similarity":
     case "fulltext_match":
     case "relevance_comparison": {
       return expr;
+    }
+
+    case "aggregate_comparison": {
+      return {
+        ...expr,
+        aggregate: substituteAggregate(expr.aggregate, bindings),
+      };
     }
 
     case "exists": {
@@ -263,6 +270,18 @@ function substitutePredicateExpression(
       };
     }
   }
+}
+
+function substituteAggregate(
+  aggregate: AggregateExpr,
+  bindings: Readonly<Record<string, unknown>>,
+): AggregateExpr {
+  return aggregate.filter === undefined ?
+      aggregate
+    : {
+        ...aggregate,
+        filter: substitutePredicateExpression(aggregate.filter, bindings),
+      };
 }
 
 export function substituteDatabaseExpression<T, Scope extends string>(
@@ -481,6 +500,11 @@ function substituteParameters(
           {
             ...projection,
             source: substituteDatabaseExpression(projection.source, bindings),
+          }
+        : projection.source.__type === "aggregate" ?
+          {
+            ...projection,
+            source: substituteAggregate(projection.source, bindings),
           }
         : projection,
       ),
@@ -918,6 +942,8 @@ function collectParameterMetadataFromAst(
         projection.source,
         accumulator,
       );
+    } else if (projection.source.__type === "aggregate") {
+      collectParameterMetadataFromAggregate(projection.source, accumulator);
     }
   }
   for (const field of ast.groupBy?.fields ?? []) {
@@ -930,6 +956,14 @@ function collectParameterMetadataFromAst(
       collectParameterMetadataFromDatabaseExpression(order.field, accumulator);
     }
   }
+}
+
+function collectParameterMetadataFromAggregate(
+  aggregate: AggregateExpr,
+  accumulator: ParameterMetadataAccumulator,
+): void {
+  if (aggregate.filter !== undefined)
+    collectParameterMetadataFromExpression(aggregate.filter, accumulator);
 }
 
 function collectParameterMetadataFromDatabaseExpression(
@@ -1080,10 +1114,13 @@ function collectParameterMetadataFromExpression(
     case "tuple_comparison":
     case "array_op":
     case "object_op":
-    case "aggregate_comparison":
     case "vector_similarity":
     case "fulltext_match":
     case "relevance_comparison": {
+      return;
+    }
+    case "aggregate_comparison": {
+      collectParameterMetadataFromAggregate(expression.aggregate, accumulator);
       return;
     }
     case "exists": {

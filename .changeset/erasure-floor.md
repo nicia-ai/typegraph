@@ -11,6 +11,7 @@ Until the first `store.erase()`, every result stays as it was, with one exceptio
 **Upgrading.** The base schema goes from version 9 to 10, which adds one nullable column and rewrites no rows.
 
 - Run `createStoreWithSchema()` or `backend.adoptBaseSchema()` once with DDL privileges. Until then, verified-schema loading, graph templates, `pruneRecordedInstants()` and working-copy cloning refuse the database with `BaseSchemaMigrationError`. A plain `createStore()` keeps working.
+- Opening a local SQLite database with `openMode: "read-only"` cannot adopt the schema, so it refuses a version 9 database. Open the database writable once first.
 - If you manage DDL yourself, run `ALTER TABLE "typegraph_recorded_clock" ADD COLUMN "erasure_floor" TEXT` and then advance the base-schema marker to 10.
 - Adoption is one-way: earlier releases refuse a database at version 10 on those same entry points. Their plain `createStore()` does not check the version and would ignore a floor, so upgrade every process that shares the database before the first `store.erase()`.
 - A custom engine profile that replaces `baseSchemaRuntime` must supply `ensureRecordedErasureFloorStorage`.

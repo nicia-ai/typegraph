@@ -173,6 +173,61 @@ const departmentStats = await store
   .execute();
 ```
 
+## Filtering a Single Aggregate
+
+`count`, `countDistinct`, `sum`, `avg`, `min`, and `max` take a `where` callback that limits that one
+aggregate to the rows its predicate holds for. Several totals then come from one query, one scan,
+and one consistent view of the data, instead of one query per total:
+
+```typescript
+const [totals] = await store
+  .query()
+  .from("Person", "p")
+  .whereNode("p", (p) => p.status.neq("merged"))
+  .aggregate({
+    all: count("p"),
+    highRisk: count("p", { where: (p) => p.isHighRisk.eq(true) }),
+    noContact: count("p", {
+      where: (p) => p.phone.isNull().and(p.email.isNull()),
+    }),
+    highRiskValue: sum("p", "value", { where: (p) => p.isHighRisk.eq(true) }),
+  })
+  .execute();
+```
+
+Each filtered aggregate returns what the same aggregate would over a separate query with that
+predicate in `whereNode()`. The callback receives the accessor `whereNode()` or `whereEdge()` gives
+for the alias being aggregated, so its properties are typed and an undeclared one is refused. Use
+`count(edgeAlias, { where })` to count the edges a predicate holds for.
+
+- **Nothing passes the filter**: `count` and `countDistinct` return `0`; the others return
+  `undefined`. The group itself stays in the result. Use `whereNode()` to remove rows, or
+  `having()` to remove groups.
+- **Null and missing properties**: both match `isNull()`. A comparison with one, including `neq()`,
+  does not pass, as in `whereNode()`.
+- **Optional traversals**: a start node with no match still has a row, whose optional alias is
+  absent. Counting that alias does not count the row, even under `isNull()`.
+- **`having()`**: the helpers accept filtered aggregates, as in
+  `having(havingGt(count("p", { where: (p) => p.isHighRisk.eq(true) }), 5))`.
+- **`asRelation()` and prepared queries** work as for other aggregates. `param()` is accepted inside
+  the predicate; bind it with `prepare()`.
+
+Some predicates are refused with an error. `$fulltext.matches()` and `.similarTo()` belong in
+`whereNode()`. A `where` can read only the alias it aggregates, and must return a predicate, not a
+database expression. To compare two aliases, aggregate a conditional expression in the callback form
+of `aggregate()`. Recursive traversals do not support aggregates, filtered or not.
+
+The callback's types come from the query, so write the aggregate inside `aggregate()` or `having()`.
+To reuse a predicate, name its argument's type:
+
+```typescript
+import type { NodeAccessor } from "@nicia-ai/typegraph/query";
+
+const isHighRisk = (p: NodeAccessor<typeof Person>) => p.isHighRisk.eq(true);
+
+query.aggregate({ highRisk: count("p", { where: isHighRisk }) });
+```
+
 ## Grouping by Multiple Fields
 
 Chain `groupBy()` calls for multi-column grouping:

@@ -78,6 +78,10 @@ import {
   deferNativeHandle,
   releaseNativeTransaction,
 } from "../backend/native-transaction-release";
+import {
+  isReadOnlyBackend,
+  readOnlyBackendTransactionOptions,
+} from "../backend/read-only-backend";
 import { installRevisionChangesJournal } from "../backend/revision-journal";
 import {
   createEdgeRowMapper,
@@ -492,6 +496,11 @@ import {
   withWriteTransactionSession,
   type WriteTransactionContext,
 } from "./operations/write-transaction";
+import {
+  READ_ONLY_STORE_WRITE_GATE,
+  refuseSearchWrites,
+  refuseStoreWrites,
+} from "./read-only-store";
 import { type ReadSetScope } from "./read-set";
 import {
   assertReadSetUnchangedSince,
@@ -615,7 +624,9 @@ import {
   type TransactionWriteAccess,
   type TransactionWriteGate,
   wrapTransactionCollections,
+  wrapTransactionEdges,
   wrapTransactionIdentity,
+  wrapTransactionNodes,
 } from "./transaction-receipt";
 import {
   type AdapterTransactionContext,
@@ -2236,6 +2247,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       enumerable: false,
       writable: false,
     });
+    if (isReadOnlyBackend(backend)) refuseStoreWrites(this);
   }
 
   // === Accessors ===
@@ -2274,9 +2286,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     );
     const existing = IDENTITY_FACADES.get(this);
     if (existing !== undefined) return existing as IdentityFacade<G>;
-    const facade = createIdentityFacade(
+    const liveFacade = createIdentityFacade(
       this.#identityFacadeSource(this.#backend, this.#backend),
     );
+    const facade =
+      isReadOnlyBackend(this.#baseBackend) ?
+        wrapTransactionIdentity(liveFacade, READ_ONLY_STORE_WRITE_GATE)
+      : liveFacade;
     IDENTITY_FACADES.set(this, facade);
     return facade;
   }
@@ -2928,6 +2944,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         this.#batchPointRead,
         this.#nodeOperations,
       );
+      if (isReadOnlyBackend(this.#baseBackend)) {
+        this.#nodeCollections = wrapTransactionNodes(
+          this.#nodeCollections,
+          READ_ONLY_STORE_WRITE_GATE,
+        );
+      }
     }
 
     return this.#nodeCollections;
@@ -2961,6 +2983,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         this.#endpointSetRead,
         this.#edgeOperations,
       );
+      if (isReadOnlyBackend(this.#baseBackend)) {
+        this.#edgeCollections = wrapTransactionEdges(
+          this.#edgeCollections,
+          READ_ONLY_STORE_WRITE_GATE,
+        );
+      }
     }
 
     return this.#edgeCollections;
@@ -4092,6 +4120,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         createQuery: () => this.query(),
         batchPointRead: this.#batchPointRead,
       });
+      if (isReadOnlyBackend(this.#baseBackend))
+        refuseSearchWrites(this.#search);
     }
     return this.#search;
   }
@@ -4202,6 +4232,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         }
         return results as BatchResults<Queries>;
       },
+      readOnlyBackendTransactionOptions(this.#baseBackend),
     );
   }
 

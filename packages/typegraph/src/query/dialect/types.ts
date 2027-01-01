@@ -684,9 +684,8 @@ export interface DialectAdapter {
    * Null-safe equality: `TRUE` when both sides are equal OR both are NULL.
    * Unlike `=`, a NULL on either side does not yield NULL/unknown.
    *
-   * Used by batched declared-index lookup so a NULL probe value matches a
-   * NULL stored index-field value. Plain `=` would silently never match
-   * NULLs, diverging from the lookup's documented null semantics.
+   * PostgreSQL cannot seek an index with this comparison. Where one side is
+   * known to be present, `=` matches the same rows and can.
    *
    * @example
    * SQLite: left IS right
@@ -969,6 +968,14 @@ type BuiltinDialectMembers = Readonly<{
     name: SqlFragment,
     body: SqlFragment,
   ) => SqlFragment;
+
+  /**
+   * A query of two text columns, one row per pair, over a JSON array of
+   * `[text, text]` pairs bound as one parameter: the same rows as a `VALUES`
+   * list of the pairs, whatever their number. The caller packs only text JSON
+   * carries unchanged, and bounds the size of `packedPairs`.
+   */
+  textPairRows: (this: void, packedPairs: string) => SqlFragment;
 
   /**
    * Extracts the same value as {@link DialectAdapter.jsonExtractDate}, in a

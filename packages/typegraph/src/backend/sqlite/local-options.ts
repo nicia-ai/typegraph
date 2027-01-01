@@ -1,5 +1,15 @@
-/** Whether opening a local SQLite database may create its file. */
-export type LocalSqliteOpenMode = "create" | "existing";
+import { ConfigurationError } from "../../errors";
+
+/**
+ * How a local SQLite database is opened.
+ *
+ * - `"create"` opens the file, creating it when it is missing.
+ * - `"existing"` opens an existing file for reading and writing.
+ * - `"read-only"` opens an existing, already provisioned file without writing
+ *   to the database. Reads work as usual and every write is refused with
+ *   `UnsupportedBackendCapabilityError`.
+ */
+export type LocalSqliteOpenMode = "create" | "existing" | "read-only";
 
 /** Journal modes accepted by local SQLite connections. */
 export type LocalSqliteJournalMode =
@@ -40,3 +50,13 @@ export const DEFAULT_LOCAL_SQLITE_PRAGMAS: Required<LocalSqlitePragmaOptions> =
     mmapSizeBytes: undefined,
     walAutocheckpointPages: undefined,
   };
+
+/** The one refusal of write options by both read-only factories. */
+export function refuseReadOnlyOptions(options: readonly string[]): void {
+  if (options.length === 0) return;
+  throw new ConfigurationError(
+    `Local SQLite openMode "read-only" does not accept write options: ${options.join(", ")}.`,
+    { code: "LOCAL_SQLITE_READ_ONLY_OPTION", options },
+    { suggestion: 'Omit these options, or use openMode: "existing".' },
+  );
+}

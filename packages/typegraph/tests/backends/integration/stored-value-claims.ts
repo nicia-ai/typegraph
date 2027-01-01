@@ -41,7 +41,6 @@ import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { computeSchemaHash, serializeSchema } from "../../../src/schema";
 import { compareStrings } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
-import { expectObservation } from "../../helpers/known-defect";
 import { type IntegrationTestContext } from "./test-context";
 
 /** A unique field whose parse appends `!`, so re-parsing its output moves it. */
@@ -54,8 +53,8 @@ const SvcSuffixed = defineNode("SvcSuffixed", {
 
 /**
  * A unique `code` the schema derives from `label` on every parse. A re-parse
- * of either complete row is idempotent, so an update naming only `label`
- * moves the stored code and must move its claim with it.
+ * of either complete row is idempotent. An update of `label` states `code` too,
+ * and must move its claim with it.
  */
 const SvcLabelled = defineNode("SvcLabelled", {
   schema: z
@@ -288,7 +287,7 @@ export function registerStoredValueClaimIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("a uniqueness claim is keyed from the value the row stores", () => {
-    it("a patch to another field moves the claim of a unique field its re-parse rewrites", async () => {
+    it("a patch to another field leaves the claim of a unique field its re-parse would rewrite", async () => {
       const graphId = nextGraphId();
       const store = await context.createStore(buildGraph(graphId));
       await store.nodes.SvcSuffixed.create(
@@ -296,39 +295,51 @@ export function registerStoredValueClaimIntegrationTests(
         { id: "row" },
       );
 
-      const updated = await store.nodes.SvcSuffixed.update(
-        "row" as NodeId<typeof SvcSuffixed>,
-        { note: "b" },
+      const refused = await outcome(() =>
+        store.nodes.SvcSuffixed.update("row" as NodeId<typeof SvcSuffixed>, {
+          note: "b",
+        }),
       );
 
+      const row = await store.nodes.SvcSuffixed.getById(
+        "row" as NodeId<typeof SvcSuffixed>,
+      );
       expect({
-        stored: updated.code,
+        refused,
+        stored: [row?.code, row?.note],
         claims: await liveClaims(store.backend, graphId, "SvcSuffixed_code"),
-        // `"x!"` parses to `"x!!"`, the value the row now stores.
-        duplicate: await outcome(() =>
-          store.nodes.SvcSuffixed.create({ code: "x!" }),
-        ),
       }).toEqual({
-        stored: "x!!",
-        claims: [{ key: codeKey("x!!"), node_id: "row" }],
-        duplicate: "UniquenessError",
+        refused: "ValidationError",
+        stored: ["x!", "a"],
+        claims: [{ key: codeKey("x!"), node_id: "row" }],
       });
     });
 
     for (const inTransaction of [false, true]) {
-      it(`an update naming only the field a unique code derives from moves the claim${inTransaction ? " inside a transaction" : ""}`, async () => {
+      it(`an update stating a derived unique code with its source moves the claim${inTransaction ? " inside a transaction" : ""}`, async () => {
         const graphId = nextGraphId();
         const store = await context.createStore(buildGraph(graphId));
         type LabelledId = NodeId<typeof SvcLabelled>;
         await store.nodes.SvcLabelled.create({ label: "A" }, { id: "row" });
 
+        // Naming only the source would move a property the patch is silent on.
+        expect(
+          await outcome(() =>
+            store.nodes.SvcLabelled.update("row" as LabelledId, { label: "B" }),
+          ),
+        ).toBe("ValidationError");
+
         const updated =
           inTransaction ?
             await store.transaction((tx) =>
-              tx.nodes.SvcLabelled.update("row" as LabelledId, { label: "B" }),
+              tx.nodes.SvcLabelled.update("row" as LabelledId, {
+                label: "B",
+                code: undefined,
+              }),
             )
           : await store.nodes.SvcLabelled.update("row" as LabelledId, {
               label: "B",
+              code: undefined,
             });
 
         expect({
@@ -400,29 +411,14 @@ export function registerStoredValueClaimIntegrationTests(
         action: "resurrected",
         id: "row",
       });
-      // The resurrection leg hands the row the props the lookup validated,
-      // which the update parses again as input: `"x!"` becomes `"x!!"`. The
-      // same on main.
-      expectObservation({
-        lane: { driver: context.driver },
-        observed: {
-          stored: result.node.code,
-          claims: await liveClaims(store.backend, graphId, "SvcSuffixed_code"),
-        },
-        correct: {
-          stored: "x!",
-          claims: [{ key: codeKey("x!"), node_id: "row" }],
-        },
-        defects: [
-          {
-            label: "get-or-create update re-validates validated props",
-            on: {},
-            today: {
-              stored: "x!!",
-              claims: [{ key: codeKey("x!!"), node_id: "row" }],
-            },
-          },
-        ],
+      // The resurrection leg applies the props as the caller stated them, so
+      // the transform runs on them once.
+      expect({
+        stored: result.node.code,
+        claims: await liveClaims(store.backend, graphId, "SvcSuffixed_code"),
+      }).toEqual({
+        stored: "x!",
+        claims: [{ key: codeKey("x!"), node_id: "row" }],
       });
     });
 

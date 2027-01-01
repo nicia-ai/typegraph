@@ -1299,6 +1299,24 @@ const LINT_BLOCKS = [
       ],
     },
   },
+  // The read-only derivation decorates a bundled backend with the refusal of
+  // every write member while retaining its connection/resource lineage.
+  {
+    files: ["src/backend/read-only-backend.ts"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        ...SOURCE_WIDE_RESTRICTIONS,
+        ...DRIZZLE_ZONE_RESTRICTIONS,
+        GLOBAL_SYMBOL_RESTRICTION,
+        ...RUNTIME_PORT_RESTRICTIONS,
+        ...BACKEND_CARRY_RESTRICTIONS,
+        ...BACKEND_AUDIT_RESTRICTIONS,
+        ...BACKEND_CONSTRUCTION_RESTRICTIONS,
+        ...DIALECT_SEAM_RESTRICTIONS,
+      ],
+    },
+  },
   // The shared engine factory both dialect factories delegate to
   // (`createSqlBackend`) is the sole module that writes a verdict, so it is
   // exempted from the audit import ban. It also decorates its own

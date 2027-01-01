@@ -132,10 +132,14 @@ type AggregateComparisonPredicate = Readonly<{
 }>;
 
 // @public
+type AggregateCountField<Alias extends string, Property extends string> = FieldRef<unknown, Alias, readonly ["id"] | readonly ["props"], readonly [Property]>;
+
+// @public
 type AggregateExpr<Function extends AggregateFunction = AggregateFunction, Field extends FieldRef = FieldRef> = Readonly<{
     __type: "aggregate";
     function: Function;
     field: Field;
+    filter?: PredicateExpression;
 }>;
 
 // @public (undocumented)
@@ -149,10 +153,23 @@ type AggregateExpressionNode = Readonly<{
 type AggregateFieldResult<Expression extends AggregateExpr, Aliases extends AggregateAliasMap> = Expression extends AggregateExpr<infer Function, infer Field> ? Function extends "count" | "countDistinct" ? number : Function extends "sum" | "avg" ? number | undefined : Function extends "min" | "max" ? unknown extends FieldResult<Field, Aliases> ? unknown : Exclude<FieldResult<Field, Aliases>, undefined> extends (string | number | Date) ? Extract<FieldResult<Field, Aliases>, string | number | Date> | undefined : never : never : never;
 
 // @public
+type AggregateFields = Record<string, FieldRef | AggregateExpr | AnyFilteredAggregateExpr>;
+
+// @public
+type AggregateFilterAccessor<Aliases extends AggregateAliasMap, Alias extends string> = [
+Aliases
+] extends [never] ? never : string extends keyof Aliases ? Pick<EdgeAccessor<AnyEdgeType>, "id" | "kind"> : Alias extends keyof Aliases ? Aliases[Alias]["type"] extends infer Type ? Type extends AnyNodeType ? NodeAccessor<Type> : Type extends AnyEdgeType ? EdgeAccessor<Type> : never : never : never;
+
+// @public
 type AggregateFunction = "count" | "countDistinct" | "sum" | "avg" | "min" | "max";
 
 // @public (undocumented)
 type AggregateOperator = "avg" | "count" | "countDistinct" | "max" | "min" | "sum";
+
+// @public
+type AggregateOptions<Aliases extends AggregateAliasMap, Alias extends string> = Readonly<{
+    where: (accessor: AggregateFilterAccessor<Aliases, Alias>) => Predicate;
+}>;
 
 // @public
 type AggregateOrderSpec = Readonly<{
@@ -161,14 +178,17 @@ type AggregateOrderSpec = Readonly<{
     nulls?: NullOrdering;
 }>;
 
+// @public
+type AggregatePropertyField<Alias extends string, Property extends string> = FieldRef<unknown, Alias, readonly ["props"], readonly [Property]>;
+
 // @public (undocumented)
-type AggregateRelationFields<R extends Record<string, FieldRef | AggregateExpr>, Aliases extends AggregateAliasMap> = {
+type AggregateRelationFields<R extends AggregateFields, Aliases extends AggregateAliasMap> = {
     [K in keyof R]: DatabaseExpression<AggregateResult<R, Aliases>[K]>;
 };
 
 // @public
-type AggregateResult<R extends Record<string, FieldRef | AggregateExpr>, Aliases extends AggregateAliasMap = AggregateAliasMap> = {
-    [K in keyof R]: R[K] extends AggregateExpr ? AggregateFieldResult<R[K], Aliases> : R[K] extends FieldRef ? FieldResult<R[K], Aliases> : never;
+type AggregateResult<R extends AggregateFields, Aliases extends AggregateAliasMap = AggregateAliasMap> = {
+    [K in keyof R]: R[K] extends AggregateExpr ? AggregateFieldResult<R[K], Aliases> : R[K] extends AnyFilteredAggregateExpr ? AggregateFieldResult<R[K]["aggregate"], Aliases> : R[K] extends FieldRef ? FieldResult<R[K], Aliases> : never;
 };
 
 // @public
@@ -228,6 +248,9 @@ type AndPredicate = Readonly<{
 
 // @public
 type AnyEdgeType = EdgeType<string, KindSchema, readonly AnyNodeType[] | undefined, EdgeTargets | undefined>;
+
+// @public
+type AnyFilteredAggregateExpr = FilteredAggregateExpr<AggregateFunction, FieldRef, never>;
 
 // @public
 type AnyNodeType = NodeType<string, KindSchema>;
@@ -305,7 +328,10 @@ type AssignableNodeKinds<G extends GraphDef, K extends string> = true extends Su
 type AssignableNodeTypes<G extends GraphDef, N extends AnyNodeType> = N extends AnyNodeType ? KindNodeTypes<G, Exclude<AssignableNodeKinds<G, N["kind"]>, N["kind"]>> : never;
 
 // @public
-export function avg<const Alias extends string, const Property extends string>(alias: Alias, field: Property): AggregateExpr<"avg", FieldRef<unknown, Alias, readonly ["props"], readonly [Property]>>;
+export function avg<const Alias extends string, const Property extends string>(alias: Alias, field: Property): AggregateExpr<"avg", AggregatePropertyField<Alias, Property>>;
+
+// @public (undocumented)
+export function avg<const Alias extends string, const Property extends string, Aliases extends AggregateAliasMap>(alias: Alias, field: Property, options: AggregateOptions<Aliases, Alias>): FilteredAggregateExpr<"avg", AggregatePropertyField<Alias, Property>, Aliases>;
 
 // @public
 type BackendCapabilities = Readonly<{
@@ -1504,13 +1530,25 @@ abstract class CoordinatePinnedView<G extends GraphDef> {
 }
 
 // @public
-export function count<const Alias extends string, const Property extends string>(alias: Alias, field?: Property): AggregateExpr<"count", FieldRef<unknown, Alias, readonly ["id"] | readonly ["props"], readonly [Property]>>;
+export function count<const Alias extends string, const Property extends string>(alias: Alias, field?: Property): AggregateExpr<"count", AggregateCountField<Alias, Property>>;
+
+// @public (undocumented)
+export function count<const Alias extends string, Aliases extends AggregateAliasMap>(alias: Alias, options: AggregateOptions<Aliases, Alias>): FilteredAggregateExpr<"count", AggregateCountField<Alias, string>, Aliases>;
+
+// @public (undocumented)
+export function count<const Alias extends string, const Property extends string, Aliases extends AggregateAliasMap>(alias: Alias, field: Property, options: AggregateOptions<Aliases, Alias>): FilteredAggregateExpr<"count", AggregateCountField<Alias, Property>, Aliases>;
 
 // @public (undocumented)
 function count_2<Scope extends string = never>(operand?: DatabaseExpression<unknown, Scope>): DatabaseExpression<number, Scope>;
 
 // @public
-export function countDistinct<const Alias extends string, const Property extends string>(alias: Alias, field?: Property): AggregateExpr<"countDistinct", FieldRef<unknown, Alias, readonly ["id"] | readonly ["props"], readonly [Property]>>;
+export function countDistinct<const Alias extends string, const Property extends string>(alias: Alias, field?: Property): AggregateExpr<"countDistinct", AggregateCountField<Alias, Property>>;
+
+// @public (undocumented)
+export function countDistinct<const Alias extends string, Aliases extends AggregateAliasMap>(alias: Alias, options: AggregateOptions<Aliases, Alias>): FilteredAggregateExpr<"countDistinct", AggregateCountField<Alias, string>, Aliases>;
+
+// @public (undocumented)
+export function countDistinct<const Alias extends string, const Property extends string, Aliases extends AggregateAliasMap>(alias: Alias, field: Property, options: AggregateOptions<Aliases, Alias>): FilteredAggregateExpr<"countDistinct", AggregateCountField<Alias, Property>, Aliases>;
 
 // @public (undocumented)
 function countDistinct_2<Scope extends string>(operand: DatabaseExpression<boolean | Date | number | string | undefined, Scope>): DatabaseExpression<number, Scope>;
@@ -2810,8 +2848,8 @@ type ExactExpansion = Readonly<{
 }>;
 
 // @public
-class ExecutableAggregateQuery<G extends GraphDef, Aliases extends AggregateAliasMap, R extends Record<string, FieldRef | AggregateExpr>> {
-    constructor(config: QueryBuilderConfig, state: QueryBuilderState, fields: R);
+class ExecutableAggregateQuery<G extends GraphDef, Aliases extends AggregateAliasMap, R extends AggregateFields> {
+    constructor(config: QueryBuilderConfig, state: QueryBuilderState, fields: ResolvedAggregateFields<R>);
     asRelation(): ExecutableRelationQuery<AggregateRelationFields<R, Aliases>, AggregateResult<R, Aliases>>;
     // @internal
     checkSqlNamesBeforeExecution?(): void;
@@ -3678,6 +3716,22 @@ type FieldTypeInfo = Readonly<{
 }>;
 
 // @public
+type FilteredAggregateComparison<Aliases extends AggregateAliasMap> = Readonly<{
+    __type: "filtered_aggregate_comparison";
+    aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>;
+    op: ComparisonOp;
+    value: LiteralValue;
+}>;
+
+// @public
+type FilteredAggregateExpr<Function extends AggregateFunction, Field extends FieldRef, Aliases extends AggregateAliasMap> = Readonly<{
+    __type: "filtered_aggregate";
+    aggregate: AggregateExpr<Function, Field>;
+    where: AggregateOptions<Aliases, Field["alias"]>["where"];
+    __aliases?: (aliases: Aliases) => void;
+}>;
+
+// @public
 type FilteredApproximateSearch = Readonly<{
     mode: FilteredApproximateSearchMode;
     guaranteesFullPage: boolean;
@@ -4393,21 +4447,39 @@ type HasMeta<Selection extends readonly string[] | undefined> = Selection extend
 export function hasPart<Whole extends AnyNodeType, Part extends AnyNodeType>(whole: Whole, part: Part, options: CompositionOptions): TypedOntologyRelation<typeof META_EDGE_HAS_PART, Whole, Part>;
 
 // @public
+export function having<Aliases extends AggregateAliasMap>(aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>, op: ComparisonOp, value: number | string | boolean): FilteredAggregateComparison<Aliases>;
+
+// @public (undocumented)
 export function having(aggregate: AggregateExpr, op: ComparisonOp, value: number | string | boolean): AggregateComparisonPredicate;
 
 // @public
+export function havingEq<Aliases extends AggregateAliasMap>(aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>, value: number): FilteredAggregateComparison<Aliases>;
+
+// @public (undocumented)
 export function havingEq(aggregate: AggregateExpr, value: number): AggregateComparisonPredicate;
 
 // @public
+export function havingGt<Aliases extends AggregateAliasMap>(aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>, value: number): FilteredAggregateComparison<Aliases>;
+
+// @public (undocumented)
 export function havingGt(aggregate: AggregateExpr, value: number): AggregateComparisonPredicate;
 
 // @public
+export function havingGte<Aliases extends AggregateAliasMap>(aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>, value: number): FilteredAggregateComparison<Aliases>;
+
+// @public (undocumented)
 export function havingGte(aggregate: AggregateExpr, value: number): AggregateComparisonPredicate;
 
 // @public
+export function havingLt<Aliases extends AggregateAliasMap>(aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>, value: number): FilteredAggregateComparison<Aliases>;
+
+// @public (undocumented)
 export function havingLt(aggregate: AggregateExpr, value: number): AggregateComparisonPredicate;
 
 // @public
+export function havingLte<Aliases extends AggregateAliasMap>(aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>, value: number): FilteredAggregateComparison<Aliases>;
+
+// @public (undocumented)
 export function havingLte(aggregate: AggregateExpr, value: number): AggregateComparisonPredicate;
 
 // @public (undocumented)
@@ -5481,7 +5553,10 @@ type MaterializeSystemIndexesOptions = Readonly<{
 }>;
 
 // @public
-export function max<const Alias extends string, const Property extends string>(alias: Alias, field: Property): AggregateExpr<"max", FieldRef<unknown, Alias, readonly ["props"], readonly [Property]>>;
+export function max<const Alias extends string, const Property extends string>(alias: Alias, field: Property): AggregateExpr<"max", AggregatePropertyField<Alias, Property>>;
+
+// @public (undocumented)
+export function max<const Alias extends string, const Property extends string, Aliases extends AggregateAliasMap>(alias: Alias, field: Property, options: AggregateOptions<Aliases, Alias>): FilteredAggregateExpr<"max", AggregatePropertyField<Alias, Property>, Aliases>;
 
 // @public
 type MeasurableAdapterHistoryTransactionContext<G extends GraphDef, TNativeTransaction> = AdapterHistoryTransactionContext<G, TNativeTransaction> & Readonly<{
@@ -5627,7 +5702,10 @@ type MigrationHookContext = Readonly<{
 }>;
 
 // @public
-export function min<const Alias extends string, const Property extends string>(alias: Alias, field: Property): AggregateExpr<"min", FieldRef<unknown, Alias, readonly ["props"], readonly [Property]>>;
+export function min<const Alias extends string, const Property extends string>(alias: Alias, field: Property): AggregateExpr<"min", AggregatePropertyField<Alias, Property>>;
+
+// @public (undocumented)
+export function min<const Alias extends string, const Property extends string, Aliases extends AggregateAliasMap>(alias: Alias, field: Property, options: AggregateOptions<Aliases, Alias>): FilteredAggregateExpr<"min", AggregatePropertyField<Alias, Property>, Aliases>;
 
 // @public
 type MisassignedEdgeEndpointRow = Readonly<{
@@ -6654,9 +6732,9 @@ type QueryAst = Readonly<{
 // @public
 class QueryBuilder<G extends GraphDef, Aliases extends AliasMap = EmptyAliasMap, EdgeAliases extends EdgeAliasMap = EmptyEdgeAliasMap, RecursiveAliases extends RecursiveAliasMap = EmptyRecursiveAliasMap, CoordinateState extends QueryCoordinateState = "open"> {
     constructor(config: QueryBuilderConfig, state: QueryBuilderState);
-    aggregate<const Fields extends Readonly<Record<string, DatabaseExpression<unknown, (keyof Aliases | keyof EdgeAliases) & string>>>>(build: (context: QueryExpressionContext<G, Aliases, EdgeAliases, CoordinateState>) => Fields): ExecutableProjectionQuery<Fields, QueryExpressionContext<G, Aliases, EdgeAliases, CoordinateState>>;
+    aggregate<R extends Record<string, FieldRef | AggregateExpr | FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases & EdgeAliases>>>(fields: R): ExecutableAggregateQuery<G, Aliases & EdgeAliases, R>;
     // (undocumented)
-    aggregate<R extends Record<string, FieldRef | AggregateExpr>>(fields: R): ExecutableAggregateQuery<G, Aliases & EdgeAliases, R>;
+    aggregate<const Fields extends Readonly<Record<string, DatabaseExpression<unknown, (keyof Aliases | keyof EdgeAliases) & string>>>>(build: (context: QueryExpressionContext<G, Aliases, EdgeAliases, CoordinateState>) => Fields): ExecutableProjectionQuery<Fields, QueryExpressionContext<G, Aliases, EdgeAliases, CoordinateState>>;
     // @internal
     assertFragmentRequirements(requires: Readonly<Record<string, string>>): void;
     count(): Promise<number>;
@@ -6701,7 +6779,7 @@ class QueryBuilder<G extends GraphDef, Aliases extends AliasMap = EmptyAliasMap,
     // (undocumented)
     groupBy<A extends keyof Aliases & string>(alias: A, field: string): QueryBuilder<G, Aliases, EdgeAliases, RecursiveAliases, CoordinateState>;
     groupByNode<A extends keyof Aliases & string>(alias: A): QueryBuilder<G, Aliases, EdgeAliases, RecursiveAliases, CoordinateState>;
-    having(predicateOrBuild: PredicateExpression | ((context: QueryExpressionContext<G, Aliases, EdgeAliases, CoordinateState>) => DatabaseExpression<boolean | undefined, (keyof Aliases | keyof EdgeAliases) & string>)): QueryBuilder<G, Aliases, EdgeAliases, RecursiveAliases, CoordinateState>;
+    having(predicateOrBuild: PredicateExpression | FilteredAggregateComparison<Aliases & EdgeAliases> | ((context: QueryExpressionContext<G, Aliases, EdgeAliases, CoordinateState>) => DatabaseExpression<boolean | undefined, (keyof Aliases | keyof EdgeAliases) & string>)): QueryBuilder<G, Aliases, EdgeAliases, RecursiveAliases, CoordinateState>;
     limit(n: number): QueryBuilder<G, Aliases, EdgeAliases, RecursiveAliases, CoordinateState>;
     offset(n: number): QueryBuilder<G, Aliases, EdgeAliases, RecursiveAliases, CoordinateState>;
     optionalTraverse<const Kinds extends readonly (keyof G["edges"] & string)[], EA extends string>(edgeKinds: Kinds & NonEmptyEdgeKindList<Kinds>, edgeAlias: EA, options?: {
@@ -7467,6 +7545,9 @@ interface RequiredNodePropsSchemaLookup<G extends GraphDef = GraphDef> {
 
 // @public
 type RequiredRecursiveAliasValue<RA> = RA extends RecursiveAlias<"depth", "ids" | "qualified", boolean> ? number : RA extends RecursiveAlias<"path", "qualified", boolean> ? QualifiedRecursivePath : RA extends RecursiveAlias<"path", "ids", boolean> ? readonly string[] : never;
+
+// @public
+type ResolvedAggregateFields<R extends AggregateFields> = Readonly<Record<keyof R, FieldRef | AggregateExpr>>;
 
 // @public
 type ResolvedEmbeddingIndex = Readonly<{
@@ -8774,7 +8855,10 @@ type SubsumptionLiteralsErased<Relation> = Relation extends unknown ? Relation e
 type SubsumptionMetaEdgeName = "subClassOf" | "equivalentTo" | "sameAs";
 
 // @public
-export function sum<const Alias extends string, const Property extends string>(alias: Alias, field: Property): AggregateExpr<"sum", FieldRef<unknown, Alias, readonly ["props"], readonly [Property]>>;
+export function sum<const Alias extends string, const Property extends string>(alias: Alias, field: Property): AggregateExpr<"sum", AggregatePropertyField<Alias, Property>>;
+
+// @public (undocumented)
+export function sum<const Alias extends string, const Property extends string, Aliases extends AggregateAliasMap>(alias: Alias, field: Property, options: AggregateOptions<Aliases, Alias>): FilteredAggregateExpr<"sum", AggregatePropertyField<Alias, Property>, Aliases>;
 
 // @public (undocumented)
 type SystemColumnName = "graph_id" | "kind" | "id" | "from_kind" | "from_id" | "to_kind" | "to_id" | "deleted_at" | "valid_from" | "valid_to" | "created_at" | "updated_at" | "version";
