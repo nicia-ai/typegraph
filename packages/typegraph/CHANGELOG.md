@@ -1,5 +1,380 @@
 # @nicia-ai/typegraph
 
+## 0.77.0
+
+### Highlights
+
+**History no longer makes writers queue behind the network.** On PostgreSQL, a store with `history: true` now writes a row and its history in one statement for most calls. The statement takes the graph's lock itself, so other writers no longer wait for a client's round trips. Creating a node takes 1 message instead of 11, and an update takes 2 instead of 12. In a local measurement with 32 clients writing to one graph, creates went from 243 to 2,436 per second. That was over loopback, not on separate machines. Recorded history is unchanged and no migration is needed.
+
+**Bulk loads are faster, above all into new databases.** The rows of a batch travel as one JSON parameter, upserts of stored edges are one statement per chunk, and lookups stay fast on tables PostgreSQL has not analyzed yet. On a store without history, loading 5,000 nodes with a unique key in calls of 100 went from 7.4 seconds to 0.8. Stores without history also send fewer messages for single writes.
+
+**Reads do less work.** `store.subgraph()` is one statement on every backend, recorded reads send one message instead of three, and `store.query()` compiles its SQL once per query shape. New SQLite databases start with planner statistics, so edge lookups and shortest paths no longer read every edge of a kind until someone runs `ANALYZE`.
+
+**A transaction that resolves has committed.** `store.transaction()` rejects when PostgreSQL rolled the transaction back, even if your code caught the error that caused it. A write that failed partway can no longer be committed, overlapping calls that a savepoint could undo are refused, and concurrent updates of one row no longer overwrite each other.
+
+**More to do with whole graphs.** New algorithms find cycles, strongly connected components and widest paths. `tx.clear()` replaces a graph atomically, `traverse()` follows several edge kinds in one step, and new helpers load, compare and open whole graphs. Full-text, vector and hybrid queries can be paged, and return the same rows through every terminal.
+
+**Current drivers.** postgres-js 4 and PGlite 0.6 are supported beside the versions before them, and a fresh install no longer needs an override.
+
+### Upgrade notes
+
+- **Await calls inside a transaction one after another** when one of them is `bulkHardDelete`, `updateWhere()`, `compareAndSet()` or `applyMergePlanInTransaction`. Overlaps are refused with `TransactionCallRefusedError`. On a store built over your own transaction, this holds for every write.
+- **Expect rejections where a rolled-back PostgreSQL transaction used to resolve.** To continue after an expected failure, run the failing statement in a savepoint, such as `tx.sql.transaction(...)`. Roll back a transaction you own after `TransactionDoomedError`.
+- **Adopt only PostgreSQL transactions that TypeGraph saw open.** On node-postgres, postgres-js and Neon's serverless driver, use `store.transaction()` with `tx.sql`, or `backend.transactionWithNative()`.
+- **Do not rely on `retry: { attempts }` for callbacks that use `tx.sql`.** They are never retried automatically. Catch `TransactionOutcomeUnknownError` and run them again yourself if they send no transaction control.
+- **Delete `endpointExistence` from edge registrations.** If a graph stated `"currentlyValid"` or `"ever"`, merge or discard its durable working copies before you upgrade.
+- **Upgrade every process that manages durable PostgreSQL working copies before any of them creates new ones.** With ledgers in more than one schema, list them all in `ledgerSchemas`.
+- **Restart paged searches without a cursor**, and use `traverse()` instead of `optionalTraverse()` where a search predicate should drop start rows without a match.
+- **Rename query aliases and output keys** that start with `__tg` or differ only in letter case.
+- **Give a unique constraint one scope across a kind hierarchy.** Overlapping scopes are refused with `UNIQUE_CONSTRAINT_SCOPE_CONFLICT`.
+- **Expect another row order on PostgreSQL** when you sort by a numeric enum field: it is numeric now.
+- **Load one TypeGraph version per process.** A store and a function from two versions refuse each other.
+- **Custom backends** must implement `releaseUniquesByOwner` and declare `capabilities.nodeUpdatePrecondition`. Custom dialect adapters must supply `transactionWorkingMemory`, `numberCursorKey`, `relevanceCursorKey`, `batchExactDouble` and `capabilities.textAdmitsNul`. PostgreSQL-compatible engines need `json_populate_recordset`.
+
+### Minor Changes
+
+- [#1111](https://github.com/nicia-ai/typegraph/pull/1111) [`af9dd56`](https://github.com/nicia-ai/typegraph/commit/af9dd565836dd48706c519d6ea9c536d716747a6) Thanks [@pdlug](https://github.com/pdlug)! - Accept postgres-js 4. The `postgres` peer range is now `>=3.4.0 <5.0.0`, so a fresh `npm install @nicia-ai/typegraph drizzle-orm` no longer fails with `ERESOLVE`, and the `overrides.drizzle-orm.postgres` workaround can be removed ([#1048](https://github.com/nicia-ai/typegraph/issues/1048)).
+  
+  postgres-js 4 rejects when the server answers its `COMMIT` with `ROLLBACK`, which postgres-js 3 resolves. TypeGraph reports that as `TransactionRolledBackError` (`detectedBy: "commit-reply"`), or as `TransactionOutcomeUnknownError` once the transaction's raw SQL handle was read.
+  
+  With postgres-js 4, a parameter the driver cannot serialize aborts the transaction on the server. A later statement in it is refused, where postgres-js 3 would have run it.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - TypeGraph now checks that an adopted transaction is still the one you handed over ([#1034](https://github.com/nicia-ai/typegraph/issues/1034), [#1063](https://github.com/nicia-ai/typegraph/issues/1063), [#1074](https://github.com/nicia-ai/typegraph/issues/1074)).
+  
+  - A stale adopted SQLite, libSQL or PGlite transaction raises `TransactionClosedError` before any statement. Such a backend could write in autocommit, or into a later transaction on the same connection. If you send `BEGIN` yourself on a raw SQLite connection, TypeGraph may not notice that you ended that transaction and started another.
+  - On node-postgres, postgres-js and Neon's serverless driver, a transaction handle TypeGraph did not see open is refused with `UNWITNESSED_POSTGRES_TRANSACTION`, because a pooled connection can serve another transaction after its callback returns.
+  - A read-only transaction stays read-only when another store adopts its handle. Writes, history capture and schema adoption are refused before any statement.
+  - A savepoint on your transaction that asks for another `isolationLevel` or `accessMode` is refused with `NESTED_TRANSACTION_OPTIONS_MISMATCH`.
+  - `tx.assertUnchangedSince()` refuses an adopted SQLite transaction whose writer slot it cannot take, with `READ_SET_SNAPSHOT_NOT_WRITE_FENCED`.
+  - A transaction object from another loaded copy of `drizzle-orm` is recognized as a transaction ([#993](https://github.com/nicia-ai/typegraph/issues/993)).
+  
+  **Upgrade notes**
+  
+  - On node-postgres, postgres-js and Neon's serverless driver, move joint application and graph writes into an adapter store's `store.transaction()` callback and write your own rows through `tx.sql`. For history, schema evolution or a transaction-scoped backend, use the handle that `backend.transactionWithNative()` passes to its callback.
+  - Adopt a SQLite transaction after `BEGIN`, finish all adopted work before `COMMIT`, and discard the context afterwards.
+  - Set `retry: { attempts }` only on a store that opens its own transactions. It is refused on a store built over an existing one; retry the outer transaction instead.
+  - Read `tx.backend` as a property. Code that inspects descriptors should allow a getter.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Bulk writes on PostgreSQL send less and stay fast on tables without planner statistics.
+  
+  - The rows of a batch insert travel as one JSON parameter instead of one parameter per value. Creating 1,000 nodes in one call takes less than half as long ([#1108](https://github.com/nicia-ai/typegraph/issues/1108)).
+  - `edges.*.bulkUpsertById` writes all edges that only get new properties in one statement per chunk: 1,000 stored edges take 7 messages instead of 1,006. This applies on SQLite too ([#1106](https://github.com/nicia-ai/typegraph/issues/1106)).
+  - `nodes.*.bulkUpsertById` no longer takes time that grows with the square of the number of nodes, and a call that moves some uniqueness keys no longer falls back to one update per node ([#1107](https://github.com/nicia-ai/typegraph/issues/1107)). `bulkDelete()` of nodes loses the same quadratic cost ([#1095](https://github.com/nicia-ai/typegraph/issues/1095)).
+  - Bulk creates of edges, and of nodes with a unique constraint, no longer read a large part of a table that PostgreSQL has not analyzed yet. In a local measurement on a store without history, loading 5,000 nodes with a unique constraint in calls of 100 took 0.8 seconds instead of 7.4 on 0.76, and 5,000 edges 0.3 instead of 1.8. With history on, such loads in small calls take about as long as before ([#1110](https://github.com/nicia-ai/typegraph/issues/1110)).
+  - The automatic statistics refresh after a large bulk write analyzes only the tables the write filled, and a store that keeps loading one kind refreshes again only once that kind has grown by half ([#1082](https://github.com/nicia-ai/typegraph/issues/1082)). Call `store.refreshStatistics()` after a load to bring every table up to date.
+  
+  `bulkUpsertById` also no longer refuses an update that keeps the node's unique key with a `UniquenessError` when the node held a date claim written in an older format.
+  
+  **Upgrade note:** a PostgreSQL-compatible engine under the bundled PostgreSQL backend now needs `json_populate_recordset`, because batch inserts use it ([#1108](https://github.com/nicia-ai/typegraph/issues/1108)).
+  
+  Custom backends can opt in to the edge path with the optional `updateEdgePropsBatch` member. `backend.refreshStatistics()` accepts an optional list of relations; a backend that ignores it and refreshes everything remains correct.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - TypeGraph leaves your PostgreSQL transaction with the settings it had. An algorithm's `workingMemory` left `work_mem` changed, working-copy operations left `lock_timeout` and `search_path` changed, and an adopted schema write that ran out of its wait budget left a shortened `lock_timeout` ([#1004](https://github.com/nicia-ai/typegraph/issues/1004), [#1013](https://github.com/nicia-ai/typegraph/issues/1013)). Each now restores the value before it returns. Await each such call before starting other work on the transaction.
+  
+  Working-copy ledger statements now wait at most `cleanupLockTimeoutMs` for a lock on every `control`, a pool included, where they used to wait without a bound. One that times out has committed nothing and can be retried.
+  
+  **Upgrade note for custom dialect adapters:** `DialectAdapter.setTransactionWorkingMemory(workingMemory)`, which returned a statement, is replaced by `transactionWorkingMemory(workingMemory)`, which returns the setting (`{ name, value }`, or `undefined`).
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Concurrent updates of one node or edge no longer lose each other's changes ([#1034](https://github.com/nicia-ai/typegraph/issues/1034), [#1090](https://github.com/nicia-ai/typegraph/issues/1090)).
+  
+  An update reads the row, merges your fields into it and writes it back. On PostgreSQL another session could commit in between, and its change was overwritten; with a unique field, the row could even end up storing a value that no claim reserved. A node update now locks its row from that read until it commits, or proves in the write that the row is still what it read. An edge update holds the row or checks the properties it read. Later writers wait, then merge into the row the earlier ones left, and `bulkUpsertById` calls that update the same edges in different orders no longer deadlock. On SQLite, where one writer runs at a time, nothing changes.
+  
+  **Upgrade notes**
+  
+  - Concurrent writers of one node wait for each other on PostgreSQL. Two transactions that update the same nodes one by one in different orders can deadlock, as they could before; a bulk update locks its rows in id order.
+  - On a backend without transactions (D1, Neon HTTP), an update that keeps losing to other writers still throws `DatabaseOperationError` after its retries, and an update of a kind with a unique constraint is refused with `CONSTRAINT_WRITE_FENCE_UNSUPPORTED`. `bulkReplaceById()` still serves such a kind there.
+  - `importGraph()` with `onConflict: "update"` reports a node another session changed meanwhile with `INTERCHANGE_NODE_UPDATE_TARGET_CHANGED` and leaves that session's write in place.
+  - **Custom backends must declare `capabilities.nodeUpdatePrecondition`** and apply `expectedVersion` and `expectedProps` in `updateNode` and `updateResolvedNodesBatch`. A backend that declares neither `"held-read"` nor `"version-and-props"` has its node updates refused with `NODE_UPDATE_PRECONDITION_UNSUPPORTED`, and an update of a kind with a unique constraint needs `"held-read"`. `lockNodes` must accept the `"update"` purpose, and `updateEdge` must match no row when the stored props differ from `expectedProps`. A wrapper that replaces one of these members must restate `capabilities`. The contract is in [Backend authoring](https://typegraph.dev/backend-authoring).
+
+- [#1013](https://github.com/nicia-ai/typegraph/pull/1013) [`3935a63`](https://github.com/nicia-ai/typegraph/commit/3935a639b97f19b2b2306c526ce47dd212e3a215) Thanks [@pdlug](https://github.com/pdlug)! - A durable PostgreSQL working copy's locator records the schema of the ledger that holds its allocation ([#1013](https://github.com/nicia-ai/typegraph/issues/1013)). Each call used to find the ledger through the connection's `search_path`, so after a change to the path, destroying a branch could fail and leave its tables behind.
+  
+  The manager accepts only schemas it trusts: those in the new `ledgerSchemas` option or, without it, the ones its `control` connection resolves when the manager is built. Any other schema is refused with `WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED`. Only an allocation creates a ledger now.
+  
+  **Upgrade notes**
+  
+  - **Upgrade every process that reopens or destroys durable working copies before any process creates new ones.** Earlier releases refuse the new locator version. Descriptors you have stored keep working.
+  - With ledgers in more than one schema, list all of them in `createPostgresWorkingCopyManager({ ledgerSchemas })`, `control`'s own included. List only schemas whose writers you trust equally: a role that can write one trusted ledger can remove allocations in the others.
+  - Without `ledgerSchemas`, build the manager once `control` can serve a query and its `search_path` is final.
+  - Give `connect` a path that includes the schema `control` allocates in. Another path is refused with `BranchError`.
+  - `PostgresUnsealedAllocation` has a new `ledgerSchema` field. Pass it back to `abortAllocation`.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - A write that failed partway can no longer be committed by a callback that caught the error ([#1034](https://github.com/nicia-ai/typegraph/issues/1034), [#1047](https://github.com/nicia-ai/typegraph/issues/1047)). TypeGraph restores the operation behind a savepoint where it can, and the transaction stays usable. Where it cannot, the transaction is doomed: every later TypeGraph call on it is refused with the new `TransactionDoomedError` before any statement, with the original failure as `cause`, and a transaction TypeGraph opened rolls back even when the callback returns normally.
+  
+  This covers a failed savepoint rollback, a node without its claim or search row, a partial hard delete, a later chunk of a bulk write, a failed custom backend member, and a rejected callback of `withRecordedTransaction()` or `withEvolvedTransaction()`. `updateWhere()` and `compareAndSet()` now roll back as one unit, so a refusal can be caught inside a transaction. On PostgreSQL, a call after a failed statement raises `TransactionDoomedError` instead of the driver's "current transaction is aborted".
+  
+  **Upgrade notes**
+  
+  - **Roll back a transaction you own after `TransactionDoomedError`**, or after `withRecordedTransaction()` or `withEvolvedTransaction()` rejects. Committing it can keep part of a failed write, or live rows without their history. After rolling back a raw SQLite transaction, let TypeGraph run an empty read-only transaction on that connection before the next raw `BEGIN`.
+  - Creating an edge with an id that exists is refused before the insert, with a `ValidationError` whose `details.id` names it.
+  - A history store whose read was abandoned by a client `query_timeout` rejects with `TransactionDoomedError` instead of `TransactionRolledBackError`.
+  - `updateWhere()` and `compareAndSet()` inside an existing transaction without savepoints, such as a Durable Object's, are refused with `SET_UPDATE_UNIT_UNAVAILABLE`. Call them on the store.
+  - A decorated or custom backend member counts as a possible write. If a later call in the same transaction fails, the transaction is doomed. An import with a custom `insertUnique` stops at such a failure instead of continuing with the next row.
+  - Bundled transaction backends, their `commands` ports and the exported strategy singletons (`fts5Strategy`, `tsvectorStrategy`, `sqliteVecStrategy`, `libsqlVectorStrategy`, `postgresFenceSql`) are immutable. Decorate with `deriveBackend(tx, overrides)`. A custom command port's `execute` is captured when the port is built.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Reads take fewer round trips and less client time. Results are unchanged.
+  
+  - Reads through `store.asOfRecorded()` send one message instead of three ([#1097](https://github.com/nicia-ai/typegraph/issues/1097)).
+  - `store.subgraph()` is one statement on every backend, where it was two to four, so its nodes and edges come from one snapshot. Its cost follows the size of the neighborhood instead of the number of paths through it, which grew exponentially with depth on a connected graph ([#1099](https://github.com/nicia-ai/typegraph/issues/1099)).
+  - `findByConstraint`, and `getOrCreateByConstraint` when the node exists, take one round trip instead of two. `bulkFindByConstraint` and `bulkGetOrCreateByConstraint` read the matching nodes in one statement per kind instead of one per node ([#1100](https://github.com/nicia-ai/typegraph/issues/1100), [#1104](https://github.com/nicia-ai/typegraph/issues/1104)).
+  - `store.query()...execute()` compiles its SQL once per query shape instead of on every call, also through `first()`, `count()`, `exists()`, `paginate()`, `stream()`, projections, aggregates, set operations, `store.batch()` and collection `find()` ([#1074](https://github.com/nicia-ai/typegraph/issues/1074)). Its cost no longer grows with the number of kinds in the graph ([#1078](https://github.com/nicia-ai/typegraph/issues/1078)). Vector, full-text and hybrid queries, recorded-time reads and relations still compile per query.
+  - Mapping rows to nodes and edges does less work per row, and `getByIds` prepares one statement for lists of any length ([#1074](https://github.com/nicia-ai/typegraph/issues/1074), [#1098](https://github.com/nicia-ai/typegraph/issues/1098)). With node-postgres and Neon's client, TypeGraph turns timestamps into ISO text directly. Type parsers you registered still apply to your own queries.
+  
+  **Upgrade notes**
+  
+  - A custom backend that supplies `compileSql` must render one fragment to the same text every time, because later queries with other values reuse it. `paginate()`, `stream()`, `count()` and `exists()` now run through `executeRaw` when the backend has it, as `execute()` did.
+  - Custom backends can offer the one-statement constraint lookup through the optional member `findUniqueHolders`.
+  - The `subgraphMembershipStrategy` field of `DialectCapabilities` and the `DialectSubgraphMembershipStrategy` type are removed.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Add three graph algorithms, on SQLite and PostgreSQL, with valid-time and recorded-time views:
+  
+  - `store.algorithms.findCycles` lists elementary directed cycles with the edge used at each hop, shortest first. When `maxCycles` truncates the result, the result says so, and the longest cycles are the ones dropped ([#1039](https://github.com/nicia-ai/typegraph/issues/1039)).
+  - `store.algorithms.stronglyConnectedComponents` finds mutually reachable groups. Memberships follow the `weaklyConnectedComponents` convention, `hasCycle` marks components with several members or a self-loop, and `cyclesOnly` keeps only those ([#1038](https://github.com/nicia-ai/typegraph/issues/1038)).
+  - `store.algorithms.widestPathScores(source, options)` gives every reachable node the highest minimum edge weight along any route from the source ([#1040](https://github.com/nicia-ai/typegraph/issues/1040)).
+  
+  `findCycles` and `stronglyConnectedComponents` throw a typed error when the graph selection exceeds their work budget. `widestPathScores` throws `InvalidEdgeWeightError` for NaN, infinite and nonnumeric weights.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - More of a graph's types can be named and accepted:
+  
+  - `GraphEdgeForKinds` and `GraphNodeForKinds` give a discriminated union of a graph's declared edges or nodes, or of a subset of kinds ([#1037](https://github.com/nicia-ai/typegraph/issues/1037)).
+  - `defineNode` and `defineEdge` accept `z.object({...}).readonly()`, including strict, loose and refined objects, and write inputs accept `ReadonlyArray` and deeply readonly values. `KindSchema` and `AnyNodeType` are exported from `/core`; `DeepReadonlyInput`, `PropsInput` and `PartialPropsInput` from `/store` ([#1032](https://github.com/nicia-ai/typegraph/issues/1032)).
+  - `edges.*.bulkUpsertById()` accepts plain `string` ids, as the node methods do. Creating an edge with an empty string id is refused with `ValidationError`. Existing edges with an empty id can still be updated; a merge that would create one is refused with `InvalidMergePlanError` ([#1033](https://github.com/nicia-ai/typegraph/issues/1033)).
+  - A `z.literal` field is typed by its value in queries instead of `"unknown"`, and a numeric `z.enum` as a number ([#1042](https://github.com/nicia-ai/typegraph/issues/1042)).
+  
+  **Upgrade notes**
+  
+  - On PostgreSQL, ordering by a numeric enum field now sorts numerically instead of as text, matching SQLite. Such queries return rows in a different order. Numeric predicates on the field now work instead of throwing.
+  - `store.getNodePropsSchema()`, `store.getEdgePropsSchema()` and their `OrThrow` forms return `KindSchema` for a kind given as a plain `string`. Unwrap it before you read `.shape`: `schema instanceof z.ZodReadonly ? schema.unwrap() : schema`.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Load, compare and open whole graphs:
+  
+  - `materializeGraph(store, options?)` loads typed node and edge arrays from one consistent read transaction, sorted by id within each kind, with declared dates revived. Callers can select kinds or cap the total ([#1038](https://github.com/nicia-ai/typegraph/issues/1038)).
+  - `diffGraphs(base, head)` and `GraphDiffSchema` compare two interchange documents without a database and report added, removed and modified nodes and edges in deterministic order ([#1037](https://github.com/nicia-ai/typegraph/issues/1037)).
+  - `openLocalSqliteStoreFromInterchange` from `@nicia-ai/typegraph/sqlite/local` loads a decoded snapshot into a fresh in-memory SQLite store, and closes it if the import fails ([#1038](https://github.com/nicia-ai/typegraph/issues/1038)).
+  - `openMode: "existing"` on `createLocalSqliteStore` and `createLocalSqliteBackend` requires a database file that already exists. A missing file raises `ConfigurationError` and creates nothing ([#1037](https://github.com/nicia-ai/typegraph/issues/1037)).
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Writes on a history store take far fewer round trips on PostgreSQL. Commits of one graph are recorded one after another, and each used to hold the graph's lock while the client and the server exchanged several messages, so the network limited how many writers a graph could serve. Most single calls now send one statement that takes the lock itself. ([#1074](https://github.com/nicia-ai/typegraph/issues/1074), [#1083](https://github.com/nicia-ai/typegraph/issues/1083), [#1091](https://github.com/nicia-ai/typegraph/issues/1091), [#1092](https://github.com/nicia-ai/typegraph/issues/1092), [#1093](https://github.com/nicia-ai/typegraph/issues/1093), [#1094](https://github.com/nicia-ai/typegraph/issues/1094), [#1095](https://github.com/nicia-ai/typegraph/issues/1095), [#1096](https://github.com/nicia-ai/typegraph/issues/1096))
+  
+  | Call, outside `store.transaction()` | Now |
+  | --- | --- |
+  | `create()` of a node or edge | one statement |
+  | `update()` of a node or edge, edge `delete()`, `compareAndSet()` | one read, then one statement |
+  | `bulkCreate()` and `bulkInsert()` of nodes | one statement for the batch |
+  | node `delete()` and `bulkDelete()` | two statements in one transaction, for up to 5,000 nodes |
+  
+  This applies to stores opened with `createStoreWithSchema(..., { history: true })` over a bundled PostgreSQL backend. Some calls still open a transaction: those on a graph with Operational Identity, on kinds with some constraint, search or composition features, and a call that meets a conflict. A refused or conflicting call can cost one round trip more than before. [Performance](https://typegraph.dev/performance/overview) lists the conditions.
+  
+  Any other history transaction now saves its history in one statement, however many rows it changed, and no longer sends a statement of its own to read the isolation level. An update or delete no longer slows down as the graph's history grows ([#1085](https://github.com/nicia-ai/typegraph/issues/1085)). SQLite advances the recorded clock in one statement.
+  
+  Recorded history is unchanged, no migration is needed, and releases can be mixed during a rolling deployment.
+  
+  **Upgrade notes**
+  
+  - When a server, database or role default sets an isolation level other than read committed, `store.transaction()` on a history store now refuses at its first write, inside the callback, instead of before the callback. A callback that writes nothing succeeds.
+  - Custom backends can declare `capabilities.recordedCommit` as `"per-step"`, `"atomic-clock"` or `"single-statement"`. One that declares nothing keeps the previous sequence. A PostgreSQL-compatible engine that inherits `"single-statement"` needs data-modifying `WITH` statements; declare `"per-step"` if it lacks them.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Single writes on a PostgreSQL store without history or revision tracking take fewer round trips ([#1074](https://github.com/nicia-ai/typegraph/issues/1074)). On a store opened with `createStoreWithSchema`:
+  
+  - an update of a node or edge sends 2 messages instead of 6;
+  - an edge delete sends 2 instead of 5, and a node delete 5 instead of 7;
+  - a `bulkCreate` that fits one statement sends 1 instead of 3;
+  - a create of a node kind with one `scope: "kind"` uniqueness constraint, a generated id and no search field sends 1 instead of 4.
+  
+  A pool capped at one connection, common in serverless functions, takes the same paths. Refusals, their error types and what they leave behind are unchanged. These statements return the row as a `BEFORE` trigger left it. A change an `AFTER` trigger makes to the same row is stored but is not in the returned row, as was already true of a single create.
+  
+  Writes also cost less on both sides of the connection. Statements inside a transaction are now named prepared statements on `node-postgres` and Neon's serverless driver, as those outside one already were, so a long-lived connection keeps more of them; `prepareStatements: false` still turns names off ([#1079](https://github.com/nicia-ai/typegraph/issues/1079)). Write statements are built once per shape instead of on every call, and each document is serialized, parsed and sent fewer times ([#1046](https://github.com/nicia-ai/typegraph/issues/1046), [#1053](https://github.com/nicia-ai/typegraph/issues/1053), [#1074](https://github.com/nicia-ai/typegraph/issues/1074), [#1077](https://github.com/nicia-ai/typegraph/issues/1077), [#1081](https://github.com/nicia-ai/typegraph/issues/1081)). SQLite writes no longer read the stored schema document to check the schema version.
+
+- [#1039](https://github.com/nicia-ai/typegraph/pull/1039) [`38c06ec`](https://github.com/nicia-ai/typegraph/commit/38c06ec200e029d95d6f9e887430f42fe427cb4f) Thanks [@pdlug](https://github.com/pdlug)! - `traverse()` and `optionalTraverse()` accept a nonempty list of edge kinds and follow any of them in one step ([#1039](https://github.com/nicia-ai/typegraph/issues/1039)). The edge alias exposes the shared properties and the union of the listed kinds, and `.to()` accepts the union of their endpoints. Lists work with recursive traversal and ontology expansion. Use `expand: "none"` to restrict the returned edges to the listed kinds.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - A store and a function from two different TypeGraph versions in one process now refuse each other before any statement, with "Cannot access this Store's runtime port" ([#1034](https://github.com/nicia-ai/typegraph/issues/1034)). `importGraph()` and `importGraphStream()` report "Interchange import received an unrecognized ingestion target", with that error as `cause`. Such calls used to work by luck or fail with an unrelated error.
+  
+  The ES module and CommonJS builds of one release still work together. Interchange between them is performed by the copy that built the store, so it behaves the same as within one copy.
+  
+  **Upgrade notes**
+  
+  - Load one TypeGraph version per process. If you see either error, look for a second version with `npm ls @nicia-ai/typegraph`, and align or override it.
+  - Match errors from the other build by `code`, not `instanceof`.
+  - Run `operateStore` with the copy that built the store. From another copy it is refused with `DurableOperationUnsupportedError`; it used to commit the change without its evidence.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - A call that would run inside another call's savepoint is now refused with the new `TransactionCallRefusedError`, instead of reporting success for a write that savepoint's rollback then removed ([#1034](https://github.com/nicia-ai/typegraph/issues/1034)).
+  
+  `bulkHardDelete`, `updateWhere()`, `compareAndSet()` and `applyMergePlanInTransaction` run behind a savepoint inside your transaction, and on a backend built over your own transaction handle every write does. Rolling back a savepoint undoes every statement sent since it was taken, whichever call sent it. TypeGraph now tracks the calls running on each native transaction, across every store and context adopted on it, and refuses an overlap before it sends a statement. `details.reason` says why:
+  
+  | Reason | Meaning |
+  | --- | --- |
+  | `savepoint-open` | another call's savepoint is open |
+  | `siblings-in-flight` | a call that needs a savepoint started while others were running |
+  | `adopted-under-savepoint` | the transaction was adopted while a savepoint was open on it |
+  | `recorded-capture-active` | two recorded callbacks for one graph overlapped on one transaction |
+  
+  Calls are refused rather than queued, because a queued call would deadlock when the open one awaits it. Calls awaited one after another send the statements they did before.
+  
+  **Upgrade notes**
+  
+  - Inside a transaction, await the calls named above before starting others. Under `Promise.all` they now reject. Reads count as calls, and so does each page of a stream.
+  - On a store built over `createPostgresTransactionBackend(tx)`, or a SQLite backend over a Drizzle transaction, await every write, `store.transaction()` and direct backend member before the next. Plain reads can still run side by side.
+  - A hook that writes through a captured `tx` during an adopted merge apply is refused. Write after the merge has settled.
+  - `applyMergePlanInTransaction()` throws `TransactionCallRefusedError` and `TransactionDoomedError` themselves, not inside a `MergeError`.
+  - Statements sent through `tx.sql` are not tracked. Run them between TypeGraph calls.
+  - `store.transaction()` waits for calls the callback did not await. If one of those writes fails, the transaction rolls back and rejects with `TransactionDoomedError`. Calls made after the callback ended raise `TransactionClosedError`.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Pass your own transaction to `retract(source, tx)`, `retractMany(sources, tx)`, `unRetract(source, tx)` or `unRetractMany(sources, tx)` to record dependent writes together with the transition ([#1034](https://github.com/nicia-ai/typegraph/issues/1034)). A failure after a transition has written requires a rollback; TypeGraph does it for transactions it opened.
+  
+  Provenance checks no longer judge stale support:
+  
+  - `assertHolds(tx, …)` and a writable `holding(tx)` refuse, on PostgreSQL, a transaction whose snapshot could predate another session's retraction. Run them at read committed. In an adopted SQLite transaction they take the writer slot first, and throw `TransactionConflictError` when another connection committed since your snapshot; begin such a transaction with `BEGIN IMMEDIATE`.
+  - Retraction closes a required composition part whose validity window has ended or not begun together with its whole, and reopens it with it. A reopen restores each fact's stored validity window instead of starting a new one.
+  
+  **Upgrade notes**
+  
+  - Write `sources.map((source) => provenance.retract(source))` or call `retractMany(sources)`. Passing the verb itself to `map` supplies an array index as the transaction and raises `PROVENANCE_TRANSACTION_ARGUMENT_INVALID`.
+  - Await a retraction before starting a provenance read or another retraction on the same transaction. Overlapping calls receive `PROVENANCE_TRANSITION_OVERLAPPING`.
+  - A read-only `holding(tx)` on a backend that declares a `row` write fence is refused with `UnsupportedBackendCapabilityError`. Call `holding()`. The bundled backends' default fences are unaffected.
+  - Merge applies and provenance transitions now count their node deletions and revivals in the transaction's receipt.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Most queries that could return another value's data because of the names they use are now refused before any SQL is sent, the same way on every backend. Name collisions inside recursive traversals and subqueries are not checked yet.
+  
+  - Aliases and output keys that no engine can tell apart are refused with `SQL_IDENTIFIER_COLLISION`: names that differ only in letter case, long names that PostgreSQL clips to the same 63 bytes, and an edge `e` beside a node `e_from` when the statement reads both generated columns. Result names over 63 bytes are refused with `SQL_IDENTIFIER_TOO_LONG` ([#951](https://github.com/nicia-ai/typegraph/issues/951)).
+  - `whereNode()` and `whereEdge()` predicates that read a field of another alias are refused with `UnsupportedPredicateError`. They compared the target with itself ([#969](https://github.com/nicia-ai/typegraph/issues/969)).
+  - `having()` can compare with a field that no other clause reads ([#965](https://github.com/nicia-ai/typegraph/issues/965)).
+  
+  **Upgrade notes**
+  
+  - Rename aliases and `aggregate()` or `project()` keys that differ only in letter case, and shorten very long ones.
+  - Rename aliases and keys that start with `__tg`, in any letter case. The prefix is reserved for generated names ([#977](https://github.com/nicia-ai/typegraph/issues/977)).
+  - Compare two aliases in `where((ctx) => ...)`, and correlate a subquery through `ctx.$exists()` or `ctx.$scalar()`.
+
+- [#981](https://github.com/nicia-ai/typegraph/pull/981) [`3c50f6c`](https://github.com/nicia-ai/typegraph/commit/3c50f6c7a173647b37de5441da6f3cf6d3b3b87d) Thanks [@pdlug](https://github.com/pdlug)! - The edge registration option `endpointExistence` and the type `EndpointExistence` are removed ([#945](https://github.com/nicia-ai/typegraph/issues/945), [#981](https://github.com/nicia-ai/typegraph/issues/981)). No write ever read the option: an edge onto a soft-deleted endpoint was refused whatever it said. How edge writes check their endpoints does not change.
+  
+  **Upgrade notes**
+  
+  - Delete `endpointExistence` from every edge registration. Stating it is a compile error, and `defineGraph` refuses it with `EDGE_INTEGRITY_OPTION_INVALID`.
+  - A graph that never stated the option, or stated `"notDeleted"`, needs nothing else. A graph that stated `"currentlyValid"` or `"ever"` opens unchanged too, but its definition hash changes. **Before** you upgrade, merge or discard its durable working copies. **After** you upgrade, generate open merge plans and candidate write sets again, and restart `validateStore` scans without a cursor.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Full-text, vector and hybrid queries return the same rows in the same order through every terminal, and can be paged.
+  
+  - `paginate()`, `page()` and `stream()` read every row `execute()` returns exactly once. The cursor used to ignore relevance, so pages repeated some rows and dropped others. An `orderBy()` is no longer required ([#1034](https://github.com/nicia-ai/typegraph/issues/1034)).
+  - `first()`, `count()`, `exists()`, `prepare()`, `executeOn()`, `store.batchOnce()` and `asRelation()` select the rows `execute()` selects ([#995](https://github.com/nicia-ai/typegraph/issues/995)).
+  - Aggregates over a search run on PostgreSQL, and groups are ordered by their best match on every backend ([#971](https://github.com/nicia-ai/typegraph/issues/971)).
+  - A final `.limit()` no longer cuts rows before an aggregate or a sort that needed them ([#971](https://github.com/nicia-ai/typegraph/issues/971)).
+  - Ties are broken by node id, or by storage order in sqlite-vec's nearest-neighbor search, so which tied match makes the top `k` no longer depends on the query plan ([#1034](https://github.com/nicia-ai/typegraph/issues/1034)).
+  - Node aliases with uppercase letters work in searches on PostgreSQL ([#972](https://github.com/nicia-ai/typegraph/issues/972)), and a vector search inside a transaction works on a connection that has not used pgvector yet ([#1004](https://github.com/nicia-ai/typegraph/issues/1004)).
+  
+  **Upgrade notes**
+  
+  - Relevance now comes before `orderBy()` in every terminal, and in a relation built from a search. An `orderBy()` after `asRelation()`, or before `first()` on a grouped search, only breaks ties. To sort by another field, sort the returned rows in your code ([#995](https://github.com/nicia-ai/typegraph/issues/995)).
+  - Restart any paged search without a cursor. Cursors issued by earlier releases, or for another search, are refused with the issue code `SEARCH_CURSOR_MISMATCH`. Cursors of queries without a search still work.
+  - A search predicate on an `optionalTraverse()` target now keeps start rows without a match. Use `traverse()` to drop them ([#1034](https://github.com/nicia-ai/typegraph/issues/1034)).
+  - A search predicate that was silently ignored is now refused with `UnsupportedPredicateError`: on an alias of a recursive traversal, in `having()` and in `whereEdge()`. So is `fuseWith()` on a query with a recursive traversal ([#1003](https://github.com/nicia-ai/typegraph/issues/1003)).
+  - A zero embedding no longer matches a cosine search, on any backend.
+  - An approximate search on libSQL cannot be paged, because its index returns different neighbors on each run; `execute()` still runs it. A custom vector strategy must declare `repeatableApproximateSearch` before its approximate searches can be paged.
+  - A custom `DialectAdapter` must supply `numberCursorKey`, `relevanceCursorKey`, `batchExactDouble` and `capabilities.textAdmitsNul`. [Backend authoring](https://typegraph.dev/backend-authoring) describes them.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - `createSqliteBackend` and `createLocalSqliteBackend` reuse prepared statements across adoptions of one synchronous better-sqlite3 database ([#1074](https://github.com/nicia-ai/typegraph/issues/1074)). Set `adoptionStatementCache: "per-adoption"` when statement settings or preparation hooks change during the backend's lifetime. Set `"stable-connection"` to require an eligible connection. Both explicit modes require interactive transactions.
+
+- [#1074](https://github.com/nicia-ai/typegraph/pull/1074) [`60ec25a`](https://github.com/nicia-ai/typegraph/commit/60ec25a26d7873c88e3405344d499a2150a20a44) Thanks [@pdlug](https://github.com/pdlug)! - SQLite databases now start with planner statistics for the node, edge and recorded relations ([#1074](https://github.com/nicia-ai/typegraph/issues/1074)). Until something ran `ANALYZE`, SQLite preferred the creation-order index over the endpoint index, so `edges.findFrom`, `degree`, `neighbors`, `reachable` and `shortestPath` read every edge of a kind. On a graph of 50,000 nodes and 100,000 edges that had never been analyzed, `edges.findFrom` drops from about 45 ms to 0.1 ms and `shortestPath` from about 300 ms to 3 ms.
+  
+  A new database gets the statistics when it is created, and an existing one when `createStoreWithSchema` or `materializeSystemIndexes()` next runs. Statistics measured by `refreshStatistics()` or your own `ANALYZE` are never replaced. A connection that cannot store them (Cloudflare D1, Durable Objects, a remote libSQL server, a read-only database) works as before without them. Custom backends can provide the same step through the optional `catalog.ensureIndexStatistics` member.
+
+- [#1035](https://github.com/nicia-ai/typegraph/pull/1035) [`01f7383`](https://github.com/nicia-ai/typegraph/commit/01f73834035ce50eca9fff46d9296b3476aca1cb) Thanks [@pdlug](https://github.com/pdlug)! - Add `tx.clear(options?)`, so a graph can be cleared and repopulated in one transaction ([#1035](https://github.com/nicia-ai/typegraph/issues/1035), [#1044](https://github.com/nicia-ai/typegraph/issues/1044)). It accepts the options of `store.clear()`, runs behind a savepoint, so a caught failure leaves no partial deletion, and counts in the receipt as `writes.clears`.
+  
+  It works in `store.transaction()` and `store.transactionWithReceipt()`, and in the adopted transactions of an unversioned store. It is refused, before any row is deleted, with:
+  
+  - `ADOPTED_TRANSACTION_CLEAR_UNSUPPORTED` on an adopted transaction of a schema-managed store: use `store.transaction()` and write your own rows through `tx.sql`;
+  - `EVOLVED_TRANSACTION_CLEAR_UNSUPPORTED` inside `withEvolvedTransaction()`;
+  - `UnsupportedBackendCapabilityError` where the session has no savepoints, such as Durable Objects;
+  - `SCHEMA_WRITE_REQUIRES_READ_COMMITTED` on PostgreSQL at any other isolation level.
+  
+  On PostgreSQL a clear locks the content tables that every graph in the database shares. It fails fast with a retryable `TransactionConflictError` while any graph has a write in flight, and once it holds the locks, writers on every graph wait until the transaction commits.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - `store.transaction()` no longer reports success on PostgreSQL when the database rolled the transaction back ([#943](https://github.com/nicia-ai/typegraph/issues/943)).
+  
+  A statement that fails inside a PostgreSQL transaction aborts all of it, even when the callback catches the error or the client never sees it. The database then answers `COMMIT` with `ROLLBACK`, and the drivers resolved that as a success. TypeGraph now reads the reply and rejects with the new `TransactionRolledBackError`, whose `cause` is the first error the database reported. This adds no statement. `details.conflict` says whether a serialization failure or deadlock was involved, in which case `retry: { attempts }` runs the callback again.
+  
+  A callback that receives a raw SQL handle (`tx.sql`, `transactionWithNative()`) can end the transaction itself, which TypeGraph cannot fully detect. As a defence, it plants a marker when the handle is handed out and checks it before `COMMIT`; when the outcome cannot be proved, it rejects with the new `TransactionOutcomeUnknownError`. On node-postgres and Neon's serverless driver the check travels in the `COMMIT`'s own message, so nothing can run between the two ([#1074](https://github.com/nicia-ai/typegraph/issues/1074)).
+  
+  **Upgrade notes**
+  
+  - To continue after an expected failure on PostgreSQL, run the failing statement in a savepoint, such as `tx.sql.transaction(...)`. A callback that caught the error and returned used to resolve with nothing saved.
+  - An attempt that was handed a raw SQL handle is never retried automatically, `retry: { attempts }` included. If your callback sends no transaction control, catch `TransactionOutcomeUnknownError` and run the transaction again yourself.
+  - Do not send `COMMIT`, `ROLLBACK` or `BEGIN` through a raw handle inside a transaction TypeGraph opened.
+  - An error thrown by `onOperationEnd` or `onBulkOperationEnd` still rejects a transaction whose writes are saved.
+  - PGlite 0.6 is accepted beside 0.5 ([#1034](https://github.com/nicia-ai/typegraph/issues/1034)). With vector support, install the matching `@electric-sql/pglite-pgvector`.
+  - Omit `execution.commitOutcome` when you forward a root backend's capabilities to a backend over a transaction. It is refused there with `TRANSACTION_SCOPED_COMMIT_OUTCOME` ([#993](https://github.com/nicia-ai/typegraph/issues/993)).
+
+- [#1034](https://github.com/nicia-ai/typegraph/pull/1034) [`2cbe1af`](https://github.com/nicia-ai/typegraph/commit/2cbe1afe5b27ba86299e088d95b5dafee639b6c4) Thanks [@pdlug](https://github.com/pdlug)! - A graph definition or schema activation is refused with `UNIQUE_CONSTRAINT_SCOPE_CONFLICT` when declarations of one unique constraint have overlapping, unequal scopes ([#1034](https://github.com/nicia-ai/typegraph/issues/1034)). Declaring it at `"kind"` on a parent and `"kindWithSubClasses"` on its child could admit duplicates, depending on the order of the inserts. An existing database with such an extension stays readable; writes that would take a claim under the conflicting declarations fail.
+  
+  **Upgrade notes**
+  
+  - Give each independent constraint its own name, or use one scope on both kinds. Check for duplicates with `store.verifyConstraintFences()`, and back up the database before you change the declarations.
+  - Empty the declaring kind before you remove a unique constraint, including on rollback. Deleting its rows while the old declaration is active releases the reserved keys.
+  - Before you install the first managed schema on a graph that raw stores have written, stop those writers. Install the uniqueness rules they enforced, and change the rules in a later schema commit.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - A uniqueness claim is released by the node that holds it ([#1008](https://github.com/nicia-ai/typegraph/issues/1008)). An update or soft delete computed the key to release from the stored row, where a date is text and a PostgreSQL `jsonb` object has its keys reordered, so it could release a claim that was never taken. The old value then stayed reserved, and a later create of it was refused with a `UniquenessError` naming a node that no longer held it. Dates and objects now key the same on every path, and an update touches only the constraints whose key moves. A schema-fenced create that would add a node without its claim is refused ([#1074](https://github.com/nicia-ai/typegraph/issues/1074)).
+  
+  **Upgrade notes**
+  
+  - **A hand-written backend must implement `releaseUniquesByOwner`.** It is a required member of `GraphBackend` and of every `TransactionBackend`. [Backend authoring](https://typegraph.dev/backend-authoring) states the contract and has a reference implementation. A hand-assembled SQL strategy must also supply `buildReleaseUniquesByOwner` and `buildOwnerClaimKeys`.
+  - Claims an earlier release left in another form are not repaired. They come from an import under `onUnknownProperty: "allow"`, a provenance revival, or an object-valued unique field whose `.default()` or `.catch()` states its keys in another order than the schema. Such a claim does not collide with a new one for the same value, so a duplicate can be admitted. To re-key it, move the holder's value away and back with two updates; the second is refused with `UniquenessError` when a duplicate exists.
+  - A unique field typed as a union that includes a date (`z.union([z.date(), z.string()])`), a `z.record()`, or the extra keys of a `z.looseObject()` can still key one value in two ways. Declare unique constraints over scalars or `z.object()` values.
+
+### Patch Changes
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Paging through a query no longer skips, repeats or misorders rows in some edge cases ([#1034](https://github.com/nicia-ai/typegraph/issues/1034)):
+  
+  - A number sort key past JavaScript's exact integer range on SQLite is refused with `CURSOR_KEY_UNREPRESENTABLE` when a cursor would have to carry it, instead of skipping or repeating the row.
+  - `store.batchOnce()` pages on libSQL carry fractional sort keys exactly.
+  - A page ordered by a property of unknown type sorts as `execute()` does on PostgreSQL.
+  - A cursor whose value does not fit the ordered field, or that nests more than 1,000 levels deep, is refused with `ValidationError` instead of failing in the database.
+  - A page that would not move past its cursor is refused, so `stream()` always ends.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Properties typed `z.date()` work on every write path.
+  
+  - A partial update no longer fails, or replaces the date with its `.catch()` fallback, on a kind with a date property it does not touch. `validateStore()` no longer reports stored dates as violations ([#992](https://github.com/nicia-ai/typegraph/issues/992)).
+  - `updateWhere()` and `compareAndSet()` accept a `Date` in the patch, and `compareAndSet()` in `expected` ([#1005](https://github.com/nicia-ai/typegraph/issues/1005)).
+  - `importGraph()` accepts the date text `exportGraph()` writes, and a graph merge applies rows with dates ([#1005](https://github.com/nicia-ai/typegraph/issues/1005)).
+  - Each `Date` is stored as the instant it holds. Its own `toJSON` or `toISOString`, if overridden, is never called, so the row and its uniqueness claim always agree. An invalid `Date` anywhere in the properties is refused with `ValidationError` ([#1005](https://github.com/nicia-ai/typegraph/issues/1005)).
+  
+  **Upgrade notes**
+  
+  - On PostgreSQL, an index that reads a date property is refused with `UnsupportedBackendCapabilityError` before any DDL. It never could be built there: the engine failed with `42P17`. `store.materializeIndexes()` then builds none of that call's indexes; pass `{ kinds }` to build the others. SQLite builds such indexes as before. Backends declare this with `capabilities.dateIndexExpressions` ([#1002](https://github.com/nicia-ai/typegraph/issues/1002)).
+  - A hand-built index declaration whose fields and value types differ in length is refused with `INDEX_FIELD_VALUE_TYPES_MISMATCH` ([#1002](https://github.com/nicia-ai/typegraph/issues/1002)).
+
+- [#959](https://github.com/nicia-ai/typegraph/pull/959) [`1b77048`](https://github.com/nicia-ai/typegraph/commit/1b7704832b50263d300e699d81e093c7fae42205) Thanks [@pdlug](https://github.com/pdlug)! - A module that imports a single TypeGraph entry point can export inferred types under `declaration: true` ([#959](https://github.com/nicia-ai/typegraph/issues/959)). On 0.76.0, `export const graph = defineGraph({...})` in a library or `composite` project failed with TS2883 (TS2742 on TypeScript 5.9). The workaround of adding `import type {} from "@nicia-ai/typegraph/indexes"` is no longer needed.
+  
+  384 types that public signatures name are now exported, as types only, from the subpath that owns them. They exist so TypeScript can name them; most are not meant to be written by hand.
+  
+  Values whose type belongs to the backend-authoring contract, such as the backend an adapter factory returns or the result of `query.compile()`, still need an explicit type when you export them. [Project structure](https://typegraph.dev/project-structure) has the complete list. CommonJS modules compiled under `node16` or `nodenext` are not covered ([#966](https://github.com/nicia-ai/typegraph/issues/966)).
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Edge writes report the same error on every backend. A write onto a deleted endpoint raises `EndpointNotFoundError` even when it would also exceed a cardinality bound ([#980](https://github.com/nicia-ai/typegraph/issues/980)), and a batch with both a missing endpoint and an occupied id reports the endpoint. Creating an edge with the id of a deleted edge of the same match identity raises `EdgeMatchIdentityConflictError` inside a transaction too ([#1047](https://github.com/nicia-ai/typegraph/issues/1047)).
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Operational Identity fixes:
+  
+  - `tx.identity.assertSame` and `assertDifferent` honor their validity window. A windowed assertion written inside `store.transaction()` was stored as a current, open-ended one ([#1001](https://github.com/nicia-ai/typegraph/issues/1001)).
+  - Identity calls with an unregistered kind, a self-assertion or a malformed window are refused before they open a transaction or wait for the identity lock. A bulk call with a hole in its list is refused before it writes anything ([#1001](https://github.com/nicia-ai/typegraph/issues/1001)).
+  - A merge lists an identity assertion on `dropped` once, however many branches carried it ([#962](https://github.com/nicia-ai/typegraph/issues/962)).
+  
+  **Upgrade note:** check for windowed assertions written through `tx.identity` with an earlier release. Their stored window is open, and upgrading does not change it.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - Fixed deadlocks (`40P01`) and one race between concurrent PostgreSQL writers. Statements that lock several rows now lock them in one order.
+  
+  - Bulk edge writes and a concurrent delete of the nodes they connect ([#1066](https://github.com/nicia-ai/typegraph/issues/1066)).
+  - Edge deletes and bulk updates that touch the same edges, including the edges a node delete removes ([#1105](https://github.com/nicia-ai/typegraph/issues/1105)).
+  - An edge or node hard delete and a concurrent create of an edge with a cardinality bound ([#994](https://github.com/nicia-ai/typegraph/issues/994)).
+  - `store.rebuildContribution("fulltext")` and `store.materializeRemovals()` beside writers of the same graph. They now give up their lock and retry. When the retries run out, `rebuildContribution()` throws a retryable `TransactionConflictError` and `materializeRemovals()` reports the entry as `failed` with it ([#1088](https://github.com/nicia-ai/typegraph/issues/1088)).
+  - Claiming a merge-provenance sidecar graph beside writers, which now retries the same way ([#1065](https://github.com/nicia-ai/typegraph/issues/1065)).
+  - A node delete with `onDelete: "restrict"` could leave a live edge on the deleted node when another transaction created that node meanwhile. A delete now changes only the rows it locked ([#1074](https://github.com/nicia-ai/typegraph/issues/1074)).
+  
+  A node hard delete also releases the edge claims of every edge it removes; the leftover rows only took space ([#994](https://github.com/nicia-ai/typegraph/issues/994)). On a database created before the edge claim relation existed, a hard delete that removes an edge now reports `EDGE_CLAIM_RELATION_MISSING`: run the generated migration SQL.
+  
+  Custom backends that hold constraint claims should release them in `hardDeleteNode` and `hardDeleteNodesBatch` when `releaseEdgeClaims` is `true`. Custom statement builders that write several edges receive the row lock as an optional last argument.
+
+- [#1112](https://github.com/nicia-ai/typegraph/pull/1112) [`0c62ad8`](https://github.com/nicia-ai/typegraph/commit/0c62ad8a70f226fec59e2cf798f556728906cde1) Thanks [@pdlug](https://github.com/pdlug)! - - Aggregate queries and relations run in `store.batch()` and on a transaction passed to `executeOn()` ([#986](https://github.com/nicia-ai/typegraph/issues/986)).
+  - Bulk writes read their input list once, so an item appended during the call is neither written nor counted ([#1034](https://github.com/nicia-ai/typegraph/issues/1034)).
+  - An array that defines its own `toJSON()` is no longer treated as equal to a plain array with the same elements ([#1080](https://github.com/nicia-ai/typegraph/issues/1080)).
+  - Streaming exports and nested transactions that would wait for their own connection are refused instead of hanging. Close a streaming export before you reuse its connection ([#1074](https://github.com/nicia-ai/typegraph/issues/1074)).
+  - Two contexts that a custom adapter builds from one transaction object each take the graph's write lock ([#979](https://github.com/nicia-ai/typegraph/issues/979)), and a lock held by another transaction is never reused ([#1034](https://github.com/nicia-ai/typegraph/issues/1034)).
+  - SQLite writes keep less memory between garbage collections ([#1074](https://github.com/nicia-ai/typegraph/issues/1074)).
+
 ## 0.76.0
 
 ### Highlights
