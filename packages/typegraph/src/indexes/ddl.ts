@@ -1,11 +1,10 @@
-import { assertBundledDialectDateIndexExpressionsSupported } from "../backend/capabilities/date-index-expressions";
 import { getDialect } from "../query/dialect";
 import { type SqlDialect } from "../query/dialect/types";
 import { renderSqlInline, sql, type SqlFragment } from "../query/sql-fragment";
 import { requireDefined } from "../utils/presence";
 import {
   compileEdgeIndexKeys,
-  compileIndexWhere,
+  compileIndexPredicate,
   compileNodeIndexKeys,
   type IndexCompilationContext,
 } from "./compiler";
@@ -55,12 +54,11 @@ export function generateIndexDDL(
   dialect: SqlDialect,
   options: GenerateIndexDdlOptions = {},
 ): string {
-  assertBundledDialectDateIndexExpressionsSupported(
-    dialect,
-    [index],
-    "generateIndexDDL()",
-  );
-  return compileIndexDDL(index, dialect, options);
+  const tableName =
+    index.entity === "node" ?
+      (options.nodesTableName ?? "typegraph_nodes")
+    : (options.edgesTableName ?? "typegraph_edges");
+  return generateTableIndexDDL(index, dialect, tableName, options);
 }
 
 export function generateNodeIndexDDL(
@@ -68,12 +66,7 @@ export function generateNodeIndexDDL(
   dialect: SqlDialect,
   options: GenerateIndexDdlOptions = {},
 ): string {
-  assertBundledDialectDateIndexExpressionsSupported(
-    dialect,
-    [index],
-    "generateNodeIndexDDL()",
-  );
-  return compileIndexDDL(index, dialect, options);
+  return generateIndexDDL(index, dialect, options);
 }
 
 export function generateEdgeIndexDDL(
@@ -81,35 +74,7 @@ export function generateEdgeIndexDDL(
   dialect: SqlDialect,
   options: GenerateIndexDdlOptions = {},
 ): string {
-  assertBundledDialectDateIndexExpressionsSupported(
-    dialect,
-    [index],
-    "generateEdgeIndexDDL()",
-  );
-  return compileIndexDDL(index, dialect, options);
-}
-
-/**
- * The DDL of {@link generateIndexDDL} without its capability check, for a
- * caller that already decided on its own backend's capabilities:
- * `materializeIndexes` (through `preflightIndexMaterialization`, against the
- * backend it runs on, which may be a custom backend of either dialect) and
- * `prepareNamespaceForkTarget`, which replays the indexes a source already
- * materialized after checking them against the target backend's
- * capabilities.
- *
- * @internal
- */
-export function compileIndexDDL(
-  index: RelationalIndexDeclaration,
-  dialect: SqlDialect,
-  options: GenerateIndexDdlOptions = {},
-): string {
-  const tableName =
-    index.entity === "node" ?
-      (options.nodesTableName ?? "typegraph_nodes")
-    : (options.edgesTableName ?? "typegraph_edges");
-  return generateTableIndexDDL(index, dialect, tableName, options);
+  return generateIndexDDL(index, dialect, options);
 }
 
 function generateTableIndexDDL(
@@ -131,20 +96,16 @@ function generateTableIndexDDL(
       compileNodeIndexKeys(index, dialect, propsColumn, systemColumn).keys
     : compileEdgeIndexKeys(index, dialect, propsColumn, systemColumn).keys;
 
+  const predicate = compileIndexPredicate(
+    {
+      dialect,
+      propsColumn,
+      systemColumn,
+    } satisfies IndexCompilationContext,
+    index,
+  );
   const whereSql =
-    index.where ?
-      renderSqlInline(
-        compileIndexWhere(
-          {
-            dialect,
-            propsColumn,
-            systemColumn,
-          } satisfies IndexCompilationContext,
-          index.where,
-        ),
-        dialect,
-      )
-    : undefined;
+    predicate === undefined ? undefined : renderSqlInline(predicate, dialect);
 
   const keySql = keys.map((key) => renderSqlInline(key, dialect)).join(", ");
   const unique = index.unique ? "UNIQUE " : "";

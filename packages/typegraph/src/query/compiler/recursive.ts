@@ -38,7 +38,10 @@ import {
   type TemporalFilterPass,
   type VariableLengthTraversal,
 } from "./passes";
-import { compileKindFilter as sharedCompileKindFilter } from "./predicate-utils";
+import {
+  compileKindFilter as sharedCompileKindFilter,
+  compileScannedKindFilter,
+} from "./predicate-utils";
 import {
   assertRecursiveTraversalSupported,
   compileFieldValue,
@@ -564,7 +567,11 @@ function compileRecursiveCte(
     recursiveJoinRequiredColumns,
   );
 
-  const startKindFilter = compileKindFilter(startKinds, "n0.kind");
+  const startKindFilter = compileScannedKindFilter(
+    ctx,
+    sql.raw("n0.kind"),
+    startKinds,
+  );
   const nodeKindFilter = compileKindFilter(nodeKinds, "n.kind");
 
   const startTemporalFilter = temporalFilterPass.forAlias("n0");

@@ -680,7 +680,7 @@ only SQLite unit/property tests). The jobs are:
 | **Test (SQLite)** | Five `test:unit` shards on Node 22, `test:property` on Node 24, plus a SQLite perf sanity check and example smoke tests |
 | **Test (Coverage)** | Five V8 coverage shards on Node 24; a merge job combines their blob reports and enforces the coverage thresholds |
 | **Type Tests** | `test:types` against TypeScript 5.9.3 and 6.0.3; packed-consumer checks against 7.0.2 |
-| **Test (PostgreSQL)** | `test:postgres` against `pgvector/pgvector:pg18` (PostgreSQL + pgvector), plus a PostgreSQL perf sanity check |
+| **Test (PostgreSQL)** | `test:postgres` against `pgvector/pgvector:1.0.0-pg18` (PostgreSQL + pgvector), plus a PostgreSQL perf sanity check |
 | **Test (Durable Objects SQLite)** | `test:do` — the workerd / Cloudflare Durable Objects SQLite lane |
 | **Build artifacts** | `turbo run build` in parallel with the test jobs |
 | **Build** | Final required gate that succeeds only after the build and every test job above pass |

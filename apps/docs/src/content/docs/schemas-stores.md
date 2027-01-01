@@ -1804,10 +1804,9 @@ matches stored `NULL`.
   than via `ROW_NUMBER()` — same result.
 - Throws `NodeIndexNotFoundError` for an unknown index, `ConfigurationError`
   for an index declared without `fields` (only `coveringFields` and/or
-  `keySystemColumns` — nothing to probe by) or for a date-typed key field
-  (which can't compare identically across SQLite and PostgreSQL), and
-  `ValidationError` for a non-positive `limitPerInput` or a non-scalar probe
-  value.
+  `keySystemColumns` — nothing to probe by), and `ValidationError` for a
+  non-positive `limitPerInput`, a non-scalar probe value, or a date key that is
+  neither a `Date` nor canonical UTC text in the years 0001 to 9999.
 
 See [Index-backed lookup](/performance/indexes#batched-index-lookup-bulkfindbyindex)
 for details.

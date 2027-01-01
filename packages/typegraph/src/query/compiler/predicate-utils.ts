@@ -7,6 +7,7 @@ import {
   type Traversal,
   type VectorSimilarityPredicate,
 } from "../ast";
+import { inlineSqlStringLiteral } from "../dialect/profile";
 import { sql, type SqlFragment } from "../sql-fragment";
 import {
   compilePredicateExpression,
@@ -87,6 +88,25 @@ export function compileKindFilter(
     return sql`${column} = ${kinds[0]}`;
   }
   return sql`${column} IN (${sqlValueList(kinds)})`;
+}
+
+/**
+ * {@link compileKindFilter} on the rows of a node or edge table a statement
+ * scans, as opposed to an edge's endpoint kinds. Where the statement may use
+ * an index limited to one kind (`spellScannedKind`), a single kind is written
+ * in the text: a prepared statement's generic plan cannot prove that a bound
+ * kind satisfies the index's own condition, and never uses the index.
+ */
+export function compileScannedKindFilter(
+  ctx: Pick<PredicateCompilerContext, "dialect" | "spellScannedKind">,
+  column: SqlFragment,
+  kinds: readonly string[],
+): SqlFragment {
+  const [kind] = kinds;
+  if (!ctx.spellScannedKind || kind === undefined || kinds.length > 1) {
+    return compileKindFilter(column, kinds);
+  }
+  return sql`${column} = ${sql.raw(inlineSqlStringLiteral(kind, ctx.dialect.name))}`;
 }
 
 /**

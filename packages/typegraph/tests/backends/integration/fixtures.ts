@@ -155,12 +155,6 @@ const documentAuthorIndex = defineNodeIndex(Document, {
   fields: [["metadata", "author"] as const],
 });
 
-// Date-typed key — bulkFindByIndex rejects this (no cross-backend parity).
-const documentPublishedAtIndex = defineNodeIndex(Document, {
-  name: "document_published_at",
-  fields: ["publishedAt"],
-});
-
 // keySystemColumns-only covering index (index-only join coverage): it carries
 // no prop `fields`, so bulkFindByIndex has nothing to probe by and rejects it.
 const companyIdCoveringIndex = defineNodeIndex(Company, {
@@ -189,7 +183,6 @@ export const integrationTestGraph = defineGraph({
     productCategoryInStockIndex,
     personActiveNameIndex,
     documentAuthorIndex,
-    documentPublishedAtIndex,
     companyIdCoveringIndex,
     companyNewestIndex,
   ],

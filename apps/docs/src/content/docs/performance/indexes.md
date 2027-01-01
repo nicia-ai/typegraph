@@ -323,11 +323,9 @@ Semantics:
   support SQL window functions the cap is applied in-database (`ROW_NUMBER()`); on backends without
   them (`capabilities.windowFunctions: false`) it degrades to an in-memory cap after fetching the
   matching ids — same result, but it transfers all matching ids for low-selectivity keys.
-- **Key field types:** string, number, and boolean keys are supported. **Date-typed key fields are
-  not** — they throw `ConfigurationError`, because SQLite compares stored ISO text byte-wise while
-  PostgreSQL compares `timestamptz` instants, so the same instant in different ISO forms would match
-  on one backend but not the other. Use a string-encoded key, or `store.query(...).where(...)` for
-  date predicates.
+- **Key field types:** string, number, boolean and date keys are supported. A date key takes what a
+  date predicate takes: a `Date`, or its canonical UTC text, in the years 0001 to 9999. Any other
+  value throws `ValidationError`.
 
 The lookup is correct whether or not the physical index has been materialized; materialize it (see
 below) for the query planner to actually use it. Null-safe predicates may be less reliably
@@ -491,22 +489,34 @@ const profiler = new QueryProfiler({
 ## Limitations
 
 - The default `defineNodeIndex` / `defineEdgeIndex` method generates B-tree expression indexes for
-  **scalar** properties (`string`, `number`, `boolean`, and on SQLite `Date`). Array containment and substring
+  **scalar** properties (`string`, `number`, `boolean`, `Date`). Array containment and substring
   matching are served by [`method: "gin"`](#gin-indexes-array-containment--postgresql-only) and
   [`method: "trigram"`](#trigram-indexes-substring-and-case-insensitive-matching--postgresql-only)
   declarations.
-- **Date properties cannot be indexed on PostgreSQL.** A `z.date()` property is stored as ISO text
-  and its index expression casts that text to `timestamptz`, a cast PostgreSQL refuses in an index
-  because it depends on the session time zone. On every PostgreSQL driver,
-  `store.materializeIndexes()` (and eager `store.evolve()`, before its schema commit),
-  `prepareNamespaceForkTarget()` against its target, `createPostgresTables({ indexes })`,
-  `generateIndexDDL(index, "postgres")` and the PostgreSQL Drizzle index builders therefore
-  refuse a node or edge index that reads a date property in a key, covering column or partial-index `where`, with
-  `UnsupportedBackendCapabilityError` (`details.capability` `dateIndexExpressions`, plus `kind`,
-  `indexName`, `field` and `position`), before any DDL runs. The refusal covers the whole call, so
-  pass `materializeIndexes({ kinds })` to build the other kinds' indexes meanwhile. SQLite builds
-  the same declaration. An array of dates indexed with `method: "gin"` is unaffected. See the
-  [parity matrix](/backend-setup#sqlite--postgresql-parity).
+- **Date properties on PostgreSQL.** An index on a `z.date()` property serves equality, range,
+  membership and order queries on both backends. A few things are specific to PostgreSQL:
+  - The index covers only the kind it is declared on (`WHERE "kind" = '…'`). A query on a supertype
+    that expands to several kinds returns the same rows but does not use the index, and a `unique`
+    index compares only rows of its own kind, whatever its `scope`.
+  - A stored date must state its UTC offset. Every date the store writes does, and so does text such as
+    `2024-01-01T01:00:00+01:00` left by a release before 0.76, which is read as the instant it names.
+    Text without an offset (`2024-01-01`, `2024-01-01T00:00:00`) names a different instant in every
+    session time zone. If the kind holds such a row, including a soft-deleted one,
+    `materializeIndexes()` reports the index as `failed`, and a query that reads the row fails with a
+    database error containing `an indexed date needs an explicit UTC offset`. This applies to every
+    query on a date property at that path as soon as the graph declares the index, built or not. Repair
+    the row by [writing a `Date` to the property](/queries/predicates#stored-date-values).
+  - The expression costs more to compute than the plain cast. Until the index is built, and for queries
+    that match most of a kind, a scan that reads the property takes two to three times as long. Build
+    the index when you declare it.
+  - Once the index is built, PostgreSQL also refuses a write of such text to a row of that kind by
+    something other than the store, and by another graph that shares the tables and uses the same kind
+    name.
+  - A custom backend whose engine cannot build such an index declares
+    `capabilities.dateIndexExpressions: false`. `store.materializeIndexes()` (and eager
+    `store.evolve()`, before its schema commit) and `prepareNamespaceForkTarget()` against it then
+    throw `UnsupportedBackendCapabilityError` (`details` names the `kind`, `indexName`, `field` and
+    `position`) before any DDL runs.
 - A hand-built relational index declaration must pair every entry of `fields` with one of
   `fieldValueTypes`, and every entry of `coveringFields` with one of `coveringFieldValueTypes`. A
   declaration whose lengths differ is refused with a `ConfigurationError` (`details.code`

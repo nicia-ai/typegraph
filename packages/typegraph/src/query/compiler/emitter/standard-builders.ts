@@ -62,6 +62,7 @@ import { type TemporalFilterPass } from "../passes";
 import {
   compileKindFilter,
   compilePredicateClauses,
+  compileScannedKindFilter,
   getHybridTargetAlias,
   getNodeKindsForAlias,
   getPredicatesForAlias,
@@ -263,7 +264,7 @@ export function buildStandardStartCte(
       sql`NOT MATERIALIZED `
     : sql``;
 
-  const kindFilter = compileKindFilter(sql.raw("kind"), kinds);
+  const kindFilter = compileScannedKindFilter(ctx, sql.raw("kind"), kinds);
   const temporalFilter = input.temporalFilterPass.forAlias();
   const cteContext: PredicateCompilerContext = { ...ctx, cteColumnPrefix: "" };
   const predicateClauses = compilePredicateClauses(
@@ -355,7 +356,11 @@ export function buildStandardTraversalCte(
     : [...new Set(traversal.inverseEdgeKinds)];
 
   const nodeKinds = traversal.nodeKinds;
-  const nodeKindFilter = compileKindFilter(sql.raw("n.kind"), nodeKinds);
+  const nodeKindFilter = compileScannedKindFilter(
+    ctx,
+    sql.raw("n.kind"),
+    nodeKinds,
+  );
 
   const edgeRowFilter = temporalFilterPass.forTraversalEdges(traversal, "e");
   const nodeTemporalFilter = temporalFilterPass.forAlias("n");
@@ -530,7 +535,7 @@ export function buildStandardTraversalCte(
       // currently the member-visibility guard. Every branch of the step carries
       // them, because every branch reads the widened frontier.
       ...(identityFrontierExpansion?.whereClauses ?? []),
-      compileKindFilter(sql.raw("e.kind"), branch.edgeKinds),
+      compileScannedKindFilter(ctx, sql.raw("e.kind"), branch.edgeKinds),
       compileKindFilter(sql.raw(`e.${branch.targetKindField}`), nodeKinds),
     ];
 

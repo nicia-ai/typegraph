@@ -969,6 +969,32 @@ type BuiltinDialectMembers = Readonly<{
     name: SqlFragment,
     body: SqlFragment,
   ) => SqlFragment;
+
+  /**
+   * Extracts the same value as {@link DialectAdapter.jsonExtractDate}, in a
+   * form the engine accepts in an index. The declared index and every query
+   * that should use it must both be built from this one expression.
+   *
+   * SQLite: the same expression. PostgreSQL: its text-to-`timestamptz` cast
+   * depends on the session time zone, so it is not allowed in an index; this
+   * builds the instant from the parts of the text instead. It reads every
+   * ISO-8601 date and time with an explicit offset as the cast does, and fails
+   * with a database error on any other text (a date alone, a time without an
+   * offset), whose instant the text does not determine.
+   */
+  jsonExtractIndexableDate: (
+    this: void,
+    column: SqlFragment,
+    pointer: JsonPointer,
+  ) => SqlFragment;
+
+  /**
+   * Whether an index built from {@link jsonExtractIndexableDate} must be
+   * limited to the rows of its own kind. Every kind shares one table, so an
+   * expression that can fail would otherwise be evaluated on another kind's
+   * property of the same name and refuse that kind's writes.
+   */
+  indexableDateCanFail: boolean;
 }>;
 
 /** Bundled dialects must support every operation consumed by the batch compiler. */

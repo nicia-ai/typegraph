@@ -25,6 +25,7 @@ import {
 } from "../src/query/compiler/schema";
 import { fts5Strategy } from "../src/query/dialect/fulltext-strategy";
 import { sqliteVecStrategy } from "../src/query/dialect/vector/sqlite-vec-strategy";
+import { jsonPointer } from "../src/query/json-pointer";
 import { type Assert, type Equal } from "../src/utils/type-assert";
 
 // A key present on `CompileQueryOptions` but missing from
@@ -52,6 +53,7 @@ function fullyPopulatedOptions(): Required<CompileQueryOptions> {
     recursiveTraversal: assumeRecursiveTraversalSupported(
       "compile-query-option-coverage test",
     ),
+    indexedDatePointers: new Set([jsonPointer(["at"])]),
   };
 }
 
