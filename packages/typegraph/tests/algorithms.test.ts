@@ -3190,14 +3190,13 @@ describe("store.algorithms temporal behavior", () => {
 
     it("includeTombstones counts soft-deleted edges", async () => {
       // Alice has one deleted edge (alice→ghost). Under default current,
-      // direction: "out" reports 2 (alice→bob, alice→eve — the alice→ghost
-      // edge is soft-deleted; eve's future validity doesn't matter for degree
-      // since degree only scans the edges table, not endpoint validity).
+      // direction: "out" reports 1 (alice→bob): the alice→ghost edge is
+      // soft-deleted, and alice→eve has a target that is not valid yet.
       const current = await store.algorithms.degree(temporalIds.alice, {
         edges: ["knows"],
         direction: "out",
       });
-      expect(current).toBe(2);
+      expect(current).toBe(1);
 
       // With tombstones included, the alice→ghost edge surfaces too.
       const tombstones = await store.algorithms.degree(temporalIds.alice, {

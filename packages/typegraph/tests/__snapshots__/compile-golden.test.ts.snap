@@ -12272,6 +12272,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
@@ -12282,8 +12283,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)
+        AND n.id = $5 AND n.kind = $6
+        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -12295,6 +12296,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
@@ -12305,8 +12307,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)
+        AND n.id = $5 AND n.kind = $6
+        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -12426,6 +12428,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
@@ -12436,7 +12439,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -12449,6 +12452,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
@@ -12459,7 +12463,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -12610,6 +12614,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -12622,8 +12627,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)) AND n.recorded_from <= $8 AND $9 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)) AND n.recorded_from <= $9 AND $10 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -12655,6 +12660,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -12667,8 +12673,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)) AND n.recorded_from <= $8 AND $9 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)) AND n.recorded_from <= $9 AND $10 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -12872,6 +12878,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -12884,7 +12891,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -12897,6 +12904,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -12909,7 +12917,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -13044,6 +13052,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
@@ -13054,8 +13063,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)
+        AND n.id = $5 AND n.kind = $6
+        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -13067,6 +13076,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
@@ -13077,8 +13087,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)
+        AND n.id = $5 AND n.kind = $6
+        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -13198,6 +13208,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
@@ -13208,7 +13219,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -13221,6 +13232,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
@@ -13231,7 +13243,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -13382,6 +13394,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -13394,8 +13407,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)) AND n.recorded_from <= $8 AND $9 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)) AND n.recorded_from <= $9 AND $10 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -13427,6 +13440,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -13439,8 +13453,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)) AND n.recorded_from <= $8 AND $9 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)) AND n.recorded_from <= $9 AND $10 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -13644,6 +13658,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -13656,7 +13671,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -13669,6 +13684,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -13681,7 +13697,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -13816,6 +13832,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -13824,7 +13841,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
+        AND n.id = $5 AND n.kind = $6
         AND n.deleted_at IS NULL
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -13837,6 +13854,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -13845,7 +13863,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
+        AND n.id = $5 AND n.kind = $6
         AND n.deleted_at IS NULL
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -13962,6 +13980,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -13970,7 +13989,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -13983,6 +14002,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -13991,7 +14011,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -14138,6 +14158,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       7,
       7,
     ],
@@ -14148,8 +14169,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (n.deleted_at IS NULL) AND n.recorded_from <= $6 AND $7 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (n.deleted_at IS NULL) AND n.recorded_from <= $7 AND $8 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -14181,6 +14202,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       7,
       7,
     ],
@@ -14191,8 +14213,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (n.deleted_at IS NULL) AND n.recorded_from <= $6 AND $7 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (n.deleted_at IS NULL) AND n.recorded_from <= $7 AND $8 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -14392,6 +14414,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       7,
       7,
     ],
@@ -14402,7 +14425,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -14415,6 +14438,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       7,
       7,
     ],
@@ -14425,7 +14449,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -14556,6 +14580,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -14564,7 +14589,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
+        AND n.id = $5 AND n.kind = $6
         AND 1=1
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -14577,6 +14602,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -14585,7 +14611,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
+        AND n.id = $5 AND n.kind = $6
         AND 1=1
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -14702,6 +14728,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -14710,7 +14737,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND 1=1
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -14723,6 +14750,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -14731,7 +14759,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND 1=1
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -14878,6 +14906,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       7,
       7,
     ],
@@ -14888,8 +14917,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (1=1) AND n.recorded_from <= $6 AND $7 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (1=1) AND n.recorded_from <= $7 AND $8 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -14921,6 +14950,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       7,
       7,
     ],
@@ -14931,8 +14961,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (1=1) AND n.recorded_from <= $6 AND $7 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (1=1) AND n.recorded_from <= $7 AND $8 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -15132,6 +15162,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       7,
       7,
     ],
@@ -15142,7 +15173,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -15155,6 +15186,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       7,
       7,
     ],
@@ -15165,7 +15197,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -15277,15 +15309,35 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_edges" WHERE graph_id = $1 AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $2) AND (valid_to IS NULL OR valid_to > $3) AND ((from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = $4 AND id = $5 LIMIT 1) AND from_id = $6) OR (to_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = $7 AND id = $8 LIMIT 1) AND to_id = $9)) AND kind = $10",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = $1 AND e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= $2) AND (e.valid_to IS NULL OR e.valid_to > $3) AND e.kind = $4 AND e.from_kind = $5 AND e.from_id = $6 AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $7 AND n.id = $8 AND n.kind = $9 AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $10) AND (n.valid_to IS NULL OR n.valid_to > $11)) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $12 AND n.kind = e.to_kind AND n.id = e.to_id AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $13) AND (n.valid_to IS NULL OR n.valid_to > $14))) + (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = $15 AND e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= $16) AND (e.valid_to IS NULL OR e.valid_to > $17) AND e.kind = $18 AND e.to_kind = $19 AND e.to_id = $20 AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $21 AND n.id = $22 AND n.kind = $23 AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $24) AND (n.valid_to IS NULL OR n.valid_to > $25)) AND NOT (e.from_id = $26 AND e.from_kind = $27) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $28 AND n.kind = e.from_kind AND n.id = e.from_id AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $29) AND (n.valid_to IS NULL OR n.valid_to > $30))) AS count",
   },
 ]
 `;
@@ -15297,15 +15349,35 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_edges" WHERE graph_id = ? AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to > ?) AND ((from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) OR (to_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND to_id = ?)) AND kind = ?",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_to IS NULL OR e.valid_to > ?) AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?))) + (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_to IS NULL OR e.valid_to > ?) AND e.kind = ? AND e.to_kind = ? AND e.to_id = ? AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND NOT (e.from_id = ? AND e.from_kind = ?) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.kind = e.from_kind AND n.id = e.from_id AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?))) AS count",
   },
 ]
 `;
@@ -15329,15 +15401,45 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "2025-03-01T00:00:00.000Z",
       7,
       7,
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_recorded_edges" WHERE graph_id = $1 AND (deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $2) AND (valid_to IS NULL OR valid_to > $3)) AND recorded_from <= $4 AND $5 < recorded_to AND ((from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = $6 AND id = $7 LIMIT 1) AND from_id = $8) OR (to_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = $9 AND id = $10 LIMIT 1) AND to_id = $11)) AND kind = $12",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = $1 AND (e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= $2) AND (e.valid_to IS NULL OR e.valid_to > $3)) AND e.recorded_from <= $4 AND $5 < e.recorded_to AND e.kind = $6 AND e.from_kind = $7 AND e.from_id = $8 AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $9 AND n.id = $10 AND n.kind = $11 AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $12) AND (n.valid_to IS NULL OR n.valid_to > $13)) AND n.recorded_from <= $14 AND $15 < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $16 AND n.kind = e.to_kind AND n.id = e.to_id AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $17) AND (n.valid_to IS NULL OR n.valid_to > $18)) AND n.recorded_from <= $19 AND $20 < n.recorded_to)) + (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = $21 AND (e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= $22) AND (e.valid_to IS NULL OR e.valid_to > $23)) AND e.recorded_from <= $24 AND $25 < e.recorded_to AND e.kind = $26 AND e.to_kind = $27 AND e.to_id = $28 AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $29 AND n.id = $30 AND n.kind = $31 AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $32) AND (n.valid_to IS NULL OR n.valid_to > $33)) AND n.recorded_from <= $34 AND $35 < n.recorded_to) AND NOT (e.from_id = $36 AND e.from_kind = $37) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $38 AND n.kind = e.from_kind AND n.id = e.from_id AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $39) AND (n.valid_to IS NULL OR n.valid_to > $40)) AND n.recorded_from <= $41 AND $42 < n.recorded_to)) AS count",
   },
   {
     "params": [
@@ -15371,15 +15473,45 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "2025-03-01T00:00:00.000Z",
       7,
       7,
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_recorded_edges" WHERE graph_id = ? AND (deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to > ?)) AND recorded_from <= ? AND ? < recorded_to AND ((from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) OR (to_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND to_id = ?)) AND kind = ?",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = ? AND (e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_to IS NULL OR e.valid_to > ?)) AND e.recorded_from <= ? AND ? < e.recorded_to AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to)) + (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = ? AND (e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_to IS NULL OR e.valid_to > ?)) AND e.recorded_from <= ? AND ? < e.recorded_to AND e.kind = ? AND e.to_kind = ? AND e.to_id = ? AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to) AND NOT (e.from_id = ? AND e.from_kind = ?) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.kind = e.from_kind AND n.id = e.from_id AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to)) AS count",
   },
   {
     "params": [
@@ -15401,15 +15533,35 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
+      "compile_golden_algorithm_statements",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
+      "compile_golden_algorithm_statements",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_edges" WHERE graph_id = $1 AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $2) AND (valid_to IS NULL OR valid_to > $3) AND ((from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = $4 AND id = $5 LIMIT 1) AND from_id = $6) OR (to_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = $7 AND id = $8 LIMIT 1) AND to_id = $9)) AND kind = $10",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = $1 AND e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= $2) AND (e.valid_to IS NULL OR e.valid_to > $3) AND e.kind = $4 AND e.from_kind = $5 AND e.from_id = $6 AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $7 AND n.id = $8 AND n.kind = $9 AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $10) AND (n.valid_to IS NULL OR n.valid_to > $11)) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $12 AND n.kind = e.to_kind AND n.id = e.to_id AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $13) AND (n.valid_to IS NULL OR n.valid_to > $14))) + (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = $15 AND e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= $16) AND (e.valid_to IS NULL OR e.valid_to > $17) AND e.kind = $18 AND e.to_kind = $19 AND e.to_id = $20 AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $21 AND n.id = $22 AND n.kind = $23 AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $24) AND (n.valid_to IS NULL OR n.valid_to > $25)) AND NOT (e.from_id = $26 AND e.from_kind = $27) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $28 AND n.kind = e.from_kind AND n.id = e.from_id AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $29) AND (n.valid_to IS NULL OR n.valid_to > $30))) AS count",
   },
 ]
 `;
@@ -15421,15 +15573,35 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
+      "compile_golden_algorithm_statements",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
+      "compile_golden_algorithm_statements",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_edges" WHERE graph_id = ? AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to > ?) AND ((from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) OR (to_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND to_id = ?)) AND kind = ?",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_to IS NULL OR e.valid_to > ?) AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?))) + (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_to IS NULL OR e.valid_to > ?) AND e.kind = ? AND e.to_kind = ? AND e.to_id = ? AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND NOT (e.from_id = ? AND e.from_kind = ?) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.kind = e.from_kind AND n.id = e.from_id AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?))) AS count",
   },
 ]
 `;
@@ -15453,15 +15625,45 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "2025-06-01T00:00:00.000Z",
       7,
       7,
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_recorded_edges" WHERE graph_id = $1 AND (deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $2) AND (valid_to IS NULL OR valid_to > $3)) AND recorded_from <= $4 AND $5 < recorded_to AND ((from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = $6 AND id = $7 LIMIT 1) AND from_id = $8) OR (to_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = $9 AND id = $10 LIMIT 1) AND to_id = $11)) AND kind = $12",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = $1 AND (e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= $2) AND (e.valid_to IS NULL OR e.valid_to > $3)) AND e.recorded_from <= $4 AND $5 < e.recorded_to AND e.kind = $6 AND e.from_kind = $7 AND e.from_id = $8 AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $9 AND n.id = $10 AND n.kind = $11 AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $12) AND (n.valid_to IS NULL OR n.valid_to > $13)) AND n.recorded_from <= $14 AND $15 < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $16 AND n.kind = e.to_kind AND n.id = e.to_id AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $17) AND (n.valid_to IS NULL OR n.valid_to > $18)) AND n.recorded_from <= $19 AND $20 < n.recorded_to)) + (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = $21 AND (e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= $22) AND (e.valid_to IS NULL OR e.valid_to > $23)) AND e.recorded_from <= $24 AND $25 < e.recorded_to AND e.kind = $26 AND e.to_kind = $27 AND e.to_id = $28 AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $29 AND n.id = $30 AND n.kind = $31 AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $32) AND (n.valid_to IS NULL OR n.valid_to > $33)) AND n.recorded_from <= $34 AND $35 < n.recorded_to) AND NOT (e.from_id = $36 AND e.from_kind = $37) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $38 AND n.kind = e.from_kind AND n.id = e.from_id AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $39) AND (n.valid_to IS NULL OR n.valid_to > $40)) AND n.recorded_from <= $41 AND $42 < n.recorded_to)) AS count",
   },
   {
     "params": [
@@ -15495,15 +15697,45 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "2025-06-01T00:00:00.000Z",
       7,
       7,
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_recorded_edges" WHERE graph_id = ? AND (deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to > ?)) AND recorded_from <= ? AND ? < recorded_to AND ((from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) OR (to_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND to_id = ?)) AND kind = ?",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = ? AND (e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_to IS NULL OR e.valid_to > ?)) AND e.recorded_from <= ? AND ? < e.recorded_to AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to)) + (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = ? AND (e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_to IS NULL OR e.valid_to > ?)) AND e.recorded_from <= ? AND ? < e.recorded_to AND e.kind = ? AND e.to_kind = ? AND e.to_id = ? AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to) AND NOT (e.from_id = ? AND e.from_kind = ?) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.kind = e.from_kind AND n.id = e.from_id AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to)) AS count",
   },
   {
     "params": [
@@ -15523,15 +15755,25 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
   {
     "params": [
       "compile_golden_algorithm_statements",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      "compile_golden_algorithm_statements",
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_edges" WHERE graph_id = $1 AND deleted_at IS NULL AND ((from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = $2 AND id = $3 LIMIT 1) AND from_id = $4) OR (to_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = $5 AND id = $6 LIMIT 1) AND to_id = $7)) AND kind = $8",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = $1 AND e.deleted_at IS NULL AND e.kind = $2 AND e.from_kind = $3 AND e.from_id = $4 AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $5 AND n.id = $6 AND n.kind = $7 AND n.deleted_at IS NULL) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $8 AND n.kind = e.to_kind AND n.id = e.to_id AND n.deleted_at IS NULL)) + (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = $9 AND e.deleted_at IS NULL AND e.kind = $10 AND e.to_kind = $11 AND e.to_id = $12 AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $13 AND n.id = $14 AND n.kind = $15 AND n.deleted_at IS NULL) AND NOT (e.from_id = $16 AND e.from_kind = $17) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $18 AND n.kind = e.from_kind AND n.id = e.from_id AND n.deleted_at IS NULL)) AS count",
   },
 ]
 `;
@@ -15541,15 +15783,25 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
   {
     "params": [
       "compile_golden_algorithm_statements",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      "compile_golden_algorithm_statements",
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_edges" WHERE graph_id = ? AND deleted_at IS NULL AND ((from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) OR (to_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND to_id = ?)) AND kind = ?",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND n.deleted_at IS NULL) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND n.deleted_at IS NULL)) + (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.to_kind = ? AND e.to_id = ? AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND n.deleted_at IS NULL) AND NOT (e.from_id = ? AND e.from_kind = ?) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.kind = e.from_kind AND n.id = e.from_id AND n.deleted_at IS NULL)) AS count",
   },
 ]
 `;
@@ -15571,15 +15823,35 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       7,
       7,
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      7,
+      7,
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      7,
+      7,
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_recorded_edges" WHERE graph_id = $1 AND (deleted_at IS NULL) AND recorded_from <= $2 AND $3 < recorded_to AND ((from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = $4 AND id = $5 LIMIT 1) AND from_id = $6) OR (to_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = $7 AND id = $8 LIMIT 1) AND to_id = $9)) AND kind = $10",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = $1 AND (e.deleted_at IS NULL) AND e.recorded_from <= $2 AND $3 < e.recorded_to AND e.kind = $4 AND e.from_kind = $5 AND e.from_id = $6 AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $7 AND n.id = $8 AND n.kind = $9 AND (n.deleted_at IS NULL) AND n.recorded_from <= $10 AND $11 < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $12 AND n.kind = e.to_kind AND n.id = e.to_id AND (n.deleted_at IS NULL) AND n.recorded_from <= $13 AND $14 < n.recorded_to)) + (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = $15 AND (e.deleted_at IS NULL) AND e.recorded_from <= $16 AND $17 < e.recorded_to AND e.kind = $18 AND e.to_kind = $19 AND e.to_id = $20 AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $21 AND n.id = $22 AND n.kind = $23 AND (n.deleted_at IS NULL) AND n.recorded_from <= $24 AND $25 < n.recorded_to) AND NOT (e.from_id = $26 AND e.from_kind = $27) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $28 AND n.kind = e.from_kind AND n.id = e.from_id AND (n.deleted_at IS NULL) AND n.recorded_from <= $29 AND $30 < n.recorded_to)) AS count",
   },
   {
     "params": [
@@ -15611,15 +15883,35 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       7,
       7,
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      7,
+      7,
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      7,
+      7,
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_recorded_edges" WHERE graph_id = ? AND (deleted_at IS NULL) AND recorded_from <= ? AND ? < recorded_to AND ((from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) OR (to_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND to_id = ?)) AND kind = ?",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = ? AND (e.deleted_at IS NULL) AND e.recorded_from <= ? AND ? < e.recorded_to AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to)) + (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = ? AND (e.deleted_at IS NULL) AND e.recorded_from <= ? AND ? < e.recorded_to AND e.kind = ? AND e.to_kind = ? AND e.to_id = ? AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to) AND NOT (e.from_id = ? AND e.from_kind = ?) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.kind = e.from_kind AND n.id = e.from_id AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to)) AS count",
   },
   {
     "params": [
@@ -15639,15 +15931,25 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
   {
     "params": [
       "compile_golden_algorithm_statements",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      "compile_golden_algorithm_statements",
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_edges" WHERE graph_id = $1 AND 1=1 AND ((from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = $2 AND id = $3 LIMIT 1) AND from_id = $4) OR (to_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = $5 AND id = $6 LIMIT 1) AND to_id = $7)) AND kind = $8",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = $1 AND 1=1 AND e.kind = $2 AND e.from_kind = $3 AND e.from_id = $4 AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $5 AND n.id = $6 AND n.kind = $7 AND 1=1) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $8 AND n.kind = e.to_kind AND n.id = e.to_id AND 1=1)) + (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = $9 AND 1=1 AND e.kind = $10 AND e.to_kind = $11 AND e.to_id = $12 AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $13 AND n.id = $14 AND n.kind = $15 AND 1=1) AND NOT (e.from_id = $16 AND e.from_kind = $17) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $18 AND n.kind = e.from_kind AND n.id = e.from_id AND 1=1)) AS count",
   },
 ]
 `;
@@ -15657,15 +15959,25 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
   {
     "params": [
       "compile_golden_algorithm_statements",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      "compile_golden_algorithm_statements",
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_edges" WHERE graph_id = ? AND 1=1 AND ((from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) OR (to_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND to_id = ?)) AND kind = ?",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = ? AND 1=1 AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND 1=1) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND 1=1)) + (SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = ? AND 1=1 AND e.kind = ? AND e.to_kind = ? AND e.to_id = ? AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND 1=1) AND NOT (e.from_id = ? AND e.from_kind = ?) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.kind = e.from_kind AND n.id = e.from_id AND 1=1)) AS count",
   },
 ]
 `;
@@ -15687,15 +15999,35 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       7,
       7,
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      7,
+      7,
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      7,
+      7,
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_recorded_edges" WHERE graph_id = $1 AND (1=1) AND recorded_from <= $2 AND $3 < recorded_to AND ((from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = $4 AND id = $5 LIMIT 1) AND from_id = $6) OR (to_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = $7 AND id = $8 LIMIT 1) AND to_id = $9)) AND kind = $10",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = $1 AND (1=1) AND e.recorded_from <= $2 AND $3 < e.recorded_to AND e.kind = $4 AND e.from_kind = $5 AND e.from_id = $6 AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $7 AND n.id = $8 AND n.kind = $9 AND (1=1) AND n.recorded_from <= $10 AND $11 < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $12 AND n.kind = e.to_kind AND n.id = e.to_id AND (1=1) AND n.recorded_from <= $13 AND $14 < n.recorded_to)) + (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = $15 AND (1=1) AND e.recorded_from <= $16 AND $17 < e.recorded_to AND e.kind = $18 AND e.to_kind = $19 AND e.to_id = $20 AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $21 AND n.id = $22 AND n.kind = $23 AND (1=1) AND n.recorded_from <= $24 AND $25 < n.recorded_to) AND NOT (e.from_id = $26 AND e.from_kind = $27) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $28 AND n.kind = e.from_kind AND n.id = e.from_id AND (1=1) AND n.recorded_from <= $29 AND $30 < n.recorded_to)) AS count",
   },
   {
     "params": [
@@ -15727,15 +16059,35 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       7,
       7,
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
-      "compile_golden_algorithm_statements",
-      "person-1",
-      "person-1",
       "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      7,
+      7,
+      "knows",
+      "Person",
+      "person-1",
+      "compile_golden_algorithm_statements",
+      "person-1",
+      "Person",
+      7,
+      7,
+      "person-1",
+      "Person",
+      "compile_golden_algorithm_statements",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(DISTINCT id) AS count FROM "typegraph_recorded_edges" WHERE graph_id = ? AND (1=1) AND recorded_from <= ? AND ? < recorded_to AND ((from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) OR (to_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND to_id = ?)) AND kind = ?",
+    "sql": "SELECT (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = ? AND (1=1) AND e.recorded_from <= ? AND ? < e.recorded_to AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to)) + (SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = ? AND (1=1) AND e.recorded_from <= ? AND ? < e.recorded_to AND e.kind = ? AND e.to_kind = ? AND e.to_id = ? AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to) AND NOT (e.from_id = ? AND e.from_kind = ?) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.kind = e.from_kind AND n.id = e.from_id AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to)) AS count",
   },
   {
     "params": [
@@ -15757,12 +16109,19 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" WHERE graph_id = $1 AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $2) AND (valid_to IS NULL OR valid_to > $3) AND (from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = $4 AND id = $5 LIMIT 1) AND from_id = $6) AND kind = $7",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = $1 AND e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= $2) AND (e.valid_to IS NULL OR e.valid_to > $3) AND e.kind = $4 AND e.from_kind = $5 AND e.from_id = $6 AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $7 AND n.id = $8 AND n.kind = $9 AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $10) AND (n.valid_to IS NULL OR n.valid_to > $11)) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $12 AND n.kind = e.to_kind AND n.id = e.to_id AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $13) AND (n.valid_to IS NULL OR n.valid_to > $14))",
   },
 ]
 `;
@@ -15774,12 +16133,19 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" WHERE graph_id = ? AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to > ?) AND (from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) AND kind = ?",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_to IS NULL OR e.valid_to > ?) AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?))",
   },
 ]
 `;
@@ -15803,12 +16169,23 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "2025-03-01T00:00:00.000Z",
       7,
       7,
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" WHERE graph_id = $1 AND (deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $2) AND (valid_to IS NULL OR valid_to > $3)) AND recorded_from <= $4 AND $5 < recorded_to AND (from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = $6 AND id = $7 LIMIT 1) AND from_id = $8) AND kind = $9",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = $1 AND (e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= $2) AND (e.valid_to IS NULL OR e.valid_to > $3)) AND e.recorded_from <= $4 AND $5 < e.recorded_to AND e.kind = $6 AND e.from_kind = $7 AND e.from_id = $8 AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $9 AND n.id = $10 AND n.kind = $11 AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $12) AND (n.valid_to IS NULL OR n.valid_to > $13)) AND n.recorded_from <= $14 AND $15 < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $16 AND n.kind = e.to_kind AND n.id = e.to_id AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $17) AND (n.valid_to IS NULL OR n.valid_to > $18)) AND n.recorded_from <= $19 AND $20 < n.recorded_to)",
   },
   {
     "params": [
@@ -15842,12 +16219,23 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "2025-03-01T00:00:00.000Z",
       7,
       7,
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      "2025-03-01T00:00:00.000Z",
+      "2025-03-01T00:00:00.000Z",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" WHERE graph_id = ? AND (deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to > ?)) AND recorded_from <= ? AND ? < recorded_to AND (from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) AND kind = ?",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = ? AND (e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_to IS NULL OR e.valid_to > ?)) AND e.recorded_from <= ? AND ? < e.recorded_to AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to)",
   },
   {
     "params": [
@@ -15869,12 +16257,19 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
+      "compile_golden_algorithm_statements",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" WHERE graph_id = $1 AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $2) AND (valid_to IS NULL OR valid_to > $3) AND (from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = $4 AND id = $5 LIMIT 1) AND from_id = $6) AND kind = $7",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = $1 AND e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= $2) AND (e.valid_to IS NULL OR e.valid_to > $3) AND e.kind = $4 AND e.from_kind = $5 AND e.from_id = $6 AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $7 AND n.id = $8 AND n.kind = $9 AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $10) AND (n.valid_to IS NULL OR n.valid_to > $11)) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $12 AND n.kind = e.to_kind AND n.id = e.to_id AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $13) AND (n.valid_to IS NULL OR n.valid_to > $14))",
   },
 ]
 `;
@@ -15886,12 +16281,19 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
+      "compile_golden_algorithm_statements",
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z",
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" WHERE graph_id = ? AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to > ?) AND (from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) AND kind = ?",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_to IS NULL OR e.valid_to > ?) AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?))",
   },
 ]
 `;
@@ -15915,12 +16317,23 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "2025-06-01T00:00:00.000Z",
       7,
       7,
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" WHERE graph_id = $1 AND (deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $2) AND (valid_to IS NULL OR valid_to > $3)) AND recorded_from <= $4 AND $5 < recorded_to AND (from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = $6 AND id = $7 LIMIT 1) AND from_id = $8) AND kind = $9",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = $1 AND (e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= $2) AND (e.valid_to IS NULL OR e.valid_to > $3)) AND e.recorded_from <= $4 AND $5 < e.recorded_to AND e.kind = $6 AND e.from_kind = $7 AND e.from_id = $8 AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $9 AND n.id = $10 AND n.kind = $11 AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $12) AND (n.valid_to IS NULL OR n.valid_to > $13)) AND n.recorded_from <= $14 AND $15 < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $16 AND n.kind = e.to_kind AND n.id = e.to_id AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $17) AND (n.valid_to IS NULL OR n.valid_to > $18)) AND n.recorded_from <= $19 AND $20 < n.recorded_to)",
   },
   {
     "params": [
@@ -15954,12 +16367,23 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "2025-06-01T00:00:00.000Z",
       7,
       7,
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      "2025-06-01T00:00:00.000Z",
+      "2025-06-01T00:00:00.000Z",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" WHERE graph_id = ? AND (deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to > ?)) AND recorded_from <= ? AND ? < recorded_to AND (from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) AND kind = ?",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = ? AND (e.deleted_at IS NULL AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_to IS NULL OR e.valid_to > ?)) AND e.recorded_from <= ? AND ? < e.recorded_to AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to)",
   },
   {
     "params": [
@@ -15979,12 +16403,15 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
   {
     "params": [
       "compile_golden_algorithm_statements",
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      "compile_golden_algorithm_statements",
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" WHERE graph_id = $1 AND deleted_at IS NULL AND (from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = $2 AND id = $3 LIMIT 1) AND from_id = $4) AND kind = $5",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = $1 AND e.deleted_at IS NULL AND e.kind = $2 AND e.from_kind = $3 AND e.from_id = $4 AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $5 AND n.id = $6 AND n.kind = $7 AND n.deleted_at IS NULL) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $8 AND n.kind = e.to_kind AND n.id = e.to_id AND n.deleted_at IS NULL)",
   },
 ]
 `;
@@ -15994,12 +16421,15 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
   {
     "params": [
       "compile_golden_algorithm_statements",
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      "compile_golden_algorithm_statements",
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" WHERE graph_id = ? AND deleted_at IS NULL AND (from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) AND kind = ?",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND n.deleted_at IS NULL) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND n.deleted_at IS NULL)",
   },
 ]
 `;
@@ -16021,12 +16451,19 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       7,
       7,
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" WHERE graph_id = $1 AND (deleted_at IS NULL) AND recorded_from <= $2 AND $3 < recorded_to AND (from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = $4 AND id = $5 LIMIT 1) AND from_id = $6) AND kind = $7",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = $1 AND (e.deleted_at IS NULL) AND e.recorded_from <= $2 AND $3 < e.recorded_to AND e.kind = $4 AND e.from_kind = $5 AND e.from_id = $6 AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $7 AND n.id = $8 AND n.kind = $9 AND (n.deleted_at IS NULL) AND n.recorded_from <= $10 AND $11 < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $12 AND n.kind = e.to_kind AND n.id = e.to_id AND (n.deleted_at IS NULL) AND n.recorded_from <= $13 AND $14 < n.recorded_to)",
   },
   {
     "params": [
@@ -16058,12 +16495,19 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       7,
       7,
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" WHERE graph_id = ? AND (deleted_at IS NULL) AND recorded_from <= ? AND ? < recorded_to AND (from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) AND kind = ?",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = ? AND (e.deleted_at IS NULL) AND e.recorded_from <= ? AND ? < e.recorded_to AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to)",
   },
   {
     "params": [
@@ -16083,12 +16527,15 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
   {
     "params": [
       "compile_golden_algorithm_statements",
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      "compile_golden_algorithm_statements",
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" WHERE graph_id = $1 AND 1=1 AND (from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = $2 AND id = $3 LIMIT 1) AND from_id = $4) AND kind = $5",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = $1 AND 1=1 AND e.kind = $2 AND e.from_kind = $3 AND e.from_id = $4 AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $5 AND n.id = $6 AND n.kind = $7 AND 1=1) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = $8 AND n.kind = e.to_kind AND n.id = e.to_id AND 1=1)",
   },
 ]
 `;
@@ -16098,12 +16545,15 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
   {
     "params": [
       "compile_golden_algorithm_statements",
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      "compile_golden_algorithm_statements",
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" WHERE graph_id = ? AND 1=1 AND (from_kind = (SELECT kind FROM "typegraph_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) AND kind = ?",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_edges" e WHERE e.graph_id = ? AND 1=1 AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND 1=1) AND EXISTS (SELECT 1 FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND 1=1)",
   },
 ]
 `;
@@ -16125,12 +16575,19 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       7,
       7,
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" WHERE graph_id = $1 AND (1=1) AND recorded_from <= $2 AND $3 < recorded_to AND (from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = $4 AND id = $5 LIMIT 1) AND from_id = $6) AND kind = $7",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = $1 AND (1=1) AND e.recorded_from <= $2 AND $3 < e.recorded_to AND e.kind = $4 AND e.from_kind = $5 AND e.from_id = $6 AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $7 AND n.id = $8 AND n.kind = $9 AND (1=1) AND n.recorded_from <= $10 AND $11 < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $12 AND n.kind = e.to_kind AND n.id = e.to_id AND (1=1) AND n.recorded_from <= $13 AND $14 < n.recorded_to)",
   },
   {
     "params": [
@@ -16162,12 +16619,19 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       7,
       7,
+      "knows",
+      "Person",
+      "person-1",
       "compile_golden_algorithm_statements",
       "person-1",
-      "person-1",
-      "knows",
+      "Person",
+      7,
+      7,
+      "compile_golden_algorithm_statements",
+      7,
+      7,
     ],
-    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" WHERE graph_id = ? AND (1=1) AND recorded_from <= ? AND ? < recorded_to AND (from_kind = (SELECT kind FROM "typegraph_recorded_nodes" WHERE graph_id = ? AND id = ? LIMIT 1) AND from_id = ?) AND kind = ?",
+    "sql": "SELECT COUNT(*) AS count FROM "typegraph_recorded_edges" e WHERE e.graph_id = ? AND (1=1) AND e.recorded_from <= ? AND ? < e.recorded_to AND e.kind = ? AND e.from_kind = ? AND e.from_id = ? AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id = ? AND n.kind = ? AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to) AND EXISTS (SELECT 1 FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.kind = e.to_kind AND n.id = e.to_id AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to)",
   },
   {
     "params": [
@@ -16208,6 +16672,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
@@ -16218,8 +16683,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)
+        AND n.id = $5 AND n.kind = $6
+        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -16231,6 +16696,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
@@ -16241,8 +16707,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)
+        AND n.id = $5 AND n.kind = $6
+        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -16362,6 +16828,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
@@ -16372,7 +16839,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -16385,6 +16852,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
@@ -16395,7 +16863,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -16546,6 +17014,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -16558,8 +17027,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)) AND n.recorded_from <= $8 AND $9 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)) AND n.recorded_from <= $9 AND $10 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -16591,6 +17060,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -16603,8 +17073,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)) AND n.recorded_from <= $8 AND $9 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)) AND n.recorded_from <= $9 AND $10 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -16808,6 +17278,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -16820,7 +17291,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -16833,6 +17304,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -16845,7 +17317,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -16980,6 +17452,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
@@ -16990,8 +17463,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)
+        AND n.id = $5 AND n.kind = $6
+        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -17003,6 +17476,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
@@ -17013,8 +17487,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)
+        AND n.id = $5 AND n.kind = $6
+        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -17134,6 +17608,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
@@ -17144,7 +17619,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -17157,6 +17632,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
@@ -17167,7 +17643,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -17318,6 +17794,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -17330,8 +17807,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)) AND n.recorded_from <= $8 AND $9 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)) AND n.recorded_from <= $9 AND $10 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -17363,6 +17840,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -17375,8 +17853,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)) AND n.recorded_from <= $8 AND $9 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $7) AND (n.valid_to IS NULL OR n.valid_to > $8)) AND n.recorded_from <= $9 AND $10 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -17580,6 +18058,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -17592,7 +18071,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -17605,6 +18084,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -17617,7 +18097,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -17752,6 +18232,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -17760,7 +18241,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
+        AND n.id = $5 AND n.kind = $6
         AND n.deleted_at IS NULL
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -17773,6 +18254,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -17781,7 +18263,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
+        AND n.id = $5 AND n.kind = $6
         AND n.deleted_at IS NULL
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -17898,6 +18380,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -17906,7 +18389,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -17919,6 +18402,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -17927,7 +18411,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -18074,6 +18558,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       7,
       7,
     ],
@@ -18084,8 +18569,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (n.deleted_at IS NULL) AND n.recorded_from <= $6 AND $7 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (n.deleted_at IS NULL) AND n.recorded_from <= $7 AND $8 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -18117,6 +18602,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       7,
       7,
     ],
@@ -18127,8 +18613,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (n.deleted_at IS NULL) AND n.recorded_from <= $6 AND $7 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (n.deleted_at IS NULL) AND n.recorded_from <= $7 AND $8 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -18328,6 +18814,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       7,
       7,
     ],
@@ -18338,7 +18825,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -18351,6 +18838,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       7,
       7,
     ],
@@ -18361,7 +18849,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -18492,6 +18980,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -18500,7 +18989,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
+        AND n.id = $5 AND n.kind = $6
         AND 1=1
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -18513,6 +19002,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -18521,7 +19011,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
+        AND n.id = $5 AND n.kind = $6
         AND 1=1
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -18638,6 +19128,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -18646,7 +19137,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND 1=1
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -18659,6 +19150,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -18667,7 +19159,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND 1=1
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -18814,6 +19306,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       7,
       7,
     ],
@@ -18824,8 +19317,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (1=1) AND n.recorded_from <= $6 AND $7 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (1=1) AND n.recorded_from <= $7 AND $8 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -18857,6 +19350,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       7,
       7,
     ],
@@ -18867,8 +19361,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, $3, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $4
-        AND n.id = $5
-        AND (1=1) AND n.recorded_from <= $6 AND $7 < n.recorded_to
+        AND n.id = $5 AND n.kind = $6
+        AND (1=1) AND n.recorded_from <= $7 AND $8 < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
     ",
@@ -19068,6 +19562,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "forward",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       7,
       7,
     ],
@@ -19078,7 +19573,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -19091,6 +19586,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "reverse",
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       7,
       7,
     ],
@@ -19101,7 +19597,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -19243,11 +19739,13 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2, $3) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3) OR (n.id = $4 AND n.kind = $5)) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)",
   },
   {
     "params": [
@@ -19304,11 +19802,13 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id IN (?, ?) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?) OR (n.id = ? AND n.kind = ?)) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)",
   },
   {
     "params": [
@@ -19397,13 +19897,15 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2, $3) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)) AND n.recorded_from <= $6 AND $7 < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3) OR (n.id = $4 AND n.kind = $5)) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)) AND n.recorded_from <= $8 AND $9 < n.recorded_to",
   },
   {
     "params": [
@@ -19526,13 +20028,15 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id IN (?, ?) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?) OR (n.id = ? AND n.kind = ?)) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to",
   },
   {
     "params": [
@@ -19623,11 +20127,13 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2, $3) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3) OR (n.id = $4 AND n.kind = $5)) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)",
   },
   {
     "params": [
@@ -19684,11 +20190,13 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id IN (?, ?) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?) OR (n.id = ? AND n.kind = ?)) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)",
   },
   {
     "params": [
@@ -19777,13 +20285,15 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2, $3) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)) AND n.recorded_from <= $6 AND $7 < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3) OR (n.id = $4 AND n.kind = $5)) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)) AND n.recorded_from <= $8 AND $9 < n.recorded_to",
   },
   {
     "params": [
@@ -19906,13 +20416,15 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id IN (?, ?) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?) OR (n.id = ? AND n.kind = ?)) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to",
   },
   {
     "params": [
@@ -20001,9 +20513,11 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2, $3) AND n.deleted_at IS NULL",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3) OR (n.id = $4 AND n.kind = $5)) AND n.deleted_at IS NULL",
   },
   {
     "params": [
@@ -20054,9 +20568,11 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id IN (?, ?) AND n.deleted_at IS NULL",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?) OR (n.id = ? AND n.kind = ?)) AND n.deleted_at IS NULL",
   },
   {
     "params": [
@@ -20139,11 +20655,13 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2, $3) AND (n.deleted_at IS NULL) AND n.recorded_from <= $4 AND $5 < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3) OR (n.id = $4 AND n.kind = $5)) AND (n.deleted_at IS NULL) AND n.recorded_from <= $6 AND $7 < n.recorded_to",
   },
   {
     "params": [
@@ -20260,11 +20778,13 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id IN (?, ?) AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?) OR (n.id = ? AND n.kind = ?)) AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to",
   },
   {
     "params": [
@@ -20349,9 +20869,11 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2, $3) AND 1=1",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3) OR (n.id = $4 AND n.kind = $5)) AND 1=1",
   },
   {
     "params": [
@@ -20402,9 +20924,11 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id IN (?, ?) AND 1=1",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?) OR (n.id = ? AND n.kind = ?)) AND 1=1",
   },
   {
     "params": [
@@ -20487,11 +21011,13 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2, $3) AND (1=1) AND n.recorded_from <= $4 AND $5 < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3) OR (n.id = $4 AND n.kind = $5)) AND (1=1) AND n.recorded_from <= $6 AND $7 < n.recorded_to",
   },
   {
     "params": [
@@ -20608,11 +21134,13 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "person-2",
+      "Person",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id IN (?, ?) AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?) OR (n.id = ? AND n.kind = ?)) AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to",
   },
   {
     "params": [
@@ -20716,14 +21244,15 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
     "sql": "
       SELECT n.id FROM "typegraph_nodes" n
       WHERE n.graph_id = $1
-        AND n.id = $2
-        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $3) AND (n.valid_to IS NULL OR n.valid_to > $4)
+        AND n.id = $2 AND n.kind = $3
+        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)
       LIMIT 1
     ",
   },
@@ -20740,6 +21269,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
@@ -20750,8 +21280,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $3
-        AND n.id = $4
-        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $5) AND (n.valid_to IS NULL OR n.valid_to > $6)
+        AND n.id = $4 AND n.kind = $5
+        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
     ",
@@ -20818,7 +21348,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -20826,6 +21356,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -20840,7 +21371,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = $1
       AND run_id = $2
-      AND node_id = $3
+      AND node_id = $3 AND node_kind = $4
     ORDER BY distance ASC, node_kind COLLATE "C"
     LIMIT 1
   ) best
@@ -20849,11 +21380,11 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           w.predecessor_id, w.predecessor_kind, c.position + 1
         FROM chain c
         JOIN "typegraph_iterative_<id>" w
-          ON w.graph_id = $4
-          AND w.run_id = $5
+          ON w.graph_id = $5
+          AND w.run_id = $6
           AND w.node_id = c.predecessor_id
           AND w.node_kind = c.predecessor_kind
-        WHERE c.position <= $6
+        WHERE c.position <= $7
       )
       SELECT node_id, node_kind, distance, hops
       FROM chain
@@ -20921,13 +21452,14 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
     "sql": "
       SELECT n.id FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       LIMIT 1
     ",
@@ -20945,6 +21477,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
@@ -20955,7 +21488,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
@@ -21023,7 +21556,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -21031,6 +21564,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -21045,7 +21579,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = ?
       AND run_id = ?
-      AND node_id = ?
+      AND node_id = ? AND node_kind = ?
     ORDER BY distance ASC, node_kind
     LIMIT 1
   ) best
@@ -21178,6 +21712,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -21186,8 +21721,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "sql": "
       SELECT n.id FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $1
-        AND n.id = $2
-        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $3) AND (n.valid_to IS NULL OR n.valid_to > $4)) AND n.recorded_from <= $5 AND $6 < n.recorded_to
+        AND n.id = $2 AND n.kind = $3
+        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)) AND n.recorded_from <= $6 AND $7 < n.recorded_to
       LIMIT 1
     ",
   },
@@ -21224,6 +21759,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -21236,8 +21772,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $3
-        AND n.id = $4
-        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $5) AND (n.valid_to IS NULL OR n.valid_to > $6)) AND n.recorded_from <= $7 AND $8 < n.recorded_to
+        AND n.id = $4 AND n.kind = $5
+        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)) AND n.recorded_from <= $8 AND $9 < n.recorded_to
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
     ",
@@ -21328,7 +21864,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -21356,6 +21892,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -21370,7 +21907,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = $1
       AND run_id = $2
-      AND node_id = $3
+      AND node_id = $3 AND node_kind = $4
     ORDER BY distance ASC, node_kind COLLATE "C"
     LIMIT 1
   ) best
@@ -21379,11 +21916,11 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           w.predecessor_id, w.predecessor_kind, c.position + 1
         FROM chain c
         JOIN "typegraph_iterative_<id>" w
-          ON w.graph_id = $4
-          AND w.run_id = $5
+          ON w.graph_id = $5
+          AND w.run_id = $6
           AND w.node_id = c.predecessor_id
           AND w.node_kind = c.predecessor_kind
-        WHERE c.position <= $6
+        WHERE c.position <= $7
       )
       SELECT node_id, node_kind, distance, hops
       FROM chain
@@ -21493,6 +22030,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -21501,7 +22039,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "sql": "
       SELECT n.id FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       LIMIT 1
     ",
@@ -21519,6 +22057,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -21531,7 +22070,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
@@ -21603,7 +22142,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -21611,6 +22150,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -21625,7 +22165,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = ?
       AND run_id = ?
-      AND node_id = ?
+      AND node_id = ? AND node_kind = ?
     ORDER BY distance ASC, node_kind
     LIMIT 1
   ) best
@@ -21716,14 +22256,15 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
     "sql": "
       SELECT n.id FROM "typegraph_nodes" n
       WHERE n.graph_id = $1
-        AND n.id = $2
-        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $3) AND (n.valid_to IS NULL OR n.valid_to > $4)
+        AND n.id = $2 AND n.kind = $3
+        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)
       LIMIT 1
     ",
   },
@@ -21740,6 +22281,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
@@ -21750,8 +22292,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $3
-        AND n.id = $4
-        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $5) AND (n.valid_to IS NULL OR n.valid_to > $6)
+        AND n.id = $4 AND n.kind = $5
+        AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
     ",
@@ -21818,7 +22360,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -21826,6 +22368,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -21840,7 +22383,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = $1
       AND run_id = $2
-      AND node_id = $3
+      AND node_id = $3 AND node_kind = $4
     ORDER BY distance ASC, node_kind COLLATE "C"
     LIMIT 1
   ) best
@@ -21849,11 +22392,11 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           w.predecessor_id, w.predecessor_kind, c.position + 1
         FROM chain c
         JOIN "typegraph_iterative_<id>" w
-          ON w.graph_id = $4
-          AND w.run_id = $5
+          ON w.graph_id = $5
+          AND w.run_id = $6
           AND w.node_id = c.predecessor_id
           AND w.node_kind = c.predecessor_kind
-        WHERE c.position <= $6
+        WHERE c.position <= $7
       )
       SELECT node_id, node_kind, distance, hops
       FROM chain
@@ -21921,13 +22464,14 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
     "sql": "
       SELECT n.id FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       LIMIT 1
     ",
@@ -21945,6 +22489,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
@@ -21955,7 +22500,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
@@ -22023,7 +22568,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -22031,6 +22576,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -22045,7 +22591,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = ?
       AND run_id = ?
-      AND node_id = ?
+      AND node_id = ? AND node_kind = ?
     ORDER BY distance ASC, node_kind
     LIMIT 1
   ) best
@@ -22178,6 +22724,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -22186,8 +22733,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "sql": "
       SELECT n.id FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $1
-        AND n.id = $2
-        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $3) AND (n.valid_to IS NULL OR n.valid_to > $4)) AND n.recorded_from <= $5 AND $6 < n.recorded_to
+        AND n.id = $2 AND n.kind = $3
+        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)) AND n.recorded_from <= $6 AND $7 < n.recorded_to
       LIMIT 1
     ",
   },
@@ -22224,6 +22771,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -22236,8 +22784,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $3
-        AND n.id = $4
-        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $5) AND (n.valid_to IS NULL OR n.valid_to > $6)) AND n.recorded_from <= $7 AND $8 < n.recorded_to
+        AND n.id = $4 AND n.kind = $5
+        AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $6) AND (n.valid_to IS NULL OR n.valid_to > $7)) AND n.recorded_from <= $8 AND $9 < n.recorded_to
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
     ",
@@ -22328,7 +22876,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -22356,6 +22904,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -22370,7 +22919,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = $1
       AND run_id = $2
-      AND node_id = $3
+      AND node_id = $3 AND node_kind = $4
     ORDER BY distance ASC, node_kind COLLATE "C"
     LIMIT 1
   ) best
@@ -22379,11 +22928,11 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           w.predecessor_id, w.predecessor_kind, c.position + 1
         FROM chain c
         JOIN "typegraph_iterative_<id>" w
-          ON w.graph_id = $4
-          AND w.run_id = $5
+          ON w.graph_id = $5
+          AND w.run_id = $6
           AND w.node_id = c.predecessor_id
           AND w.node_kind = c.predecessor_kind
-        WHERE c.position <= $6
+        WHERE c.position <= $7
       )
       SELECT node_id, node_kind, distance, hops
       FROM chain
@@ -22493,6 +23042,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -22501,7 +23051,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "sql": "
       SELECT n.id FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       LIMIT 1
     ",
@@ -22519,6 +23069,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -22531,7 +23082,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
@@ -22603,7 +23154,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -22611,6 +23162,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -22625,7 +23177,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = ?
       AND run_id = ?
-      AND node_id = ?
+      AND node_id = ? AND node_kind = ?
     ORDER BY distance ASC, node_kind
     LIMIT 1
   ) best
@@ -22714,11 +23266,12 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
     ],
     "sql": "
       SELECT n.id FROM "typegraph_nodes" n
       WHERE n.graph_id = $1
-        AND n.id = $2
+        AND n.id = $2 AND n.kind = $3
         AND n.deleted_at IS NULL
       LIMIT 1
     ",
@@ -22736,6 +23289,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -22744,7 +23298,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $3
-        AND n.id = $4
+        AND n.id = $4 AND n.kind = $5
         AND n.deleted_at IS NULL
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
@@ -22808,7 +23362,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -22816,6 +23370,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -22830,7 +23385,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = $1
       AND run_id = $2
-      AND node_id = $3
+      AND node_id = $3 AND node_kind = $4
     ORDER BY distance ASC, node_kind COLLATE "C"
     LIMIT 1
   ) best
@@ -22839,11 +23394,11 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           w.predecessor_id, w.predecessor_kind, c.position + 1
         FROM chain c
         JOIN "typegraph_iterative_<id>" w
-          ON w.graph_id = $4
-          AND w.run_id = $5
+          ON w.graph_id = $5
+          AND w.run_id = $6
           AND w.node_id = c.predecessor_id
           AND w.node_kind = c.predecessor_kind
-        WHERE c.position <= $6
+        WHERE c.position <= $7
       )
       SELECT node_id, node_kind, distance, hops
       FROM chain
@@ -22909,11 +23464,12 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
     ],
     "sql": "
       SELECT n.id FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL
       LIMIT 1
     ",
@@ -22931,6 +23487,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -22939,7 +23496,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
@@ -23003,7 +23560,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -23011,6 +23568,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -23025,7 +23583,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = ?
       AND run_id = ?
-      AND node_id = ?
+      AND node_id = ? AND node_kind = ?
     ORDER BY distance ASC, node_kind
     LIMIT 1
   ) best
@@ -23156,14 +23714,15 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       7,
       7,
     ],
     "sql": "
       SELECT n.id FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $1
-        AND n.id = $2
-        AND (n.deleted_at IS NULL) AND n.recorded_from <= $3 AND $4 < n.recorded_to
+        AND n.id = $2 AND n.kind = $3
+        AND (n.deleted_at IS NULL) AND n.recorded_from <= $4 AND $5 < n.recorded_to
       LIMIT 1
     ",
   },
@@ -23200,6 +23759,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       7,
       7,
     ],
@@ -23210,8 +23770,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $3
-        AND n.id = $4
-        AND (n.deleted_at IS NULL) AND n.recorded_from <= $5 AND $6 < n.recorded_to
+        AND n.id = $4 AND n.kind = $5
+        AND (n.deleted_at IS NULL) AND n.recorded_from <= $6 AND $7 < n.recorded_to
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
     ",
@@ -23298,7 +23858,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -23326,6 +23886,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -23340,7 +23901,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = $1
       AND run_id = $2
-      AND node_id = $3
+      AND node_id = $3 AND node_kind = $4
     ORDER BY distance ASC, node_kind COLLATE "C"
     LIMIT 1
   ) best
@@ -23349,11 +23910,11 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           w.predecessor_id, w.predecessor_kind, c.position + 1
         FROM chain c
         JOIN "typegraph_iterative_<id>" w
-          ON w.graph_id = $4
-          AND w.run_id = $5
+          ON w.graph_id = $5
+          AND w.run_id = $6
           AND w.node_id = c.predecessor_id
           AND w.node_kind = c.predecessor_kind
-        WHERE c.position <= $6
+        WHERE c.position <= $7
       )
       SELECT node_id, node_kind, distance, hops
       FROM chain
@@ -23461,13 +24022,14 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       7,
       7,
     ],
     "sql": "
       SELECT n.id FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to
       LIMIT 1
     ",
@@ -23485,6 +24047,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       7,
       7,
     ],
@@ -23495,7 +24058,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
@@ -23563,7 +24126,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -23571,6 +24134,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -23585,7 +24149,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = ?
       AND run_id = ?
-      AND node_id = ?
+      AND node_id = ? AND node_kind = ?
     ORDER BY distance ASC, node_kind
     LIMIT 1
   ) best
@@ -23674,11 +24238,12 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
     ],
     "sql": "
       SELECT n.id FROM "typegraph_nodes" n
       WHERE n.graph_id = $1
-        AND n.id = $2
+        AND n.id = $2 AND n.kind = $3
         AND 1=1
       LIMIT 1
     ",
@@ -23696,6 +24261,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -23704,7 +24270,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_nodes" n
       WHERE n.graph_id = $3
-        AND n.id = $4
+        AND n.id = $4 AND n.kind = $5
         AND 1=1
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
@@ -23768,7 +24334,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -23776,6 +24342,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -23790,7 +24357,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = $1
       AND run_id = $2
-      AND node_id = $3
+      AND node_id = $3 AND node_kind = $4
     ORDER BY distance ASC, node_kind COLLATE "C"
     LIMIT 1
   ) best
@@ -23799,11 +24366,11 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           w.predecessor_id, w.predecessor_kind, c.position + 1
         FROM chain c
         JOIN "typegraph_iterative_<id>" w
-          ON w.graph_id = $4
-          AND w.run_id = $5
+          ON w.graph_id = $5
+          AND w.run_id = $6
           AND w.node_id = c.predecessor_id
           AND w.node_kind = c.predecessor_kind
-        WHERE c.position <= $6
+        WHERE c.position <= $7
       )
       SELECT node_id, node_kind, distance, hops
       FROM chain
@@ -23869,11 +24436,12 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
     ],
     "sql": "
       SELECT n.id FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND 1=1
       LIMIT 1
     ",
@@ -23891,6 +24459,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -23899,7 +24468,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND 1=1
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
@@ -23963,7 +24532,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -23971,6 +24540,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -23985,7 +24555,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = ?
       AND run_id = ?
-      AND node_id = ?
+      AND node_id = ? AND node_kind = ?
     ORDER BY distance ASC, node_kind
     LIMIT 1
   ) best
@@ -24116,14 +24686,15 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       7,
       7,
     ],
     "sql": "
       SELECT n.id FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $1
-        AND n.id = $2
-        AND (1=1) AND n.recorded_from <= $3 AND $4 < n.recorded_to
+        AND n.id = $2 AND n.kind = $3
+        AND (1=1) AND n.recorded_from <= $4 AND $5 < n.recorded_to
       LIMIT 1
     ",
   },
@@ -24160,6 +24731,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       7,
       7,
     ],
@@ -24170,8 +24742,8 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT $1, $2, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = $3
-        AND n.id = $4
-        AND (1=1) AND n.recorded_from <= $5 AND $6 < n.recorded_to
+        AND n.id = $4 AND n.kind = $5
+        AND (1=1) AND n.recorded_from <= $6 AND $7 < n.recorded_to
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
     ",
@@ -24258,7 +24830,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -24286,6 +24858,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -24300,7 +24873,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = $1
       AND run_id = $2
-      AND node_id = $3
+      AND node_id = $3 AND node_kind = $4
     ORDER BY distance ASC, node_kind COLLATE "C"
     LIMIT 1
   ) best
@@ -24309,11 +24882,11 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           w.predecessor_id, w.predecessor_kind, c.position + 1
         FROM chain c
         JOIN "typegraph_iterative_<id>" w
-          ON w.graph_id = $4
-          AND w.run_id = $5
+          ON w.graph_id = $5
+          AND w.run_id = $6
           AND w.node_id = c.predecessor_id
           AND w.node_kind = c.predecessor_kind
-        WHERE c.position <= $6
+        WHERE c.position <= $7
       )
       SELECT node_id, node_kind, distance, hops
       FROM chain
@@ -24421,13 +24994,14 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     "params": [
       "compile_golden_algorithm_statements",
       "person-2",
+      "Person",
       7,
       7,
     ],
     "sql": "
       SELECT n.id FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to
       LIMIT 1
     ",
@@ -24445,6 +25019,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "<generated-id-1>",
       "compile_golden_algorithm_statements",
       "person-1",
+      "Person",
       7,
       7,
     ],
@@ -24455,7 +25030,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       SELECT ?, ?, n.id, n.kind, 0, 0, NULL, NULL, 0
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
       RETURNING node_id
@@ -24523,7 +25098,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
           predecessor_kind = excluded.predecessor_kind,
           improved_round = excluded.improved_round
         WHERE excluded.distance < "typegraph_iterative_<id>".distance
-        RETURNING node_id, distance
+        RETURNING node_id, distance, node_kind
       ",
   },
   {
@@ -24531,6 +25106,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       "person-2",
+      "Person",
       "compile_golden_algorithm_statements",
       "<generated-id-1>",
       1000,
@@ -24545,7 +25121,7 @@ exports[`compile-golden: store statement builders > algorithm degree and weighte
     FROM "typegraph_iterative_<id>"
     WHERE graph_id = ?
       AND run_id = ?
-      AND node_id = ?
+      AND node_id = ? AND node_kind = ?
     ORDER BY distance ASC, node_kind
     LIMIT 1
   ) best
@@ -24588,10 +25164,11 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $3) AND (n.valid_to IS NULL OR n.valid_to > $4)",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3)) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)",
   },
   {
     "params": [
@@ -24616,10 +25193,11 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id IN (?) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?)) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)",
   },
   {
     "params": [
@@ -24654,12 +25232,13 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $3) AND (n.valid_to IS NULL OR n.valid_to > $4)) AND n.recorded_from <= $5 AND $6 < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3)) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)) AND n.recorded_from <= $6 AND $7 < n.recorded_to",
   },
   {
     "params": [
@@ -24728,12 +25307,13 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id IN (?) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?)) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to",
   },
   {
     "params": [
@@ -24792,10 +25372,11 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $3) AND (n.valid_to IS NULL OR n.valid_to > $4)",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3)) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)",
   },
   {
     "params": [
@@ -24820,10 +25401,11 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id IN (?) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?)) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)",
   },
   {
     "params": [
@@ -24858,12 +25440,13 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $3) AND (n.valid_to IS NULL OR n.valid_to > $4)) AND n.recorded_from <= $5 AND $6 < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3)) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)) AND n.recorded_from <= $6 AND $7 < n.recorded_to",
   },
   {
     "params": [
@@ -24932,12 +25515,13 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id IN (?) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?)) AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to",
   },
   {
     "params": [
@@ -24996,10 +25580,11 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $3) AND (n.valid_to IS NULL OR n.valid_to > $4)",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3)) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= $4) AND (n.valid_to IS NULL OR n.valid_to > $5)",
   },
   {
     "params": [
@@ -25031,10 +25616,11 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id IN (?) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?)) AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)",
   },
   {
     "params": [
@@ -25066,8 +25652,9 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2) AND n.deleted_at IS NULL",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3)) AND n.deleted_at IS NULL",
   },
   {
     "params": [
@@ -25088,8 +25675,9 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id IN (?) AND n.deleted_at IS NULL",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?)) AND n.deleted_at IS NULL",
   },
   {
     "params": [
@@ -25120,10 +25708,11 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2) AND (n.deleted_at IS NULL) AND n.recorded_from <= $3 AND $4 < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3)) AND (n.deleted_at IS NULL) AND n.recorded_from <= $4 AND $5 < n.recorded_to",
   },
   {
     "params": [
@@ -25188,10 +25777,11 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id IN (?) AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?)) AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to",
   },
   {
     "params": [
@@ -25246,8 +25836,9 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2) AND 1=1",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3)) AND 1=1",
   },
   {
     "params": [
@@ -25268,8 +25859,9 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND n.id IN (?) AND 1=1",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?)) AND 1=1",
   },
   {
     "params": [
@@ -25300,10 +25892,11 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND n.id IN ($2) AND (1=1) AND n.recorded_from <= $3 AND $4 < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = $1 AND ((n.id = $2 AND n.kind = $3)) AND (1=1) AND n.recorded_from <= $4 AND $5 < n.recorded_to",
   },
   {
     "params": [
@@ -25368,10 +25961,11 @@ exports[`compile-golden: store statement builders > algorithm expansion (store.a
     "params": [
       "compile_golden_algorithms",
       "person-1",
+      "Person",
       7,
       7,
     ],
-    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND n.id IN (?) AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to",
+    "sql": "SELECT n.id, n.kind FROM "typegraph_recorded_nodes" n WHERE n.graph_id = ? AND ((n.id = ? AND n.kind = ?)) AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to",
   },
   {
     "params": [
@@ -25456,6 +26050,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       "forward",
       "compile_golden_algorithms_working_table",
       "<generated-id-2>",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
       7,
@@ -25468,7 +26063,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -25592,6 +26187,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       "forward",
       "compile_golden_algorithms_working_table",
       "<generated-id-2>",
+      "Person",
       "2025-03-01T00:00:00.000Z",
       "2025-03-01T00:00:00.000Z",
     ],
@@ -25602,7 +26198,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -25722,6 +26318,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       "forward",
       "compile_golden_algorithms_working_table",
       "<generated-id-2>",
+      "Person",
       "2025-06-01T00:00:00.000Z",
       "2025-06-01T00:00:00.000Z",
       7,
@@ -25734,7 +26331,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -25858,6 +26455,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       "forward",
       "compile_golden_algorithms_working_table",
       "<generated-id-2>",
+      "Person",
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
     ],
@@ -25868,7 +26466,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL AND (n.valid_from IS NULL OR n.valid_from <= ?) AND (n.valid_to IS NULL OR n.valid_to > ?)
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -25988,6 +26586,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       "forward",
       "compile_golden_algorithms_working_table",
       "<generated-id-2>",
+      "Person",
       7,
       7,
     ],
@@ -25998,7 +26597,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (n.deleted_at IS NULL) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -26118,6 +26717,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       "forward",
       "compile_golden_algorithms_working_table",
       "<generated-id-2>",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -26126,7 +26726,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND n.deleted_at IS NULL
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -26242,6 +26842,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       "forward",
       "compile_golden_algorithms_working_table",
       "<generated-id-2>",
+      "Person",
       7,
       7,
     ],
@@ -26252,7 +26853,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_recorded_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND (1=1) AND n.recorded_from <= ? AND ? < n.recorded_to
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind
@@ -26372,6 +26973,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       "forward",
       "compile_golden_algorithms_working_table",
       "<generated-id-2>",
+      "Person",
     ],
     "sql": "
       INSERT INTO "typegraph_iterative_<id>"
@@ -26380,7 +26982,7 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
       SELECT ?, ?, ?, n.id, n.kind, 0, NULL, NULL
       FROM "typegraph_nodes" n
       WHERE n.graph_id = ?
-        AND n.id = ?
+        AND n.id = ? AND n.kind = ?
         AND 1=1
       ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
       RETURNING node_id, node_kind

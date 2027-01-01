@@ -12,10 +12,7 @@ import {
   GraphAlgorithmConvergenceError,
   UnsupportedBackendCapabilityError,
 } from "../../errors";
-import {
-  compileKindFilter,
-  sqlValueList,
-} from "../../query/compiler/predicate-utils";
+import { compileKindFilter } from "../../query/compiler/predicate-utils";
 import {
   compileTemporalFilter,
   currentReadInstant,
@@ -48,8 +45,16 @@ import {
   type OperationBackend,
   type StatementBackend,
 } from "../operation-scope";
-import type { AlgorithmContext, InternalTraversalOptions } from "./context";
-import { resolveReadSchema, resolveTemporalOptions } from "./context";
+import type {
+  AlgorithmContext,
+  InternalTraversalOptions,
+  ResolvedNodeEndpoint,
+} from "./context";
+import {
+  compileEndpointFilter,
+  resolveReadSchema,
+  resolveTemporalOptions,
+} from "./context";
 import type { PathNode, TraversalDirection } from "./types";
 
 type WorkingTableIdentifier = ReturnType<typeof sql.identifier>;
@@ -652,13 +657,21 @@ async function cleanupWorkingTables(
   if (cleanupFailure !== undefined) throw cleanupFailure.error;
 }
 
+/** Visible nodes named by any of `endpoints`, in node-identity order. */
 export async function fetchVisibleWorkingNodes(
   operation: IterativeGraphOperation,
-  nodeIds: readonly string[],
+  endpoints: readonly ResolvedNodeEndpoint[],
 ): Promise<readonly PathNode[]> {
   const nodes = new Map<NodeIdentityKey, PathNode>();
-  for (const chunk of chunkValues(nodeIds, operation.maxWorkingSetSize)) {
-    const query = sql`SELECT n.id, n.kind FROM ${operation.schema.nodesTable} n WHERE n.graph_id = ${operation.ctx.graphId} AND n.id IN (${sqlValueList(chunk)}) AND ${operation.nodeTemporalFilter}`;
+  for (const chunk of chunkValues(endpoints, operation.maxWorkingSetSize)) {
+    const endpointFilter = sql.join(
+      chunk.map(
+        (endpoint) =>
+          sql`(${compileEndpointFilter(endpoint, sql`n.id`, sql`n.kind`)})`,
+      ),
+      sql` OR `,
+    );
+    const query = sql`SELECT n.id, n.kind FROM ${operation.schema.nodesTable} n WHERE n.graph_id = ${operation.ctx.graphId} AND (${endpointFilter}) AND ${operation.nodeTemporalFilter}`;
     const rows = await operation.backend.execute<VisibleNodeRow>(
       asCompiledReadRowsSql(query),
     );
@@ -756,6 +769,22 @@ export function compareNodeIdentity(left: PathNode, right: PathNode): number {
     compareCodePoints(left.id, right.id) ||
     compareCodePoints(left.kind, right.kind)
   );
+}
+
+/**
+ * The smallest node identity present in both sets, or `undefined` when they
+ * are disjoint. It decides whether a zero-hop path exists, from the visible
+ * nodes each endpoint resolved to: two nodes that share only an id are
+ * different nodes. The code-point tie-break is the same on every backend.
+ */
+export function smallestSharedNode(
+  sources: readonly PathNode[],
+  targets: readonly PathNode[],
+): PathNode | undefined {
+  const targetKeys = new Set(targets.map((target) => nodeIdentityKey(target)));
+  return sources
+    .filter((source) => targetKeys.has(nodeIdentityKey(source)))
+    .toSorted((left, right) => compareNodeIdentity(left, right))[0];
 }
 
 type DirectionFields = Readonly<{

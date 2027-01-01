@@ -314,8 +314,12 @@ but the name reads more naturally for neighborhood queries.
 
 ## degree
 
-Counts edges incident to a node under the resolved temporal filter.
-Self-loops contribute once when `direction` is `"both"`.
+Counts the edges incident to a node. An edge counts only when the edge and both
+of its endpoint nodes are visible under the resolved temporal filter, the same
+rule the traversals follow: an edge to a node whose `validTo` has passed is not
+counted, and a node that is not visible itself has degree 0. Self-loops
+contribute once when `direction` is `"both"`. Parallel edges each count, so a
+degree can be larger than the number of `neighbors`.
 
 ```typescript
 const friends = await store.algorithms.degree(alice, {
@@ -336,11 +340,12 @@ const everything = await store.algorithms.degree(alice);
 |--------|------|---------|-------------|
 | `edges` | `readonly EdgeKinds<G>[]` | all kinds | Edge kinds to count (empty array returns 0) |
 | `direction` | `"out" \| "in" \| "both"` | `"both"` | Count outgoing, incoming, or either |
-| `temporalMode` | `TemporalMode` | `graph.defaults.temporalMode` | Filter applied to the counted edges |
+| `temporalMode` | `TemporalMode` | `graph.defaults.temporalMode` | Filter applied to the counted edges and both of their nodes |
 | `asOf` | `string` (ISO-8601) | *(none)* | Snapshot timestamp, required when `temporalMode: "asOf"` |
 
 `degree` runs a single `COUNT` query, not a recursive CTE, so it's
-efficient even for hub nodes with thousands of edges.
+efficient even for hub nodes with thousands of edges. The query also checks the
+node at the other end of each edge, so its cost grows with the edges it counts.
 
 ## PageRank and Personalized PageRank
 
@@ -731,13 +736,19 @@ seed identities. `widestPathScores` likewise takes a source with both kind and I
 ```typescript
 const alice = await store.nodes.Person.getById(aliceId);
 
-// All equivalent
+// Equivalent while no other kind has a node with these IDs
 store.algorithms.canReach(alice, bobId, { edges: ["knows"] });
 store.algorithms.canReach(alice.id, bobId, { edges: ["knows"] });
 store.algorithms.canReach(aliceId, { id: bobId }, {
   edges: ["knows"],
 });
 ```
+
+Nodes of different kinds can share an ID. An object that carries a `kind` names exactly that
+`(kind, id)` node, and a kind the graph does not register throws `KindNotFoundError`. A raw ID, or an
+object without a `kind`, names every visible node that holds the ID: traversals start from or stop at any
+of them, and `degree` counts the edges of all of them. A zero-hop path exists only when the source and the
+target name the same node, not when two nodes merely share an ID.
 
 ## Direction and Cycles
 

@@ -11,8 +11,7 @@ import { getDialect } from "../../query/dialect";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { isObjectRecord } from "../../utils/object";
 import { assertNoRecordedCoordinate } from "../recorded-coordinate-guard";
-import { assertRegisteredNodeKinds } from "../registered-kinds";
-import { type AlgorithmContext } from "./context";
+import { type AlgorithmContext, resolveNodeEndpoint } from "./context";
 import { executeDegree } from "./degree";
 import { executeFindCycles } from "./find-cycles";
 import { executeLabelPropagation } from "./label-propagation";
@@ -45,6 +44,7 @@ import type {
   LabelPropagationMembership,
   LabelPropagationOptions,
   NeighborsOptions,
+  NodeIdentifier,
   PageRankOptions,
   PageRankScore,
   PathNode,
@@ -65,25 +65,6 @@ import type {
 import { executeWeaklyConnectedComponents } from "./weakly-connected-components";
 import { executeWeightedShortestPath } from "./weighted-shortest-path";
 import { executeWidestPathScores } from "./widest-path-scores";
-
-/**
- * Raw node id or any object with an `id: string` field. Covers `Node`,
- * `NodeRef`, and the lightweight `ReachableNode` / `PathNode` shapes
- * returned by the algorithms themselves.
- *
- * Deliberately kind-agnostic: graph algorithms don't constrain the source
- * node's kind — you can start a traversal from any node reachable via the
- * given edge kinds. `NodeRef<N>` exists for the edge-endpoint case where
- * kind *is* load-bearing; using it here would paint a constraint onto a
- * contract that doesn't need one and would reject common patterns like
- * passing `ReachableNode` / cache entries / `{ id }` records straight
- * through.
- */
-export type NodeIdentifier = string | Readonly<{ id: string }>;
-
-function resolveNodeId(value: NodeIdentifier): string {
-  return typeof value === "string" ? value : value.id;
-}
 
 export type GraphAlgorithms<G extends GraphDef> = Readonly<{
   /**
@@ -175,7 +156,9 @@ export type GraphAlgorithms<G extends GraphDef> = Readonly<{
   ) => Promise<readonly ReachableNode[]>;
 
   /**
-   * Counts active edges incident to `node`.
+   * Counts the edges incident to `node`. An edge counts only when it and both
+   * of its endpoint nodes are visible at the read coordinate. Parallel edges
+   * each count.
    *
    * With `direction: "both"` (default), self-loops contribute once.
    */
@@ -353,12 +336,7 @@ export function createGraphAlgorithms<G extends GraphDef>(
         "shortestPath",
         allowRecordedAsOf,
       );
-      return executeShortestPath(
-        ctx,
-        resolveNodeId(from),
-        resolveNodeId(to),
-        options,
-      );
+      return executeShortestPath(ctx, from, to, options);
     },
     weightedShortestPath(from, to, options) {
       assertRecordedAsOfInternalOnly(
@@ -366,12 +344,7 @@ export function createGraphAlgorithms<G extends GraphDef>(
         "weightedShortestPath",
         allowRecordedAsOf,
       );
-      return executeWeightedShortestPath(
-        ctx,
-        resolveNodeId(from),
-        resolveNodeId(to),
-        options,
-      );
+      return executeWeightedShortestPath(ctx, from, to, options);
     },
     async widestPathScores(source: unknown, options) {
       const request = { ...options };
@@ -390,7 +363,7 @@ export function createGraphAlgorithms<G extends GraphDef>(
           { suggestion: "Pass a source node or a { kind, id } reference." },
         );
       }
-      assertRegisteredNodeKinds(ctx.graph, [kind]);
+      const endpoint = resolveNodeEndpoint(ctx, { kind, id });
       const edges = request.edges;
       if (!Array.isArray(edges)) {
         throw new ConfigurationError(
@@ -398,32 +371,26 @@ export function createGraphAlgorithms<G extends GraphDef>(
         );
       }
       // Keep validation, the weight audit and every relaxation round on the same inputs.
-      return executeWidestPathScores(
-        ctx,
-        { kind, id },
-        { ...request, edges: [...request.edges] },
-      );
+      return executeWidestPathScores(ctx, endpoint, {
+        ...request,
+        edges: [...request.edges],
+      });
     },
     reachable(from, options) {
       assertRecordedAsOfInternalOnly(options, "reachable", allowRecordedAsOf);
-      return executeReachable(ctx, resolveNodeId(from), options);
+      return executeReachable(ctx, from, options);
     },
     canReach(from, to, options) {
       assertRecordedAsOfInternalOnly(options, "canReach", allowRecordedAsOf);
-      return executeCanReach(
-        ctx,
-        resolveNodeId(from),
-        resolveNodeId(to),
-        options,
-      );
+      return executeCanReach(ctx, from, to, options);
     },
     neighbors(node, options) {
       assertRecordedAsOfInternalOnly(options, "neighbors", allowRecordedAsOf);
-      return executeNeighbors(ctx, resolveNodeId(node), options);
+      return executeNeighbors(ctx, node, options);
     },
     degree(node, options) {
       assertRecordedAsOfInternalOnly(options, "degree", allowRecordedAsOf);
-      return executeDegree(ctx, resolveNodeId(node), options ?? {});
+      return executeDegree(ctx, node, options ?? {});
     },
     labelPropagation(options) {
       assertRecordedAsOfInternalOnly(
@@ -492,6 +459,7 @@ export type {
   LabelPropagationMembership,
   LabelPropagationOptions,
   NeighborsOptions,
+  NodeIdentifier,
   PageRankOptions,
   PageRankScore,
   PathEdge,

@@ -22,12 +22,18 @@ import {
   type TemporalFilterOptions,
 } from "../../query/compiler/temporal";
 import { type DialectAdapter } from "../../query/dialect/types";
+import { sql, type SqlFragment } from "../../query/sql-fragment";
 import { type KindRegistry } from "../../registry/kind-registry";
 import {
   assertRegisteredEdgeKinds,
   assertRegisteredNodeKinds,
 } from "../registered-kinds";
-import type { AlgorithmCyclePolicy, TraversalDirection } from "./types";
+import type {
+  AlgorithmCyclePolicy,
+  NodeIdentifier,
+  PathNode,
+  TraversalDirection,
+} from "./types";
 
 export const DEFAULT_ALGORITHM_MAX_HOPS = 10;
 export const DEFAULT_NEIGHBOR_DEPTH = 1;
@@ -67,6 +73,75 @@ export type InternalTraversalOptions = InternalTemporalOptions &
     /** Weight substituted for edges missing `weightProperty`. */
     defaultWeight?: number;
   }>;
+
+/**
+ * The nodes one endpoint argument names. A node's identity is `(kind, id)`, so
+ * an endpoint with a `kind` names one node and an endpoint without one names
+ * every node holding the id.
+ */
+export type ResolvedNodeEndpoint = Readonly<{ id: string; kind?: string }>;
+
+/**
+ * The one owner of what a caller's endpoint argument names.
+ *
+ * @throws KindNotFoundError when the argument states a kind the graph does not
+ *   register, which would otherwise match no node and answer as if the node
+ *   were simply absent.
+ */
+export function resolveNodeEndpoint(
+  ctx: Pick<AlgorithmContext, "graph">,
+  value: PathNode,
+): PathNode;
+export function resolveNodeEndpoint(
+  ctx: Pick<AlgorithmContext, "graph">,
+  value: NodeIdentifier,
+): ResolvedNodeEndpoint;
+export function resolveNodeEndpoint(
+  ctx: Pick<AlgorithmContext, "graph">,
+  value: NodeIdentifier,
+): ResolvedNodeEndpoint {
+  if (typeof value === "string") return { id: value };
+  const { id, kind } = value;
+  if (kind === undefined) return { id };
+  assertRegisteredNodeKinds(ctx.graph, [kind]);
+  return { id, kind };
+}
+
+/** Whether `node` is one of the nodes `endpoint` names. */
+export function endpointNames(
+  endpoint: ResolvedNodeEndpoint,
+  node: PathNode,
+): boolean {
+  return (
+    node.id === endpoint.id &&
+    (endpoint.kind === undefined || node.kind === endpoint.kind)
+  );
+}
+
+/** The SQL rendering of {@link endpointNames} over a row's identity columns. */
+export function compileEndpointFilter(
+  endpoint: ResolvedNodeEndpoint,
+  idColumn: SqlFragment,
+  kindColumn: SqlFragment,
+): SqlFragment {
+  const idFilter = sql`${idColumn} = ${endpoint.id}`;
+  return endpoint.kind === undefined ?
+      idFilter
+    : sql`${idFilter} AND ${kindColumn} = ${endpoint.kind}`;
+}
+
+/** Whether some `(kind, id)` identity is named by both endpoints. */
+export function endpointsCanOverlap(
+  left: ResolvedNodeEndpoint,
+  right: ResolvedNodeEndpoint,
+): boolean {
+  return (
+    left.id === right.id &&
+    (left.kind === undefined ||
+      right.kind === undefined ||
+      left.kind === right.kind)
+  );
+}
 
 /** Copies only explicitly supplied temporal overrides for option forwarding. */
 export function pickTemporalOptions(

@@ -5,13 +5,14 @@ import {
   DEFAULT_ALGORITHM_MAX_HOPS,
   type InternalTraversalOptions,
   resolveMaxHops,
+  resolveNodeEndpoint,
 } from "./context";
-import type { ShortestPathResult } from "./types";
+import type { NodeIdentifier, ShortestPathResult } from "./types";
 
 export async function executeShortestPath(
   ctx: AlgorithmContext,
-  sourceId: string,
-  targetId: string,
+  from: NodeIdentifier,
+  to: NodeIdentifier,
   options: InternalTraversalOptions,
 ): Promise<ShortestPathResult | undefined> {
   assertEdgeKinds(ctx, options.edges);
@@ -20,5 +21,11 @@ export async function executeShortestPath(
     DEFAULT_ALGORITHM_MAX_HOPS,
     "maxHops",
   );
-  return findShortestPath(ctx, sourceId, targetId, maxHops, options);
+  return findShortestPath(
+    ctx,
+    resolveNodeEndpoint(ctx, from),
+    resolveNodeEndpoint(ctx, to),
+    maxHops,
+    options,
+  );
 }
