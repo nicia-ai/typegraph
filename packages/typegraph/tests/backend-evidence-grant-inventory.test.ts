@@ -315,6 +315,7 @@ backend/transaction-gate.ts#wrapFunction:recordBundledMemberFunction
 backend/transaction-gate.ts#ownedLazyMember:recordBundledMemberFunction
 query/dialect/fulltext-strategy.ts#<module>:registerBundledFrozenStrategyObject
 query/dialect/fulltext-strategy.ts#<module>:registerBundledFrozenStrategyObject
+query/dialect/vector/doltlite-vec1-strategy.ts#<module>:registerBundledFrozenStrategyObject
 query/dialect/vector/libsql-strategy.ts#<module>:registerBundledFrozenStrategyObject
 query/dialect/vector/pgvector-strategy.ts#createPgvectorStrategyWithPrefixes:registerBundledFrozenStrategyObject
 query/dialect/vector/sqlite-vec-strategy.ts#<module>:registerBundledFrozenStrategyObject
