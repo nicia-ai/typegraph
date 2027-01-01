@@ -1,0 +1,702 @@
+// Worst-Case Optimal Join (WCOJ / Leapfrog Triejoin) cyclic & diamond pattern engine
+// using SIMD128 sorted u32 intersections (intersect_sorted_u32) + bitemporal diff summary.
+
+pub struct TemporalDiffSummary {
+    pub added_nodes_count: u32
+    pub removed_nodes_count: u32
+    pub added_edges_count: u32
+    pub removed_edges_count: u32
+    pub added_node_samples: Vec<u32>
+    pub removed_node_samples: Vec<u32>
+    pub added_edge_samples: Vec<u32>
+    pub removed_edge_samples: Vec<u32>
+}
+
+pub fn csr_temporal_diff_summary_impl(
+    g: SemanticCsr,
+    t1_us: i64,
+    t2_us: i64,
+    node_kind_mask: u64,
+    edge_kind_mask: u64,
+    sample_limit: u32
+) -> TemporalDiffSummary {
+    let n = g.node_count.to_u64()
+    let cap_samples = sample_limit.to_u64()
+    let added_nodes_count: u32 = 0u32
+    let removed_nodes_count: u32 = 0u32
+    let added_edges_count: u32 = 0u32
+    let removed_edges_count: u32 = 0u32
+    let added_node_samples: Vec<u32> = []
+    let removed_node_samples: Vec<u32> = []
+    let added_edge_samples: Vec<u32> = []
+    let removed_edge_samples: Vec<u32> = []
+
+    let vis1 = Vec.filled<u8>(n, 0u8)
+    let vis2 = Vec.filled<u8>(n, 0u8)
+    for u_idx in 0u64..n {
+        let u = u_idx.to_u32()
+        if !kind_matches_mask(g.node_kinds[u_idx], node_kind_mask) {
+            continue
+        }
+        let a1 = is_node_visible_at(g, u, true, t1_us)
+        let a2 = is_node_visible_at(g, u, true, t2_us)
+        if a1 {
+            vis1[u_idx] = 1u8
+        }
+        if a2 {
+            vis2[u_idx] = 1u8
+        }
+        if !a1 && a2 {
+            added_nodes_count += 1u32
+            if added_node_samples.len() < cap_samples {
+                added_node_samples.push(u)
+            }
+        } else if a1 && !a2 {
+            removed_nodes_count += 1u32
+            if removed_node_samples.len() < cap_samples {
+                removed_node_samples.push(u)
+            }
+        }
+    }
+
+    for u_idx in 0u64..n {
+        let u_v1 = vis1[u_idx] != 0u8
+        let u_v2 = vis2[u_idx] != 0u8
+        if !u_v1 && !u_v2 {
+            continue
+        }
+        let fs = g.fwd_offsets[u_idx].to_u64()
+        let fe = g.fwd_offsets[u_idx + 1u64].to_u64()
+        for p in fs..fe {
+            if !kind_matches_mask(g.fwd_kinds[p], edge_kind_mask) {
+                continue
+            }
+            let eid = g.fwd_edge_ids[p]
+            let v_idx = g.fwd_targets[p].to_u64()
+            let e1 = u_v1 && vis1[v_idx] != 0u8 && is_edge_visible_at(g, eid, true, t1_us)
+            let e2 = u_v2 && vis2[v_idx] != 0u8 && is_edge_visible_at(g, eid, true, t2_us)
+            if !e1 && e2 {
+                added_edges_count += 1u32
+                if added_edge_samples.len() < cap_samples {
+                    added_edge_samples.push(eid)
+                }
+            } else if e1 && !e2 {
+                removed_edges_count += 1u32
+                if removed_edge_samples.len() < cap_samples {
+                    removed_edge_samples.push(eid)
+                }
+            }
+        }
+        let df_len = g.delta_fwd[u_idx].len()
+        for di in 0u64..df_len {
+            let de = g.delta_fwd[u_idx][di]
+            if !kind_matches_mask(de.kind, edge_kind_mask) {
+                continue
+            }
+            let v_idx = de.target.to_u64()
+            let e1 = u_v1 && vis1[v_idx] != 0u8 && is_edge_visible_at(g, de.edge_id, true, t1_us)
+            let e2 = u_v2 && vis2[v_idx] != 0u8 && is_edge_visible_at(g, de.edge_id, true, t2_us)
+            if !e1 && e2 {
+                added_edges_count += 1u32
+                if added_edge_samples.len() < cap_samples {
+                    added_edge_samples.push(de.edge_id)
+                }
+            } else if e1 && !e2 {
+                removed_edges_count += 1u32
+                if removed_edge_samples.len() < cap_samples {
+                    removed_edge_samples.push(de.edge_id)
+                }
+            }
+        }
+    }
+
+    TemporalDiffSummary {
+        added_nodes_count: added_nodes_count,
+        removed_nodes_count: removed_nodes_count,
+        added_edges_count: added_edges_count,
+        removed_edges_count: removed_edges_count,
+        added_node_samples: added_node_samples,
+        removed_node_samples: removed_node_samples,
+        added_edge_samples: added_edge_samples,
+        removed_edge_samples: removed_edge_samples,
+    }
+}
+
+priv struct WcojVarSpec {
+    pub node_kind_mask: u64
+    pub distinct_from_mask: u32
+    pub has_pinned: bool
+    pub pinned_ids: Vec<u32>
+}
+
+@derive(Copy)
+priv struct WcojEdgeConstraint {
+    pub src_var: u32
+    pub dst_var: u32
+    pub fwd_mask: u64
+    pub inv_mask: u64
+}
+
+priv struct CountedNeighbors {
+    pub targets: Vec<u32>
+    pub counts: Vec<u32>
+}
+
+// Collects sorted unique visible targets reachable in 1 hop from `u` along (fwd_mask, inv_mask)
+// together with exact parallel-edge multiplicities (honoring half-open temporal visibility
+// and TypeGraph's inverseOf self-loop duplicate guard).
+priv fn collect_counted_neighbors(
+    g: SemanticCsr,
+    u: u32,
+    fwd_mask: u64,
+    inv_mask: u64,
+    target_kind_mask: u64,
+    has_as_of: bool,
+    as_of_us: i64,
+    resolve_identity: bool
+) -> CountedNeighbors {
+    let raw: Vec<u32> = []
+    let overlap_mask = fwd_mask & inv_mask
+    let member = if resolve_identity {
+        let c = canonical_of(g, u, true)
+        if c < g.node_count { g.class_head[c.to_u64()] } else { INVALID_U32 }
+    } else {
+        u
+    }
+    while member != INVALID_U32 {
+        let m_idx = member.to_u64()
+        if is_node_visible_at(g, member, has_as_of, as_of_us) {
+            if fwd_mask != 0u64 {
+                let fs = g.fwd_offsets[m_idx].to_u64()
+                let fe = g.fwd_offsets[m_idx + 1u64].to_u64()
+                for p in fs..fe {
+                    if !kind_matches_mask(g.fwd_kinds[p], fwd_mask) {
+                        continue
+                    }
+                    if !is_edge_visible_at(g, g.fwd_edge_ids[p], has_as_of, as_of_us) {
+                        continue
+                    }
+                    let t = g.fwd_targets[p]
+                    if is_node_visible_at(g, t, has_as_of, as_of_us) && kind_matches_mask(g.node_kinds[t.to_u64()], target_kind_mask) {
+                        raw.push(t)
+                    }
+                }
+                let df_len = g.delta_fwd[m_idx].len()
+                for di in 0u64..df_len {
+                    let de = g.delta_fwd[m_idx][di]
+                    if !kind_matches_mask(de.kind, fwd_mask) {
+                        continue
+                    }
+                    if !is_edge_visible_at(g, de.edge_id, has_as_of, as_of_us) {
+                        continue
+                    }
+                    let t = de.target
+                    if is_node_visible_at(g, t, has_as_of, as_of_us) && kind_matches_mask(g.node_kinds[t.to_u64()], target_kind_mask) {
+                        raw.push(t)
+                    }
+                }
+            }
+            if inv_mask != 0u64 {
+                let rs = g.rev_offsets[m_idx].to_u64()
+                let re = g.rev_offsets[m_idx + 1u64].to_u64()
+                for p in rs..re {
+                    let ek = g.rev_kinds[p]
+                    if !kind_matches_mask(ek, inv_mask) {
+                        continue
+                    }
+                    if !is_edge_visible_at(g, g.rev_edge_ids[p], has_as_of, as_of_us) {
+                        continue
+                    }
+                    let t = g.rev_targets[p]
+                    if t == member && kind_matches_mask(ek, overlap_mask) {
+                        continue
+                    }
+                    if is_node_visible_at(g, t, has_as_of, as_of_us) && kind_matches_mask(g.node_kinds[t.to_u64()], target_kind_mask) {
+                        raw.push(t)
+                    }
+                }
+                let dr_len = g.delta_rev[m_idx].len()
+                for di in 0u64..dr_len {
+                    let de = g.delta_rev[m_idx][di]
+                    if !kind_matches_mask(de.kind, inv_mask) {
+                        continue
+                    }
+                    if !is_edge_visible_at(g, de.edge_id, has_as_of, as_of_us) {
+                        continue
+                    }
+                    let t = de.target
+                    if t == member && kind_matches_mask(de.kind, overlap_mask) {
+                        continue
+                    }
+                    if is_node_visible_at(g, t, has_as_of, as_of_us) && kind_matches_mask(g.node_kinds[t.to_u64()], target_kind_mask) {
+                        raw.push(t)
+                    }
+                }
+            }
+        }
+        if !resolve_identity {
+            break
+        }
+        member = g.class_next[m_idx]
+    }
+
+    if raw.len() == 0u64 {
+        return CountedNeighbors { targets: [], counts: [] }
+    }
+    raw.sort()
+    let targets: Vec<u32> = Vec.with_capacity<u32>(raw.len())
+    let counts: Vec<u32> = Vec.with_capacity<u32>(raw.len())
+    let cur = raw[0u64]
+    let cnt: u32 = 1u32
+    for i in 1u64..raw.len() {
+        let v = raw[i]
+        if v == cur {
+            cnt += 1u32
+        } else {
+            targets.push(cur)
+            counts.push(cnt)
+            cur = v
+            cnt = 1u32
+        }
+    }
+    targets.push(cur)
+    counts.push(cnt)
+    CountedNeighbors { targets: targets, counts: counts }
+}
+
+priv fn count_self_loops_at(
+    g: SemanticCsr,
+    u: u32,
+    fwd_mask: u64,
+    inv_mask: u64,
+    has_as_of: bool,
+    as_of_us: i64,
+    resolve_identity: bool
+) -> u32 {
+    let total: u32 = 0u32
+    let overlap_mask = fwd_mask & inv_mask
+    let member = if resolve_identity {
+        let c = canonical_of(g, u, true)
+        if c < g.node_count { g.class_head[c.to_u64()] } else { INVALID_U32 }
+    } else {
+        u
+    }
+    while member != INVALID_U32 {
+        let m_idx = member.to_u64()
+        if is_node_visible_at(g, member, has_as_of, as_of_us) {
+            if fwd_mask != 0u64 {
+                let fs = g.fwd_offsets[m_idx].to_u64()
+                let fe = g.fwd_offsets[m_idx + 1u64].to_u64()
+                for p in fs..fe {
+                    if g.fwd_targets[p] == u && kind_matches_mask(g.fwd_kinds[p], fwd_mask) && is_edge_visible_at(g, g.fwd_edge_ids[p], has_as_of, as_of_us) {
+                        total += 1u32
+                    }
+                }
+                let df_len = g.delta_fwd[m_idx].len()
+                for di in 0u64..df_len {
+                    let de = g.delta_fwd[m_idx][di]
+                    if de.target == u && kind_matches_mask(de.kind, fwd_mask) && is_edge_visible_at(g, de.edge_id, has_as_of, as_of_us) {
+                        total += 1u32
+                    }
+                }
+            }
+            if inv_mask != 0u64 {
+                let rs = g.rev_offsets[m_idx].to_u64()
+                let re = g.rev_offsets[m_idx + 1u64].to_u64()
+                for p in rs..re {
+                    let ek = g.rev_kinds[p]
+                    if g.rev_targets[p] == u && !(u == member && kind_matches_mask(ek, overlap_mask)) && kind_matches_mask(ek, inv_mask) && is_edge_visible_at(g, g.rev_edge_ids[p], has_as_of, as_of_us) {
+                        total += 1u32
+                    }
+                }
+                let dr_len = g.delta_rev[m_idx].len()
+                for di in 0u64..dr_len {
+                    let de = g.delta_rev[m_idx][di]
+                    if de.target == u && !(u == member && kind_matches_mask(de.kind, overlap_mask)) && kind_matches_mask(de.kind, inv_mask) && is_edge_visible_at(g, de.edge_id, has_as_of, as_of_us) {
+                        total += 1u32
+                    }
+                }
+            }
+        }
+        if !resolve_identity {
+            break
+        }
+        member = g.class_next[m_idx]
+    }
+    total
+}
+
+priv fn lookup_sorted_count(targets: [u32], counts: [u32], target: u32) -> u32 {
+    let lo: u64 = 0u64
+    let hi = targets.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let v = targets[mid]
+        if v == target {
+            return counts[mid]
+        } else if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    0u32
+}
+
+priv fn has_any_incident_edge(
+    g: SemanticCsr,
+    u: u32,
+    fwd_mask: u64,
+    inv_mask: u64,
+    has_as_of: bool,
+    as_of_us: i64,
+    resolve_identity: bool
+) -> bool {
+    let member = if resolve_identity {
+        let c = canonical_of(g, u, true)
+        if c < g.node_count { g.class_head[c.to_u64()] } else { INVALID_U32 }
+    } else {
+        u
+    }
+    while member != INVALID_U32 {
+        let m_idx = member.to_u64()
+        if is_node_visible_at(g, member, has_as_of, as_of_us) {
+            if fwd_mask != 0u64 {
+                let fs = g.fwd_offsets[m_idx].to_u64()
+                let fe = g.fwd_offsets[m_idx + 1u64].to_u64()
+                for p in fs..fe {
+                    if kind_matches_mask(g.fwd_kinds[p], fwd_mask) && is_edge_visible_at(g, g.fwd_edge_ids[p], has_as_of, as_of_us) {
+                        return true
+                    }
+                }
+                let df_len = g.delta_fwd[m_idx].len()
+                for di in 0u64..df_len {
+                    let de = g.delta_fwd[m_idx][di]
+                    if kind_matches_mask(de.kind, fwd_mask) && is_edge_visible_at(g, de.edge_id, has_as_of, as_of_us) {
+                        return true
+                    }
+                }
+            }
+            if inv_mask != 0u64 {
+                let rs = g.rev_offsets[m_idx].to_u64()
+                let re = g.rev_offsets[m_idx + 1u64].to_u64()
+                for p in rs..re {
+                    if kind_matches_mask(g.rev_kinds[p], inv_mask) && is_edge_visible_at(g, g.rev_edge_ids[p], has_as_of, as_of_us) {
+                        return true
+                    }
+                }
+                let dr_len = g.delta_rev[m_idx].len()
+                for di in 0u64..dr_len {
+                    let de = g.delta_rev[m_idx][di]
+                    if kind_matches_mask(de.kind, inv_mask) && is_edge_visible_at(g, de.edge_id, has_as_of, as_of_us) {
+                        return true
+                    }
+                }
+            }
+        }
+        if !resolve_identity {
+            break
+        }
+        member = g.class_next[m_idx]
+    }
+    false
+}
+
+priv fn wcoj_recurse(
+    g: SemanticCsr,
+    depth: u64,
+    var_count: u64,
+    vars: [WcojVarSpec],
+    edges: [WcojEdgeConstraint],
+    has_as_of: bool,
+    as_of_us: i64,
+    resolve_identity: bool,
+    max_tuples: u64,
+    running_mult: u64,
+    mut binding: Vec<u32>,
+    mut out_flat: Vec<u32>,
+    mut tuple_count: u64
+) -> Result<(), i32> {
+    if depth == var_count {
+        if tuple_count + running_mult > max_tuples {
+            return .Err(STATUS_FALLBACK)
+        }
+        for _ in 0u64..running_mult {
+            for vi in 0u64..var_count {
+                out_flat.push(binding[vi])
+            }
+        }
+        tuple_count += running_mult
+        return .Ok(())
+    }
+
+    let v_u32 = depth.to_u32()
+    let spec = vars[depth]
+
+    // Gather all edge constraints connecting an already-bound variable u < depth to `depth`,
+    // plus any self-loop constraints (depth, depth).
+    let back_lists: Vec<CountedNeighbors> = []
+    let self_loops: Vec<WcojEdgeConstraint> = []
+    let forward_fwd_mask: u64 = 0u64
+    let forward_inv_mask: u64 = 0u64
+
+    for ei in 0u64..edges.len() {
+        let ec = edges[ei]
+        if ec.src_var == v_u32 && ec.dst_var == v_u32 {
+            self_loops.push(ec)
+        } else if ec.src_var < v_u32 && ec.dst_var == v_u32 {
+            let bound_u = binding[ec.src_var.to_u64()]
+            let cn = collect_counted_neighbors(
+                g, bound_u, ec.fwd_mask, ec.inv_mask, spec.node_kind_mask,
+                has_as_of, as_of_us, resolve_identity
+            )
+            if cn.targets.len() == 0u64 {
+                return .Ok(())
+            }
+            back_lists.push(move cn)
+        } else if ec.dst_var < v_u32 && ec.src_var == v_u32 {
+            // Reversed orientation: bound variable is dst_var, candidate is src_var
+            let bound_u = binding[ec.dst_var.to_u64()]
+            let cn = collect_counted_neighbors(
+                g, bound_u, ec.inv_mask, ec.fwd_mask, spec.node_kind_mask,
+                has_as_of, as_of_us, resolve_identity
+            )
+            if cn.targets.len() == 0u64 {
+                return .Ok(())
+            }
+            back_lists.push(move cn)
+        } else if ec.src_var == v_u32 && ec.dst_var > v_u32 {
+            forward_fwd_mask = forward_fwd_mask | ec.fwd_mask
+            forward_inv_mask = forward_inv_mask | ec.inv_mask
+        } else if ec.dst_var == v_u32 && ec.src_var > v_u32 {
+            forward_fwd_mask = forward_fwd_mask | ec.inv_mask
+            forward_inv_mask = forward_inv_mask | ec.fwd_mask
+        }
+    }
+
+    // Build candidate sorted list via SIMD128 leapfrog intersection (smallest list first!)
+    let candidates: Vec<u32> = if spec.has_pinned {
+        let pinned_live: Vec<u32> = []
+        for pi in 0u64..spec.pinned_ids.len() {
+            let cand = spec.pinned_ids[pi]
+            if is_node_visible_at(g, cand, has_as_of, as_of_us) && kind_matches_mask(g.node_kinds[cand.to_u64()], spec.node_kind_mask) {
+                pinned_live.push(cand)
+            }
+        }
+        let sorted_pinned = sort_and_dedup_u32(move pinned_live)
+        let acc = sorted_pinned
+        for bi in 0u64..back_lists.len() {
+            acc = intersect_sorted_u32(acc.view_of(), back_lists[bi].targets.view_of())
+            if acc.len() == 0u64 {
+                return .Ok(())
+            }
+        }
+        acc
+    } else if back_lists.len() > 0u64 {
+        // Order back_lists by ascending cardinality so intersect_sorted_u32 gallops smallest -> largest!
+        let order: Vec<u64> = Vec.with_capacity<u64>(back_lists.len())
+        for bi in 0u64..back_lists.len() {
+            order.push(bi)
+        }
+        order.sort_by { a, b =>
+            let la = back_lists[a].targets.len()
+            let lb = back_lists[b].targets.len()
+            if la < lb { Ordering.Less } else if la > lb { Ordering.Greater } else { Ordering.Equal }
+        }
+        let acc = back_lists[order[0u64]].targets.clone()
+        for oi in 1u64..order.len() {
+            acc = intersect_sorted_u32(acc.view_of(), back_lists[order[oi]].targets.view_of())
+            if acc.len() == 0u64 {
+                return .Ok(())
+            }
+        }
+        acc
+    } else {
+        // Root unbound variable: enumerate all visible vertices matching node_kind_mask
+        // and prune immediately if no matching incident edge exists!
+        let n = g.node_count.to_u64()
+        let need_inc = forward_fwd_mask != 0u64 || forward_inv_mask != 0u64
+        let root_cands: Vec<u32> = []
+        for u_idx in 0u64..n {
+            let u = u_idx.to_u32()
+            if !is_node_visible_at(g, u, has_as_of, as_of_us) {
+                continue
+            }
+            if !kind_matches_mask(g.node_kinds[u_idx], spec.node_kind_mask) {
+                continue
+            }
+            if need_inc && !has_any_incident_edge(g, u, forward_fwd_mask, forward_inv_mask, has_as_of, as_of_us, resolve_identity) {
+                continue
+            }
+            root_cands.push(u)
+        }
+        root_cands
+    }
+
+    let has_distinct = spec.distinct_from_mask != 0u32
+    for ci in 0u64..candidates.len() {
+        let cand = candidates[ci]
+        if has_distinct {
+            let conflict = for prev in 0u64..depth {
+                if ((spec.distinct_from_mask >> prev.to_u32()) & 1u32) != 0u32 && binding[prev] == cand {
+                    break true
+                }
+            } else {
+                false
+            }
+            if conflict {
+                continue
+            }
+        }
+
+        // Exact SQL JOIN multiplicity across all back_edges and self_loops
+        let local_mult: u64 = running_mult
+        let ok = for bi in 0u64..back_lists.len() {
+            let c = lookup_sorted_count(back_lists[bi].targets.view_of(), back_lists[bi].counts.view_of(), cand)
+            if c == 0u32 {
+                break false
+            }
+            local_mult = local_mult * c.to_u64()
+            if local_mult > max_tuples {
+                return .Err(STATUS_FALLBACK)
+            }
+        } else {
+            true
+        }
+        if !ok {
+            continue
+        }
+        let sl_ok = for si in 0u64..self_loops.len() {
+            let sl = self_loops[si]
+            let sc = count_self_loops_at(g, cand, sl.fwd_mask, sl.inv_mask, has_as_of, as_of_us, resolve_identity)
+            if sc == 0u32 {
+                break false
+            }
+            local_mult = local_mult * sc.to_u64()
+            if local_mult > max_tuples {
+                return .Err(STATUS_FALLBACK)
+            }
+        } else {
+            true
+        }
+        if !sl_ok {
+            continue
+        }
+
+        binding[depth] = cand
+        let rec_res = wcoj_recurse(
+            g, depth + 1u64, var_count, vars, edges, has_as_of, as_of_us, resolve_identity,
+            max_tuples, local_mult, mut binding, mut out_flat, mut tuple_count
+        )
+        if rec_res is .Err(code) {
+            return .Err(code)
+        }
+    }
+
+    .Ok(())
+}
+
+pub struct WcojMatchOut {
+    pub var_count: u32
+    pub tuple_count: u32
+    pub flat_nodes: Vec<u32>
+}
+
+// Binary request spec_bytes:
+// Header (20 bytes):
+//   var_count: u32 (0), has_as_of: u8 (4), resolve_identity: u8 (5), pad: u16 (6),
+//   as_of_us: i64 (8), max_tuples: u32 (16)
+// Per variable (var_count entries):
+//   node_kind_mask: u64 (0), distinct_from_mask: u32 (8), has_pinned: u8 (12), pad: 3B (13),
+//   pinned_count: u32 (16), pinned_ids: [u32; pinned_count]
+// Edge section:
+//   edge_count: u32, followed by edge_count * 20 bytes:
+//   src_var: u8 (0), dst_var: u8 (1), pad: u16 (2), fwd_mask: u64 (4), inv_mask: u64 (12)
+pub fn csr_wcoj_match_impl(g: SemanticCsr, spec_bytes: [u8]) -> Result<WcojMatchOut, i32> {
+    if spec_bytes.len() < 20u64 {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    let .Some(var_count_u32) = read_u32_le(spec_bytes, 0u64) else { return .Err(STATUS_INVALID_ARG) }
+    if var_count_u32 < 2u32 || var_count_u32 > 8u32 {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    let has_as_of = spec_bytes[4u64] != 0u8
+    let resolve_identity = spec_bytes[5u64] != 0u8
+    let .Some(as_of_us) = read_i64_le(spec_bytes, 8u64) else { return .Err(STATUS_INVALID_ARG) }
+    let .Some(max_tuples_raw) = read_u32_le(spec_bytes, 16u64) else { return .Err(STATUS_INVALID_ARG) }
+    let max_tuples = if max_tuples_raw > 0u32 { max_tuples_raw.to_u64() } else { 100_000u64 }
+
+    let var_count = var_count_u32.to_u64()
+    let pos: u64 = 20u64
+    let vars: Vec<WcojVarSpec> = Vec.with_capacity<WcojVarSpec>(var_count)
+    for _ in 0u64..var_count {
+        if pos + 20u64 > spec_bytes.len() {
+            return .Err(STATUS_INVALID_ARG)
+        }
+        let .Some(nk_mask) = read_u64_le(spec_bytes, pos) else { return .Err(STATUS_INVALID_ARG) }
+        let .Some(dist_mask) = read_u32_le(spec_bytes, pos + 8u64) else { return .Err(STATUS_INVALID_ARG) }
+        let has_pinned = spec_bytes[pos + 12u64] != 0u8
+        let .Some(pinned_cnt_u32) = read_u32_le(spec_bytes, pos + 16u64) else { return .Err(STATUS_INVALID_ARG) }
+        pos += 20u64
+        let pinned_cnt = pinned_cnt_u32.to_u64()
+        if pos + pinned_cnt * 4u64 > spec_bytes.len() {
+            return .Err(STATUS_INVALID_ARG)
+        }
+        let pinned: Vec<u32> = Vec.with_capacity<u32>(pinned_cnt)
+        for _ in 0u64..pinned_cnt {
+            let .Some(pid) = read_u32_le(spec_bytes, pos) else { return .Err(STATUS_INVALID_ARG) }
+            pinned.push(pid)
+            pos += 4u64
+        }
+        vars.push(WcojVarSpec {
+            node_kind_mask: nk_mask,
+            distinct_from_mask: dist_mask,
+            has_pinned: has_pinned,
+            pinned_ids: pinned,
+        })
+    }
+
+    if pos + 4u64 > spec_bytes.len() {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    let .Some(edge_cnt_u32) = read_u32_le(spec_bytes, pos) else { return .Err(STATUS_INVALID_ARG) }
+    pos += 4u64
+    let edge_cnt = edge_cnt_u32.to_u64()
+    if pos + edge_cnt * 20u64 != spec_bytes.len() {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    let edges: Vec<WcojEdgeConstraint> = Vec.with_capacity<WcojEdgeConstraint>(edge_cnt)
+    for _ in 0u64..edge_cnt {
+        let src_v = spec_bytes[pos].to_u32()
+        let dst_v = spec_bytes[pos + 1u64].to_u32()
+        if src_v >= var_count_u32 || dst_v >= var_count_u32 {
+            return .Err(STATUS_INVALID_ARG)
+        }
+        let .Some(fwd_mask) = read_u64_le(spec_bytes, pos + 4u64) else { return .Err(STATUS_INVALID_ARG) }
+        let .Some(inv_mask) = read_u64_le(spec_bytes, pos + 12u64) else { return .Err(STATUS_INVALID_ARG) }
+        pos += 20u64
+        edges.push(WcojEdgeConstraint {
+            src_var: src_v,
+            dst_var: dst_v,
+            fwd_mask: fwd_mask,
+            inv_mask: inv_mask,
+        })
+    }
+
+    let binding = Vec.filled<u32>(var_count, INVALID_U32)
+    let out_flat: Vec<u32> = []
+    let tuple_count: u64 = 0u64
+    let res = wcoj_recurse(
+        g, 0u64, var_count, vars.view_of(), edges.view_of(),
+        has_as_of, as_of_us, resolve_identity, max_tuples, 1u64,
+        mut binding, mut out_flat, mut tuple_count
+    )
+    if res is .Err(code) {
+        return .Err(code)
+    }
+    .Ok(WcojMatchOut {
+        var_count: var_count_u32,
+        tuple_count: tuple_count.to_u32(),
+        flat_nodes: out_flat,
+    })
+}

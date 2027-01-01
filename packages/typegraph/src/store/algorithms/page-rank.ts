@@ -25,9 +25,15 @@ import {
   type IterativeGraphRunContext,
   type NodeIdentityKey,
   nodeIdentityKey,
+  type OrientedEdgeChunk,
+  orientedEdgeChunksFor,
   runIterativeGraphOperation,
   seedWorkingTableFromNodes,
 } from "./iterative-graph-operation";
+import {
+  assertSemanticOptionsSupported,
+  pickSemanticOptions,
+} from "./semantic";
 import type {
   InternalPageRankOptions,
   InternalPersonalizedPageRankOptions,
@@ -105,6 +111,7 @@ function executePageRankOperation<G extends GraphDef>(
 ): Promise<readonly PageRankScore[]> {
   const algorithm: PageRankAlgorithm =
     seeds === undefined ? "pageRank" : "personalizedPageRank";
+  assertSemanticOptionsSupported(ctx, options, algorithm);
   assertEdgeKinds(ctx, options.edges);
   assertNodeKindScope(ctx, options.nodeKinds);
   assertGraphAnalyticsSupported(ctx, algorithm);
@@ -113,6 +120,7 @@ function executePageRankOperation<G extends GraphDef>(
     edges: options.edges,
     direction: options.direction ?? "out",
     ...pickTemporalOptions(options),
+    ...pickSemanticOptions(options),
     ...(options.workingMemory === undefined ?
       {}
     : { workingMemory: options.workingMemory }),
@@ -336,8 +344,11 @@ async function initializeWorkingTable(
     await initializePersonalization(context, seeds);
   }
 
-  for (const edgeKinds of operation.edgeKindChunks) {
-    await accumulateOutWeights(context, edgeKinds);
+  for (const edgeChunk of orientedEdgeChunksFor(
+    operation,
+    operation.direction,
+  )) {
+    await accumulateOutWeights(context, edgeChunk);
   }
   return {
     activeScoreColumn: "score",
@@ -346,10 +357,59 @@ async function initializeWorkingTable(
   };
 }
 
-async function initializePersonalization(
+async function resolveCanonicalSeeds(
   context: IterativeGraphRunContext,
   seeds: readonly NormalizedSeed[],
+): Promise<readonly NormalizedSeed[]> {
+  if (!context.operation.resolveIdentity) return seeds;
+  const resolvedMap = new Map<NodeIdentityKey, NormalizedSeed>();
+  for (const seed of seeds) {
+    const rows = await context.backend.execute<
+      Readonly<{ class_id: string; class_kind: string }>
+    >(
+      asCompiledReadRowsSql(sql`
+        SELECT
+          COALESCE(c.class_id, n.id) AS class_id,
+          COALESCE(c.class_kind, n.kind) AS class_kind
+        FROM ${context.operation.schema.nodesTable} n
+        LEFT JOIN ${context.operation.schema.identityClosureTable} c
+          ON c.graph_id = ${context.graphId}
+          AND c.member_kind = n.kind
+          AND c.member_id = n.id
+        WHERE n.graph_id = ${context.graphId}
+          AND n.id = ${seed.id}
+          AND n.kind = ${seed.kind}
+          AND ${context.operation.nodeTemporalFilter}
+        LIMIT 1
+      `),
+    );
+    const canonical = rows[0];
+    if (canonical === undefined) {
+      throw missingSeedError([seed]);
+    }
+    const resolved: NormalizedSeed = {
+      id: canonical.class_id,
+      kind: canonical.class_kind,
+      weight: seed.weight,
+    };
+    const key = nodeIdentityKey(resolved);
+    const existing = resolvedMap.get(key);
+    resolvedMap.set(key, {
+      id: resolved.id,
+      kind: resolved.kind,
+      weight: (existing?.weight ?? 0) + resolved.weight,
+    });
+  }
+  return [...resolvedMap.values()].toSorted((left, right) =>
+    compareNodeIdentity(left, right),
+  );
+}
+
+async function initializePersonalization(
+  context: IterativeGraphRunContext,
+  rawSeeds: readonly NormalizedSeed[],
 ): Promise<void> {
+  const seeds = await resolveCanonicalSeeds(context, rawSeeds);
   const parameterLimit =
     context.operation.backend.capabilities.maxBindParameters ??
     DEFAULT_MAX_BIND_PARAMETERS;
@@ -415,7 +475,7 @@ function missingSeedError(
 
 async function accumulateOutWeights(
   context: IterativeGraphRunContext,
-  edgeKinds: readonly string[],
+  edgeChunk: OrientedEdgeChunk,
 ): Promise<void> {
   const { operation, workingTable, graphId, runId } = context;
   const expansion = compileWorkingTableEdgeExpansion(
@@ -423,7 +483,7 @@ async function accumulateOutWeights(
     workingTable,
     sql`w.graph_id = ${graphId} AND w.run_id = ${runId}`,
     operation.direction,
-    edgeKinds,
+    edgeChunk,
   );
   const transitionWeight = compileTransitionWeight(operation);
 
@@ -518,10 +578,13 @@ async function runPowerIterationRound(
     dampingFactor,
   );
 
-  for (const edgeKinds of context.operation.edgeKindChunks) {
+  for (const edgeChunk of orientedEdgeChunksFor(
+    context.operation,
+    context.operation.direction,
+  )) {
     await accumulateContributions(
       context,
-      edgeKinds,
+      edgeChunk,
       dampingFactor,
       sourceScoreColumn,
       targetScoreColumn,
@@ -565,7 +628,7 @@ async function resetTargetScores(
 
 async function accumulateContributions(
   context: IterativeGraphRunContext,
-  edgeKinds: readonly string[],
+  edgeChunk: OrientedEdgeChunk,
   dampingFactor: number,
   sourceScoreColumn: ScoreColumn,
   targetScoreColumn: ScoreColumn,
@@ -578,7 +641,7 @@ async function accumulateContributions(
     workingTable,
     sql`w.graph_id = ${graphId} AND w.run_id = ${runId}`,
     operation.direction,
-    edgeKinds,
+    edgeChunk,
     sql`w.${sourceScore} AS source_score, w.out_weight AS source_out_weight`,
   );
   const transitionWeight = compileTransitionWeight(operation);

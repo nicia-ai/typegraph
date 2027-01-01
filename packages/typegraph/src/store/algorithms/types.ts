@@ -54,6 +54,27 @@ export type InternalTemporalAlgorithmOptions = Omit<
   Readonly<{ recordedAsOf?: RecordedInstant }>;
 
 /**
+ * Semantic ontology and identity resolution options shared across graph
+ * algorithms.
+ */
+export type SemanticAlgorithmOptions = Readonly<{
+  /**
+   * When `true`, expands `nodeKinds` through `subClassOf` / `equivalentTo`
+   * hierarchies and expands `edges` through `implies` and `inverseOf`
+   * ontology relations (traversing inverse edge kinds in the opposite physical
+   * direction).
+   */
+  expandOntology?: boolean | undefined;
+  /**
+   * When `true`, collapses `sameAs`-equivalent entities through
+   * `identityClosure` onto their canonical `(class_kind, class_id)` vertex.
+   * Supported strictly in `"current"` valid-time mode without `asOf` or
+   * `recordedAsOf`; refused with `ConfigurationError` otherwise.
+   */
+  resolveIdentity?: boolean | undefined;
+}>;
+
+/**
  * Opt-in, transaction-scoped override of the session's working memory for
  * iterative graph rounds.
  *
@@ -87,6 +108,7 @@ export type IterativeMemoryOptions = Readonly<{
  */
 export type BaseTraversalOptions<G extends GraphDef> =
   TemporalAlgorithmOptions &
+    SemanticAlgorithmOptions &
     IterativeMemoryOptions &
     Readonly<{
       /** Edge kinds to follow. At least one kind is required. */
@@ -288,6 +310,7 @@ export type InternalReachableOptions<G extends GraphDef> =
  * The source is always excluded.
  */
 export type NeighborsOptions<G extends GraphDef> = TemporalAlgorithmOptions &
+  SemanticAlgorithmOptions &
   IterativeMemoryOptions &
   Readonly<{
     /** Edge kinds to follow. At least one kind is required. */
@@ -312,6 +335,7 @@ export type InternalNeighborsOptions<G extends GraphDef> =
  * self-loop (from === to) is counted once, not twice.
  */
 export type DegreeOptions<G extends GraphDef> = TemporalAlgorithmOptions &
+  SemanticAlgorithmOptions &
   Readonly<{
     /**
      * Edge kinds to count. If omitted, counts across all edge kinds in the
@@ -336,6 +360,7 @@ export type InternalDegreeOptions<G extends GraphDef> =
  */
 export type WeaklyConnectedComponentsOptions<G extends GraphDef> =
   TemporalAlgorithmOptions &
+    SemanticAlgorithmOptions &
     IterativeMemoryOptions &
     Readonly<{
       /** Edge kinds whose undirected projection defines connectivity. */
@@ -374,6 +399,7 @@ export type WeaklyConnectedComponentMembership = Readonly<{
 /** Options for exact directed strongly connected components. */
 export type StronglyConnectedComponentsOptions<G extends GraphDef> =
   TemporalAlgorithmOptions &
+    SemanticAlgorithmOptions &
     Readonly<{
       /** Edge kinds to follow in their stored direction. At least one is required. */
       edges: readonly EdgeKinds<G>[];
@@ -409,6 +435,7 @@ export type StronglyConnectedComponentMembership = Readonly<{
 
 /** Options for bounded enumeration of elementary directed cycles. */
 export type FindCyclesOptions<G extends GraphDef> = TemporalAlgorithmOptions &
+  SemanticAlgorithmOptions &
   Readonly<{
     /** Edge kinds to follow in their stored direction. At least one is required. */
     edges: readonly EdgeKinds<G>[];
@@ -474,6 +501,7 @@ export type FindCyclesResult = Readonly<{
  */
 export type LabelPropagationOptions<G extends GraphDef> =
   TemporalAlgorithmOptions &
+    SemanticAlgorithmOptions &
     IterativeMemoryOptions &
     Readonly<{
       /** Edge kinds whose undirected projection supplies neighbor votes. */
@@ -514,6 +542,7 @@ export type LabelPropagationMembership = Readonly<{
 
 /** Options shared by global and personalized PageRank. */
 export type PageRankOptions<G extends GraphDef> = TemporalAlgorithmOptions &
+  SemanticAlgorithmOptions &
   IterativeMemoryOptions &
   Readonly<{
     /** Edge kinds defining the transition graph. */

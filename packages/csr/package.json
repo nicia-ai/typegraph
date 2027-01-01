@@ -1,0 +1,47 @@
+{
+  "name": "@nicia-ai/typegraph-csr",
+  "version": "0.0.1-experimental.0",
+  "private": true,
+  "description": "Experimental WebAssembly SIMD128 Semantic CSR graph, vector, and GraphRAG accelerator for TypeGraph.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./wasm": "./wasm/semantic_csr.wasm"
+  },
+  "files": [
+    "dist",
+    "wasm/semantic_csr.wasm",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsup src/index.ts --format esm --dts --clean --external @nicia-ai/typegraph --external node:fs/promises",
+    "build:wasm": "cd blood && blood build --target wasm32-unknown-unknown --emit cdylib -o ../wasm/semantic_csr.wasm",
+    "typecheck": "tsc --noEmit --skipLibCheck",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:do": "vitest run --config vitest.workers.config.ts"
+  },
+  "dependencies": {
+    "@nicia-ai/typegraph": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.22.0",
+    "@electric-sql/pglite": "0.6.4",
+    "@typegraph/eslint-config": "workspace:*",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^24.13.6",
+    "better-sqlite3": "^13.0.3",
+    "drizzle-orm": "^0.45.3",
+    "eslint": "^10.11.0",
+    "fast-check": "^4.10.2",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.11",
+    "zod": "^4.6.7"
+  }
+}

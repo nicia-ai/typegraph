@@ -12,9 +12,19 @@ import {
   resolveReadSchema,
   resolveTemporalFilter,
 } from "./context";
-import type { NodeIdentifier, TraversalDirection } from "./types";
+import {
+  assertSemanticOptionsSupported,
+  resolveOrientedEdgeKinds,
+  resolveSemanticEdgeMembers,
+} from "./semantic";
+import type {
+  NodeIdentifier,
+  SemanticAlgorithmOptions,
+  TraversalDirection,
+} from "./types";
 
 type InternalDegreeOptions = InternalTemporalOptions &
+  SemanticAlgorithmOptions &
   Readonly<{
     edges?: readonly string[];
     direction?: TraversalDirection;
@@ -25,13 +35,44 @@ export async function executeDegree(
   node: NodeIdentifier,
   options: InternalDegreeOptions = {},
 ): Promise<number> {
+  assertSemanticOptionsSupported(ctx, options, "degree");
   const endpoint = resolveNodeEndpoint(ctx, node);
   const direction = options.direction ?? "both";
   assertRegisteredEdgeKinds(ctx.graph, options.edges ?? []);
-  const edgeKinds = options.edges ?? Object.keys(ctx.graph.edges);
+  const requestedEdgeKinds = options.edges ?? Object.keys(ctx.graph.edges);
   // A graph that declares no edge kinds has no edges to count — provably zero
   // without a round trip.
-  if (edgeKinds.length === 0) return 0;
+  if (requestedEdgeKinds.length === 0) return 0;
+
+  const expandOntology = options.expandOntology === true;
+  const resolveIdentity = options.resolveIdentity === true;
+  const members = resolveSemanticEdgeMembers(
+    ctx,
+    requestedEdgeKinds,
+    expandOntology,
+  );
+  const oriented = resolveOrientedEdgeKinds(members, direction);
+  if (oriented.allEdgeKinds.length === 0) return 0;
+
+  if (resolveIdentity) {
+    return executeResolvedIdentityDegree(
+      ctx,
+      endpoint,
+      options,
+      oriented.forwardEdgeKinds,
+      oriented.reverseEdgeKinds,
+    );
+  }
+
+  if (expandOntology) {
+    return executeExpandedOntologyDegree(
+      ctx,
+      endpoint,
+      options,
+      oriented.forwardEdgeKinds,
+      oriented.reverseEdgeKinds,
+    );
+  }
 
   const rows = await ctx.backend.execute<Readonly<{ count: number | string }>>(
     asCompiledReadRowsSql(
@@ -40,6 +81,122 @@ export async function executeDegree(
         compileDegreeQuery(ctx, endpoint, direction, options),
       ),
     ),
+  );
+  return Number(rows[0]?.count ?? 0);
+}
+
+async function executeExpandedOntologyDegree(
+  ctx: AlgorithmContext,
+  endpoint: ResolvedNodeEndpoint,
+  options: InternalDegreeOptions,
+  forwardEdgeKinds: readonly string[],
+  reverseEdgeKinds: readonly string[],
+): Promise<number> {
+  const query = withPinnedReadInstant(() => {
+    const schema = resolveReadSchema(ctx, options);
+    const nodeTemporalFilter = resolveTemporalFilter(ctx, options, "n");
+    const edgeFilter = resolveTemporalFilter(ctx, options, "e");
+    const fromSide = compileCountedSide(
+      ctx,
+      endpoint,
+      FROM_SIDE,
+      schema.nodesTable,
+      nodeTemporalFilter,
+    );
+    const toSide = compileCountedSide(
+      ctx,
+      endpoint,
+      TO_SIDE,
+      schema.nodesTable,
+      nodeTemporalFilter,
+    );
+    const fromVisible = sql`EXISTS (SELECT 1 FROM ${schema.nodesTable} n WHERE n.graph_id = ${ctx.graphId} AND n.kind = e.from_kind AND n.id = e.from_id AND ${nodeTemporalFilter})`;
+    const toVisible = sql`EXISTS (SELECT 1 FROM ${schema.nodesTable} n WHERE n.graph_id = ${ctx.graphId} AND n.kind = e.to_kind AND n.id = e.to_id AND ${nodeTemporalFilter})`;
+    const branches: SqlFragment[] = [];
+    if (forwardEdgeKinds.length > 0) {
+      branches.push(
+        sql`(${fromSide} AND ${toVisible} AND ${compileKindFilter(sql.raw("e.kind"), forwardEdgeKinds)})`,
+      );
+    }
+    if (reverseEdgeKinds.length > 0) {
+      branches.push(
+        sql`(${toSide} AND ${fromVisible} AND ${compileKindFilter(sql.raw("e.kind"), reverseEdgeKinds)})`,
+      );
+    }
+    const countExpr =
+      branches.length > 1 ? sql`COUNT(DISTINCT e.id)` : sql`COUNT(*)`;
+    return sql`
+      SELECT ${countExpr} AS count
+      FROM ${schema.edgesTable} e
+      WHERE e.graph_id = ${ctx.graphId}
+        AND ${edgeFilter}
+        AND (${sql.join(branches, sql` OR `)})
+    `;
+  });
+  const rows = await ctx.backend.execute<Readonly<{ count: number | string }>>(
+    asCompiledReadRowsSql(query),
+  );
+  return Number(rows[0]?.count ?? 0);
+}
+
+async function executeResolvedIdentityDegree(
+  ctx: AlgorithmContext,
+  endpoint: ResolvedNodeEndpoint,
+  options: InternalDegreeOptions,
+  forwardEdgeKinds: readonly string[],
+  reverseEdgeKinds: readonly string[],
+): Promise<number> {
+  const query = withPinnedReadInstant(() => {
+    const schema = resolveReadSchema(ctx, options);
+    const nodeFilter = resolveTemporalFilter(ctx, options, "n");
+    const edgeFilter = resolveTemporalFilter(ctx, options, "e");
+    const fromVisible = sql`EXISTS (SELECT 1 FROM ${schema.nodesTable} n WHERE n.graph_id = ${ctx.graphId} AND n.kind = e.from_kind AND n.id = e.from_id AND ${nodeFilter})`;
+    const toVisible = sql`EXISTS (SELECT 1 FROM ${schema.nodesTable} n WHERE n.graph_id = ${ctx.graphId} AND n.kind = e.to_kind AND n.id = e.to_id AND ${nodeFilter})`;
+    const branches: SqlFragment[] = [];
+    if (forwardEdgeKinds.length > 0) {
+      branches.push(
+        sql`(COALESCE(c_from.class_kind, e.from_kind) = target_class.class_kind AND COALESCE(c_from.class_id, e.from_id) = target_class.class_id AND ${compileKindFilter(sql.raw("e.kind"), forwardEdgeKinds)})`,
+      );
+    }
+    if (reverseEdgeKinds.length > 0) {
+      branches.push(
+        sql`(COALESCE(c_to.class_kind, e.to_kind) = target_class.class_kind AND COALESCE(c_to.class_id, e.to_id) = target_class.class_id AND ${compileKindFilter(sql.raw("e.kind"), reverseEdgeKinds)})`,
+      );
+    }
+    return sql`
+      WITH target_class AS (
+        SELECT DISTINCT
+          COALESCE(c.class_kind, n.kind) AS class_kind,
+          COALESCE(c.class_id, n.id) AS class_id
+        FROM ${schema.nodesTable} n
+        LEFT JOIN ${schema.identityClosureTable} c
+          ON c.graph_id = ${ctx.graphId}
+          AND c.member_kind = n.kind
+          AND c.member_id = n.id
+        WHERE n.graph_id = ${ctx.graphId}
+          AND ${compileEndpointFilter(endpoint, sql`n.id`, sql`n.kind`)}
+          AND ${nodeFilter}
+      )
+      SELECT COUNT(DISTINCT e.id) AS count
+      FROM ${schema.edgesTable} e
+      JOIN target_class ON TRUE
+      LEFT JOIN ${schema.identityClosureTable} c_from
+        ON c_from.graph_id = ${ctx.graphId}
+        AND c_from.member_kind = e.from_kind
+        AND c_from.member_id = e.from_id
+      LEFT JOIN ${schema.identityClosureTable} c_to
+        ON c_to.graph_id = ${ctx.graphId}
+        AND c_to.member_kind = e.to_kind
+        AND c_to.member_id = e.to_id
+      WHERE e.graph_id = ${ctx.graphId}
+        AND ${edgeFilter}
+        AND ${fromVisible}
+        AND ${toVisible}
+        AND (${sql.join(branches, sql` OR `)})
+    `;
+  });
+  const rows = await ctx.backend.execute<Readonly<{ count: number | string }>>(
+    asCompiledReadRowsSql(query),
   );
   return Number(rows[0]?.count ?? 0);
 }

@@ -59,6 +59,11 @@ const config: KnipConfig = {
       // peer dep stays optional; knip's static scan doesn't see it.
       ignoreDependencies: ["sqlite-vec"],
     },
+    "packages/csr": {
+      entry: ["tests/do-sqlite/worker.ts"],
+      project: ["src/**/*.ts", "tests/**/*.ts"],
+      ignoreBinaries: ["blood"],
+    },
   },
 };
 

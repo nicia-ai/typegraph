@@ -1,0 +1,866 @@
+// Graph traversal algorithms in Blood:
+// 1. csr_degree_impl (exact incident edge count respecting self-loops, masks, and identity)
+// 2. csr_bfs_reachable_impl (depths + deterministic (depth, vertex_rank) ordering)
+// 3. csr_shortest_path_impl (bidirectional BFS matching TypeGraph's exact (id, kind) tie-breaks)
+// 4. csr_dijkstra_shortest_path_impl (binary min-heap non-negative weighted shortest path)
+
+@derive(Copy)
+pub struct ReachableEntry {
+    pub node: u32
+    pub depth: u32
+}
+
+pub fn csr_degree_impl(
+    g: SemanticCsr,
+    sources: [u32],
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: bool
+) -> u64 {
+    if sources.len() == 0u64 || (fwd_mask == 0u64 && inv_mask == 0u64) {
+        return 0u64
+    }
+
+    // Collect deduplicated alive source vertices / canonical classes
+    let active_sources: Vec<u32> = []
+    for i in 0u64..sources.len() {
+        let u = sources[i]
+        if !is_node_alive(g, u) {
+            continue
+        }
+        let rep = canonical_of(g, u, resolve_identity)
+        if rep < g.node_count && !active_sources.contains(rep) {
+            active_sources.push(rep)
+        }
+    }
+    if active_sources.len() == 0u64 {
+        return 0u64
+    }
+
+    let seen_edges: Vec<u32> = []
+    for i in 0u64..active_sources.len() {
+        let src = active_sources[i]
+        let member = if resolve_identity { g.class_head[src.to_u64()] } else { src }
+        while member != INVALID_U32 {
+            // Count only edges where both endpoints are alive (matching TypeGraph #1117).
+            let m_idx = member.to_u64()
+            if is_node_alive(g, member) {
+                if fwd_mask != 0u64 {
+                    let fs = g.fwd_offsets[m_idx].to_u64()
+                    let fe = g.fwd_offsets[m_idx + 1u64].to_u64()
+                    for p in fs..fe {
+                        if !kind_matches_mask(g.fwd_kinds[p], fwd_mask) {
+                            continue
+                        }
+                        let eid = g.fwd_edge_ids[p]
+                        if !is_edge_tombstoned(g, eid) && is_node_alive(g, g.fwd_targets[p]) {
+                            seen_edges.push(eid)
+                        }
+                    }
+                    let df_len = g.delta_fwd[m_idx].len()
+                    for di in 0u64..df_len {
+                        let de = g.delta_fwd[m_idx][di]
+                        if !kind_matches_mask(de.kind, fwd_mask) {
+                            continue
+                        }
+                        if !is_edge_tombstoned(g, de.edge_id) && is_node_alive(g, de.target) {
+                            seen_edges.push(de.edge_id)
+                        }
+                    }
+                }
+                if inv_mask != 0u64 {
+                    let rs = g.rev_offsets[m_idx].to_u64()
+                    let re = g.rev_offsets[m_idx + 1u64].to_u64()
+                    for p in rs..re {
+                        if !kind_matches_mask(g.rev_kinds[p], inv_mask) {
+                            continue
+                        }
+                        let eid = g.rev_edge_ids[p]
+                        if !is_edge_tombstoned(g, eid) && is_node_alive(g, g.rev_targets[p]) {
+                            seen_edges.push(eid)
+                        }
+                    }
+                    let dr_len = g.delta_rev[m_idx].len()
+                    for di in 0u64..dr_len {
+                        let de = g.delta_rev[m_idx][di]
+                        if !kind_matches_mask(de.kind, inv_mask) {
+                            continue
+                        }
+                        if !is_edge_tombstoned(g, de.edge_id) && is_node_alive(g, de.target) {
+                            seen_edges.push(de.edge_id)
+                        }
+                    }
+                }
+            }
+            if !resolve_identity {
+                break
+            }
+            member = g.class_next[m_idx]
+        }
+    }
+
+    let unique = sort_and_dedup_u32(move seen_edges)
+    unique.len()
+}
+
+priv fn csr_bfs_reachable_impl(
+    g: SemanticCsr,
+    sources: [u32],
+    max_hops: u32,
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: bool,
+    exclude_source: bool
+) -> Vec<ReachableEntry> {
+    let n = g.node_count.to_u64()
+    if n == 0u64 || sources.len() == 0u64 {
+        return []
+    }
+
+    let depths = Vec.filled<u32>(n, INVALID_U32)
+    let frontier: Vec<u32> = []
+    let visited_list: Vec<u32> = []
+
+    for i in 0u64..sources.len() {
+        let u = sources[i]
+        if !is_node_alive(g, u) {
+            continue
+        }
+        let rep = canonical_of(g, u, resolve_identity)
+        if rep < g.node_count && depths[rep.to_u64()] == INVALID_U32 {
+            depths[rep.to_u64()] = 0u32
+            frontier.push(rep)
+            visited_list.push(rep)
+        }
+    }
+    if frontier.len() == 0u64 {
+        return []
+    }
+
+    let depth: u32 = 0u32
+    while depth < max_hops && frontier.len() > 0u64 {
+        let next_depth = depth + 1u32
+        let next_frontier: Vec<u32> = []
+        for fi in 0u64..frontier.len() {
+            let u = frontier[fi]
+            for_each_semantic_edge(g, u, fwd_mask, inv_mask, resolve_identity) { target, _eid, _w, _rev =>
+                if target < g.node_count && depths[target.to_u64()] == INVALID_U32 {
+                    depths[target.to_u64()] = next_depth
+                    next_frontier.push(target)
+                    visited_list.push(target)
+                }
+            }
+        }
+        frontier = next_frontier
+        depth = next_depth
+    }
+
+    let out: Vec<ReachableEntry> = Vec.with_capacity<ReachableEntry>(visited_list.len())
+    for i in 0u64..visited_list.len() {
+        let v = visited_list[i]
+        let d = depths[v.to_u64()]
+        if exclude_source && d == 0u32 {
+            continue
+        }
+        out.push(ReachableEntry { node: v, depth: d })
+    }
+
+    out.sort_by { a, b =>
+        if a.depth != b.depth {
+            if a.depth < b.depth { Ordering.Less } else { Ordering.Greater }
+        } else {
+            let ra = g.vertex_rank[a.node.to_u64()]
+            let rb = g.vertex_rank[b.node.to_u64()]
+            if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+    out
+}
+
+priv fn reconstruct_bidirectional_path(
+    meeting: u32,
+    fwd_parent: [u32],
+    rev_parent: [u32]
+) -> Vec<u32> {
+    let left: Vec<u32> = []
+    let cur = meeting
+    while cur != INVALID_U32 {
+        left.push(cur)
+        cur = fwd_parent[cur.to_u64()]
+    }
+    left.reverse()
+    let cur_r = rev_parent[meeting.to_u64()]
+    while cur_r != INVALID_U32 {
+        left.push(cur_r)
+        cur_r = rev_parent[cur_r.to_u64()]
+    }
+    left
+}
+
+// Bidirectional BFS matching TypeGraph's exact tie-break semantics:
+// - Expands the smaller frontier (forward when fwd.len() <= rev.len())
+// - Within each round, chooses parent with minimum vertex_rank
+// - On meeting, chooses meeting node with minimum (total_depth, vertex_rank)
+pub fn csr_shortest_path_impl(
+    g: SemanticCsr,
+    sources: [u32],
+    targets: [u32],
+    max_hops: u32,
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: bool
+) -> Option<Vec<u32>> {
+    let n = g.node_count.to_u64()
+    if n == 0u64 || sources.len() == 0u64 || targets.len() == 0u64 {
+        return .None
+    }
+
+    let fwd_depth = Vec.filled<u32>(n, INVALID_U32)
+    let fwd_parent = Vec.filled<u32>(n, INVALID_U32)
+    let rev_depth = Vec.filled<u32>(n, INVALID_U32)
+    let rev_parent = Vec.filled<u32>(n, INVALID_U32)
+
+    let fwd_frontier: Vec<u32> = []
+    let rev_frontier: Vec<u32> = []
+
+    for i in 0u64..sources.len() {
+        let u = sources[i]
+        if !is_node_alive(g, u) {
+            continue
+        }
+        let rep = canonical_of(g, u, resolve_identity)
+        if rep < g.node_count && fwd_depth[rep.to_u64()] == INVALID_U32 {
+            fwd_depth[rep.to_u64()] = 0u32
+            fwd_frontier.push(rep)
+        }
+    }
+    for i in 0u64..targets.len() {
+        let u = targets[i]
+        if !is_node_alive(g, u) {
+            continue
+        }
+        let rep = canonical_of(g, u, resolve_identity)
+        if rep < g.node_count && rev_depth[rep.to_u64()] == INVALID_U32 {
+            rev_depth[rep.to_u64()] = 0u32
+            rev_frontier.push(rep)
+        }
+    }
+
+    if fwd_frontier.len() == 0u64 || rev_frontier.len() == 0u64 {
+        return .None
+    }
+
+    // Check depth-0 seed meeting
+    let best_seed = INVALID_U32
+    for i in 0u64..fwd_frontier.len() {
+        let u = fwd_frontier[i]
+        if rev_depth[u.to_u64()] != INVALID_U32 {
+            if best_seed == INVALID_U32 || g.vertex_rank[u.to_u64()] < g.vertex_rank[best_seed.to_u64()] {
+                best_seed = u
+            }
+        }
+    }
+    if best_seed != INVALID_U32 {
+        return .Some([best_seed])
+    }
+
+    // Scratch arrays for per-round best predecessor tie-breaking
+    let round_gen: u32 = 0u32
+    let cand_gen = Vec.filled<u32>(n, 0u32)
+    let cand_parent = Vec.filled<u32>(n, INVALID_U32)
+
+    let cur_fwd_depth: u32 = 0u32
+    let cur_rev_depth: u32 = 0u32
+
+    while fwd_frontier.len() > 0u64 && rev_frontier.len() > 0u64 && cur_fwd_depth + cur_rev_depth < max_hops {
+        round_gen += 1u32
+        let expand_forward = fwd_frontier.len() <= rev_frontier.len()
+        let next_list: Vec<u32> = []
+
+        if expand_forward {
+            let next_d = cur_fwd_depth + 1u32
+            for fi in 0u64..fwd_frontier.len() {
+                let u = fwd_frontier[fi]
+                let u_rank = g.vertex_rank[u.to_u64()]
+                for_each_semantic_edge(g, u, fwd_mask, inv_mask, resolve_identity) { target, _eid, _w, _rev =>
+                    let t_idx = target.to_u64()
+                    if target < g.node_count && fwd_depth[t_idx] == INVALID_U32 {
+                        if cand_gen[t_idx] != round_gen {
+                            cand_gen[t_idx] = round_gen
+                            cand_parent[t_idx] = u
+                            next_list.push(target)
+                        } else {
+                            let cur_p = cand_parent[t_idx]
+                            if u_rank < g.vertex_rank[cur_p.to_u64()] {
+                                cand_parent[t_idx] = u
+                            }
+                        }
+                    }
+                }
+            }
+            let meeting = INVALID_U32
+            let best_total = INVALID_U32
+            for ni in 0u64..next_list.len() {
+                let v = next_list[ni]
+                let v_idx = v.to_u64()
+                fwd_depth[v_idx] = next_d
+                fwd_parent[v_idx] = cand_parent[v_idx]
+                let opp_d = rev_depth[v_idx]
+                if opp_d != INVALID_U32 {
+                    let total = next_d + opp_d
+                    if total <= max_hops {
+                        if meeting == INVALID_U32 || total < best_total ||
+                           (total == best_total && g.vertex_rank[v_idx] < g.vertex_rank[meeting.to_u64()]) {
+                            meeting = v
+                            best_total = total
+                        }
+                    }
+                }
+            }
+            if meeting != INVALID_U32 {
+                return .Some(reconstruct_bidirectional_path(meeting, fwd_parent.view_of(), rev_parent.view_of()))
+            }
+            fwd_frontier = next_list
+            cur_fwd_depth = next_d
+        } else {
+            let next_d = cur_rev_depth + 1u32
+            for fi in 0u64..rev_frontier.len() {
+                let u = rev_frontier[fi]
+                let u_rank = g.vertex_rank[u.to_u64()]
+                // Reverse expansion flips (fwd_mask, inv_mask)
+                for_each_semantic_edge(g, u, inv_mask, fwd_mask, resolve_identity) { target, _eid, _w, _rev =>
+                    let t_idx = target.to_u64()
+                    if target < g.node_count && rev_depth[t_idx] == INVALID_U32 {
+                        if cand_gen[t_idx] != round_gen {
+                            cand_gen[t_idx] = round_gen
+                            cand_parent[t_idx] = u
+                            next_list.push(target)
+                        } else {
+                            let cur_p = cand_parent[t_idx]
+                            if u_rank < g.vertex_rank[cur_p.to_u64()] {
+                                cand_parent[t_idx] = u
+                            }
+                        }
+                    }
+                }
+            }
+            let meeting = INVALID_U32
+            let best_total = INVALID_U32
+            for ni in 0u64..next_list.len() {
+                let v = next_list[ni]
+                let v_idx = v.to_u64()
+                rev_depth[v_idx] = next_d
+                rev_parent[v_idx] = cand_parent[v_idx]
+                let opp_d = fwd_depth[v_idx]
+                if opp_d != INVALID_U32 {
+                    let total = next_d + opp_d
+                    if total <= max_hops {
+                        if meeting == INVALID_U32 || total < best_total ||
+                           (total == best_total && g.vertex_rank[v_idx] < g.vertex_rank[meeting.to_u64()]) {
+                            meeting = v
+                            best_total = total
+                        }
+                    }
+                }
+            }
+            if meeting != INVALID_U32 {
+                return .Some(reconstruct_bidirectional_path(meeting, fwd_parent.view_of(), rev_parent.view_of()))
+            }
+            rev_frontier = next_list
+            cur_rev_depth = next_d
+        }
+    }
+
+    .None
+}
+
+@derive(Copy)
+priv struct HeapNode {
+    pub dist: f64
+    pub hops: u32
+    pub rank: u32
+    pub node: u32
+}
+
+priv fn heap_less(a: HeapNode, b: HeapNode) -> bool {
+    if a.dist != b.dist {
+        return a.dist < b.dist
+    }
+    if a.hops != b.hops {
+        return a.hops < b.hops
+    }
+    a.rank < b.rank
+}
+
+priv fn heap_push(mut heap: Vec<HeapNode>, item: HeapNode) {
+    heap.push(item)
+    let i = heap.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if heap_less(heap[i], heap[p]) {
+            let tmp = heap[p]
+            heap[p] = heap[i]
+            heap[i] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<HeapNode>) -> Option<HeapNode> {
+    if heap.len() == 0u64 {
+        return .None
+    }
+    let top = heap[0u64]
+    let last_idx = heap.len() - 1u64
+    if last_idx == 0u64 {
+        heap.truncate(0u64)
+        return .Some(top)
+    }
+    heap[0u64] = heap[last_idx]
+    heap.truncate(last_idx)
+    let n = heap.len()
+    let i: u64 = 0u64
+    loop () {
+        let l = i * 2u64 + 1u64
+        if l >= n {
+            break
+        }
+        let r = l + 1u64
+        let best = if r < n && heap_less(heap[r], heap[l]) { r } else { l }
+        if heap_less(heap[best], heap[i]) {
+            let tmp = heap[i]
+            heap[i] = heap[best]
+            heap[best] = tmp
+            i = best
+        } else {
+            break
+        }
+    }
+    .Some(top)
+}
+
+pub struct WeightedPathOut {
+    pub total_weight: f64
+    pub nodes: Vec<u32>
+}
+
+// Binary min-heap Dijkstra over non-negative f64 weights with exact (dist, hops, parent_rank) tie-breaks.
+pub fn csr_dijkstra_shortest_path_impl(
+    g: SemanticCsr,
+    sources: [u32],
+    targets: [u32],
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: bool,
+    edge_weights: [f64]
+) -> Option<WeightedPathOut> {
+    let n = g.node_count.to_u64()
+    if n == 0u64 || sources.len() == 0u64 || targets.len() == 0u64 {
+        return .None
+    }
+
+    let is_target = Vec.filled<u8>(n, 0u8)
+    let target_list: Vec<u32> = []
+    for i in 0u64..targets.len() {
+        let u = targets[i]
+        if !is_node_alive(g, u) {
+            continue
+        }
+        let rep = canonical_of(g, u, resolve_identity)
+        if rep < g.node_count && is_target[rep.to_u64()] == 0u8 {
+            is_target[rep.to_u64()] = 1u8
+            target_list.push(rep)
+        }
+    }
+    if target_list.len() == 0u64 {
+        return .None
+    }
+
+    let dist = Vec.filled<f64>(n, std.f64.INFINITY)
+    let hops = Vec.filled<u32>(n, INVALID_U32)
+    let parent = Vec.filled<u32>(n, INVALID_U32)
+    let heap: Vec<HeapNode> = []
+
+    let best_self = INVALID_U32
+    let any_source = false
+    for i in 0u64..sources.len() {
+        let u = sources[i]
+        if !is_node_alive(g, u) {
+            continue
+        }
+        let rep = canonical_of(g, u, resolve_identity)
+        if rep < g.node_count && dist[rep.to_u64()] > 0.0f64 {
+            any_source = true
+            let r_idx = rep.to_u64()
+            dist[r_idx] = 0.0f64
+            hops[r_idx] = 0u32
+            if is_target[r_idx] != 0u8 {
+                if best_self == INVALID_U32 || g.vertex_rank[r_idx] < g.vertex_rank[best_self.to_u64()] {
+                    best_self = rep
+                }
+            }
+            heap_push(mut heap, HeapNode { dist: 0.0f64, hops: 0u32, rank: g.vertex_rank[r_idx], node: rep })
+        }
+    }
+    if !any_source {
+        return .None
+    }
+    if best_self != INVALID_U32 {
+        return .Some(WeightedPathOut { total_weight: 0.0f64, nodes: [best_self] })
+    }
+
+    let has_custom_weights = edge_weights.len() > 0u64
+    let best_target_dist = std.f64.INFINITY
+
+    while (heap_pop(mut heap)) is .Some(top) {
+        let u = top.node
+        let u_idx = u.to_u64()
+        if top.dist > dist[u_idx] || (top.dist == dist[u_idx] && top.hops > hops[u_idx]) {
+            continue
+        }
+        if top.dist > best_target_dist {
+            break
+        }
+        if is_target[u_idx] != 0u8 && top.dist < best_target_dist {
+            best_target_dist = top.dist
+        }
+        let u_rank = g.vertex_rank[u_idx]
+        let next_hops = top.hops + 1u32
+        for_each_semantic_edge(g, u, fwd_mask, inv_mask, resolve_identity) { target, eid, slot_w, _rev =>
+            if target < g.node_count {
+                let w = if has_custom_weights && eid.to_u64() < edge_weights.len() {
+                    edge_weights[eid.to_u64()]
+                } else {
+                    slot_w.to_f64()
+                }
+                let cand_dist = top.dist + w
+                if cand_dist <= best_target_dist {
+                    let t_idx = target.to_u64()
+                    let cur_dist = dist[t_idx]
+                    let better = if cand_dist < cur_dist {
+                        true
+                    } else if cand_dist == cur_dist {
+                        let cur_hops = hops[t_idx]
+                        if next_hops < cur_hops {
+                            true
+                        } else if next_hops == cur_hops {
+                            let cur_p = parent[t_idx]
+                            cur_p != INVALID_U32 && u_rank < g.vertex_rank[cur_p.to_u64()]
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if better {
+                        dist[t_idx] = cand_dist
+                        hops[t_idx] = next_hops
+                        parent[t_idx] = u
+                        if is_target[t_idx] != 0u8 && cand_dist < best_target_dist {
+                            best_target_dist = cand_dist
+                        }
+                        heap_push(mut heap, HeapNode { dist: cand_dist, hops: next_hops, rank: g.vertex_rank[t_idx], node: target })
+                    }
+                }
+            }
+        }
+    }
+
+    let best_target = INVALID_U32
+    let final_dist = std.f64.INFINITY
+    for i in 0u64..target_list.len() {
+        let t = target_list[i]
+        let t_idx = t.to_u64()
+        let d = dist[t_idx]
+        if std.f64.is_infinite(d) {
+            continue
+        }
+        if best_target == INVALID_U32 || d < final_dist ||
+           (d == final_dist && g.vertex_rank[t_idx] < g.vertex_rank[best_target.to_u64()]) {
+            best_target = t
+            final_dist = d
+        }
+    }
+    if best_target == INVALID_U32 {
+        return .None
+    }
+
+    let path: Vec<u32> = []
+    let cur = best_target
+    while cur != INVALID_U32 {
+        path.push(cur)
+        cur = parent[cur.to_u64()]
+    }
+    path.reverse()
+    .Some(WeightedPathOut { total_weight: final_dist, nodes: path })
+}
+
+@derive(Copy)
+pub struct BatchTraverseTuple {
+    pub query_idx: u32
+    pub source: u32
+    pub target: u32
+    pub depth: u32
+}
+
+@derive(Copy)
+priv struct TraverseFrame {
+    pub node: u32
+    pub depth: u32
+}
+
+priv fn path_contains_node(path: [u32], node: u32) -> bool {
+    for i in 0u64..path.len() {
+        if path[i] == node {
+            return true
+        }
+    }
+    false
+}
+
+priv fn target_allowed(
+    g: SemanticCsr,
+    target: u32,
+    target_kind_mask: u64,
+    has_target_filter: bool,
+    target_filter: [u32]
+) -> bool {
+    if !is_node_alive(g, target) {
+        return false
+    }
+    if !kind_matches_mask(g.node_kinds[target.to_u64()], target_kind_mask) {
+        return false
+    }
+    if has_target_filter && !path_contains_node(target_filter, target) {
+        return false
+    }
+    true
+}
+
+// Batch recursive traversal kernel matching TypeGraph's exact SQL WITH RECURSIVE
+// UNION ALL semantics (simple-path enumeration under cyclePolicy="prevent",
+// bounded walks under cyclePolicy="allow", inverseOf self-loop duplicate guard,
+// and includeIdentityMembers frontier widening) with zero per-path allocations.
+// Returns .Err(STATUS_FALLBACK) if total output tuples exceed max_tuples.
+pub fn csr_batch_traverse_impl(
+    g: SemanticCsr,
+    spec_bytes: [u8]
+) -> Result<Vec<BatchTraverseTuple>, i32> {
+    if spec_bytes.len() < 8u64 {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    let .Some(query_count_u32) = read_u32_le(spec_bytes, 0u64) else { return .Err(STATUS_INVALID_ARG) }
+    let .Some(max_tuples_raw) = read_u32_le(spec_bytes, 4u64) else { return .Err(STATUS_INVALID_ARG) }
+    let max_tuples: u64 = if max_tuples_raw > 0u32 { max_tuples_raw.to_u64() } else { 100_000u64 }
+    let max_stack: u64 = max_tuples * 4u64 + 1024u64
+
+    let pos: u64 = 8u64
+    let out: Vec<BatchTraverseTuple> = []
+    let stack: Vec<TraverseFrame> = []
+    let path: Vec<u32> = []
+    let seeds: Vec<u32> = []
+    let target_filter: Vec<u32> = []
+
+    for q_idx in 0u64..query_count_u32.to_u64() {
+        if pos + 40u64 > spec_bytes.len() {
+            return .Err(STATUS_INVALID_ARG)
+        }
+        let .Some(min_depth) = read_u32_le(spec_bytes, pos) else { return .Err(STATUS_INVALID_ARG) }
+        let .Some(max_depth) = read_u32_le(spec_bytes, pos + 4u64) else { return .Err(STATUS_INVALID_ARG) }
+        let cycle_policy = spec_bytes[pos + 8u64]
+        let resolve_identity = spec_bytes[pos + 9u64] != 0u8
+        let has_target_filter = spec_bytes[pos + 10u64] != 0u8
+        let .Some(target_kind_mask) = read_u64_le(spec_bytes, pos + 12u64) else { return .Err(STATUS_INVALID_ARG) }
+        let .Some(fwd_mask) = read_u64_le(spec_bytes, pos + 20u64) else { return .Err(STATUS_INVALID_ARG) }
+        let .Some(inv_mask) = read_u64_le(spec_bytes, pos + 28u64) else { return .Err(STATUS_INVALID_ARG) }
+        let .Some(seed_count_u32) = read_u32_le(spec_bytes, pos + 36u64) else { return .Err(STATUS_INVALID_ARG) }
+        pos += 40u64
+
+        let seed_count = seed_count_u32.to_u64()
+        if pos + seed_count * 4u64 + 4u64 > spec_bytes.len() {
+            return .Err(STATUS_INVALID_ARG)
+        }
+        seeds.clear()
+        for _ in 0u64..seed_count {
+            let .Some(s) = read_u32_le(spec_bytes, pos) else { return .Err(STATUS_INVALID_ARG) }
+            seeds.push(s)
+            pos += 4u64
+        }
+
+        let .Some(tf_count_u32) = read_u32_le(spec_bytes, pos) else { return .Err(STATUS_INVALID_ARG) }
+        pos += 4u64
+        let tf_count = tf_count_u32.to_u64()
+        if pos + tf_count * 4u64 > spec_bytes.len() {
+            return .Err(STATUS_INVALID_ARG)
+        }
+        target_filter.clear()
+        for _ in 0u64..tf_count {
+            let .Some(t) = read_u32_le(spec_bytes, pos) else { return .Err(STATUS_INVALID_ARG) }
+            target_filter.push(t)
+            pos += 4u64
+        }
+
+        if cycle_policy > 1u8 {
+            return .Err(STATUS_INVALID_ARG)
+        }
+        if cycle_policy == 1u8 && max_depth == INVALID_U32 {
+            return .Err(STATUS_INVALID_ARG)
+        }
+
+        let prevent_cycles = cycle_policy == 0u8
+        let overlap_mask = fwd_mask & inv_mask
+        let q_u32 = q_idx.to_u32()
+
+        for si in 0u64..seeds.len() {
+            let seed = seeds[si]
+            if !is_node_alive(g, seed) {
+                continue
+            }
+            stack.clear()
+            path.clear()
+            stack.push(TraverseFrame { node: seed, depth: 0u32 })
+
+            while stack.len() > 0u64 {
+                let top_idx = stack.len() - 1u64
+                let frame = stack[top_idx]
+                stack.truncate(top_idx)
+
+                let u = frame.node
+                let d = frame.depth
+                path.truncate(d.to_u64())
+                path.push(u)
+
+                if d >= min_depth {
+                    if out.len() >= max_tuples {
+                        return .Err(STATUS_FALLBACK)
+                    }
+                    out.push(BatchTraverseTuple {
+                        query_idx: q_u32,
+                        source: seed,
+                        target: u,
+                        depth: d,
+                    })
+                }
+
+                if d >= max_depth || (fwd_mask == 0u64 && inv_mask == 0u64) {
+                    continue
+                }
+
+                let next_d = d + 1u32
+                let member = if resolve_identity {
+                    let c = canonical_of(g, u, true)
+                    if c < g.node_count { g.class_head[c.to_u64()] } else { INVALID_U32 }
+                } else {
+                    u
+                }
+
+                while member != INVALID_U32 {
+                    let m_idx = member.to_u64()
+                    if is_node_alive(g, member) {
+                        if fwd_mask != 0u64 {
+                            let fs = g.fwd_offsets[m_idx].to_u64()
+                            let fe = g.fwd_offsets[m_idx + 1u64].to_u64()
+                            for p in fs..fe {
+                                if !kind_matches_mask(g.fwd_kinds[p], fwd_mask) {
+                                    continue
+                                }
+                                if is_edge_tombstoned(g, g.fwd_edge_ids[p]) {
+                                    continue
+                                }
+                                let target = g.fwd_targets[p]
+                                if !target_allowed(g, target, target_kind_mask, has_target_filter, target_filter.view_of()) {
+                                    continue
+                                }
+                                if prevent_cycles && path_contains_node(path.view_of(), target) {
+                                    continue
+                                }
+                                if stack.len() >= max_stack {
+                                    return .Err(STATUS_FALLBACK)
+                                }
+                                stack.push(TraverseFrame { node: target, depth: next_d })
+                            }
+                            let df_len = g.delta_fwd[m_idx].len()
+                            for di in 0u64..df_len {
+                                let de = g.delta_fwd[m_idx][di]
+                                if !kind_matches_mask(de.kind, fwd_mask) || is_edge_tombstoned(g, de.edge_id) {
+                                    continue
+                                }
+                                let target = de.target
+                                if !target_allowed(g, target, target_kind_mask, has_target_filter, target_filter.view_of()) {
+                                    continue
+                                }
+                                if prevent_cycles && path_contains_node(path.view_of(), target) {
+                                    continue
+                                }
+                                if stack.len() >= max_stack {
+                                    return .Err(STATUS_FALLBACK)
+                                }
+                                stack.push(TraverseFrame { node: target, depth: next_d })
+                            }
+                        }
+
+                        if inv_mask != 0u64 {
+                            let rs = g.rev_offsets[m_idx].to_u64()
+                            let re = g.rev_offsets[m_idx + 1u64].to_u64()
+                            for p in rs..re {
+                                let ek = g.rev_kinds[p]
+                                if !kind_matches_mask(ek, inv_mask) {
+                                    continue
+                                }
+                                if is_edge_tombstoned(g, g.rev_edge_ids[p]) {
+                                    continue
+                                }
+                                let target = g.rev_targets[p]
+                                if target == member && kind_matches_mask(ek, overlap_mask) {
+                                    continue
+                                }
+                                if !target_allowed(g, target, target_kind_mask, has_target_filter, target_filter.view_of()) {
+                                    continue
+                                }
+                                if prevent_cycles && path_contains_node(path.view_of(), target) {
+                                    continue
+                                }
+                                if stack.len() >= max_stack {
+                                    return .Err(STATUS_FALLBACK)
+                                }
+                                stack.push(TraverseFrame { node: target, depth: next_d })
+                            }
+                            let dr_len = g.delta_rev[m_idx].len()
+                            for di in 0u64..dr_len {
+                                let de = g.delta_rev[m_idx][di]
+                                if !kind_matches_mask(de.kind, inv_mask) || is_edge_tombstoned(g, de.edge_id) {
+                                    continue
+                                }
+                                let target = de.target
+                                if target == member && kind_matches_mask(de.kind, overlap_mask) {
+                                    continue
+                                }
+                                if !target_allowed(g, target, target_kind_mask, has_target_filter, target_filter.view_of()) {
+                                    continue
+                                }
+                                if prevent_cycles && path_contains_node(path.view_of(), target) {
+                                    continue
+                                }
+                                if stack.len() >= max_stack {
+                                    return .Err(STATUS_FALLBACK)
+                                }
+                                stack.push(TraverseFrame { node: target, depth: next_d })
+                            }
+                        }
+                    }
+                    if !resolve_identity {
+                        break
+                    }
+                    member = g.class_next[m_idx]
+                }
+            }
+        }
+    }
+
+    if pos != spec_bytes.len() {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    .Ok(out)
+}

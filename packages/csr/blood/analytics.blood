@@ -1,0 +1,1465 @@
+// Whole-graph analytics in Blood:
+// 1. csr_pagerank_impl (global + personalized, unweighted + weighted, SIMD128 f64x2 convergence)
+// 2. csr_wcc_impl (union-find weakly connected components with min vertex_rank rep)
+// 3. csr_tarjan_scc_impl (iterative Tarjan strongly connected components)
+// 4. csr_find_cycles_impl (Tarjan + bounded shortest-first elementary cycles)
+// 5. csr_label_propagation_impl (deterministic synchronous CDLP + oscillation detector)
+
+@derive(Copy)
+pub struct PageRankEntry {
+    pub node: u32
+    pub score: f64
+}
+
+// O(class_size) active-scope predicate without allocating an O(N) scope array.
+pub fn is_canonical_in_scope(
+    g: SemanticCsr,
+    rep: u32,
+    node_kind_mask: u64,
+    resolve_identity: bool
+) -> bool {
+    if rep >= g.node_count {
+        return false
+    }
+    if !resolve_identity {
+        return is_node_alive(g, rep) && kind_matches_mask(g.node_kinds[rep.to_u64()], node_kind_mask)
+    }
+    let member = g.class_head[rep.to_u64()]
+    while member != INVALID_U32 {
+        if is_node_alive(g, member) && kind_matches_mask(g.node_kinds[member.to_u64()], node_kind_mask) {
+            return true
+        }
+        member = g.class_next[member.to_u64()]
+    }
+    false
+}
+
+@derive(Copy)
+pub struct LocalPprParams {
+    pub node_kind_mask: u64
+    pub fwd_mask: u64
+    pub inv_mask: u64
+    pub is_both: bool
+    pub resolve_identity: bool
+    pub damping: f64
+    pub approx_epsilon: f64
+    pub max_pushes: u32
+    pub top_k: u32
+    pub use_edge_weights: bool
+}
+
+priv fn compute_scoped_out_weight(
+    g: SemanticCsr,
+    u: u32,
+    edge_weights: [f64],
+    has_custom_weights: bool,
+    params: LocalPprParams
+) -> f64 {
+    let total_out = 0.0f64
+    for_each_semantic_edge(g, u, params.fwd_mask, params.inv_mask, params.resolve_identity) { target, eid, slot_w, _rev =>
+        if is_canonical_in_scope(g, target, params.node_kind_mask, params.resolve_identity) {
+            let raw_w = if params.use_edge_weights {
+                if has_custom_weights && eid.to_u64() < edge_weights.len() {
+                    edge_weights[eid.to_u64()]
+                } else {
+                    slot_w.to_f64()
+                }
+            } else {
+                1.0f64
+            }
+            let tw = if !params.is_both {
+                raw_w
+            } else if target == u {
+                if params.use_edge_weights { raw_w } else { 0.5f64 }
+            } else {
+                if params.use_edge_weights { 2.0f64 * raw_w } else { 1.0f64 }
+            }
+            if tw > 0.0f64 {
+                total_out += tw
+            }
+        }
+    }
+    total_out
+}
+
+// Fast flat-array ACL Forward Push for graphs up to 65,536 nodes:
+// O(1) array indexing, cached scoped out-degrees, zero per-push heap allocations!
+priv fn csr_local_ppr_dense(
+    g: SemanticCsr,
+    seed_nodes: [u32],
+    seed_weights: [f64],
+    edge_weights: [f64],
+    params: LocalPprParams
+) -> Result<Vec<PageRankEntry>, i32> {
+    let n = g.node_count.to_u64()
+    let alpha = 1.0f64 - params.damping
+    let has_custom_weights = params.use_edge_weights && edge_weights.len() > 0u64
+
+    let p = Vec.filled<f64>(n, 0.0f64)
+    let r = Vec.filled<f64>(n, 0.0f64)
+    let in_q = Vec.filled<u8>(n, 0u8)
+    let touched_flag = Vec.filled<u8>(n, 0u8)
+    let cached_out = Vec.filled<f64>(n, -1.0f64)
+    let queue: Vec<u32> = []
+    let touched: Vec<u32> = []
+    let seed_reps: Vec<u32> = []
+    let seed_mass = Vec.filled<f64>(n, 0.0f64)
+
+    for i in 0u64..seed_nodes.len() {
+        let raw_u = seed_nodes[i]
+        if !is_node_alive(g, raw_u) {
+            return .Err(STATUS_INVALID_ARG)
+        }
+        let u = canonical_of(g, raw_u, params.resolve_identity)
+        if !is_canonical_in_scope(g, u, params.node_kind_mask, params.resolve_identity) {
+            return .Err(STATUS_INVALID_ARG)
+        }
+        let ui = u.to_u64()
+        let w = seed_weights[i]
+        if seed_mass[ui] == 0.0f64 {
+            seed_reps.push(u)
+        }
+        seed_mass[ui] = seed_mass[ui] + w
+        r[ui] = r[ui] + w
+        if in_q[ui] == 0u8 {
+            in_q[ui] = 1u8
+            queue.push(u)
+        }
+    }
+
+    let q_head: u64 = 0u64
+    let pushes: u32 = 0u32
+    let push_limit = if params.max_pushes > 0u32 { params.max_pushes } else { 200_000u32 }
+
+    while q_head < queue.len() && pushes < push_limit {
+        let u = queue[q_head]
+        q_head += 1u64
+        let ui = u.to_u64()
+        in_q[ui] = 0u8
+
+        let ru = r[ui]
+        if ru <= 0.0f64 {
+            continue
+        }
+
+        let total_out = cached_out[ui]
+        if total_out < 0.0f64 {
+            total_out = compute_scoped_out_weight(g, u, edge_weights, has_custom_weights, params)
+            cached_out[ui] = total_out
+        }
+
+        let eff_deg = if total_out > 1.0f64 { total_out } else { 1.0f64 }
+        if ru < params.approx_epsilon * eff_deg {
+            continue
+        }
+
+        pushes += 1u32
+        r[ui] = 0.0f64
+        p[ui] = p[ui] + alpha * ru
+        if touched_flag[ui] == 0u8 {
+            touched_flag[ui] = 1u8
+            touched.push(u)
+        }
+
+        if total_out > 0.0f64 {
+            let scale = (params.damping * ru) / total_out
+            for_each_semantic_edge(g, u, params.fwd_mask, params.inv_mask, params.resolve_identity) { target, eid, slot_w, _rev =>
+                if is_canonical_in_scope(g, target, params.node_kind_mask, params.resolve_identity) {
+                    let raw_w = if params.use_edge_weights {
+                        if has_custom_weights && eid.to_u64() < edge_weights.len() {
+                            edge_weights[eid.to_u64()]
+                        } else {
+                            slot_w.to_f64()
+                        }
+                    } else {
+                        1.0f64
+                    }
+                    let tw = if !params.is_both {
+                        raw_w
+                    } else if target == u {
+                        if params.use_edge_weights { raw_w } else { 0.5f64 }
+                    } else {
+                        if params.use_edge_weights { 2.0f64 * raw_w } else { 1.0f64 }
+                    }
+                    if tw > 0.0f64 {
+                        let vi = target.to_u64()
+                        let next_rv = r[vi] + scale * tw
+                        r[vi] = next_rv
+                        let v_out = cached_out[vi]
+                        let v_thresh = if v_out > 1.0f64 { params.approx_epsilon * v_out } else { params.approx_epsilon }
+                        if next_rv >= v_thresh && in_q[vi] == 0u8 {
+                            in_q[vi] = 1u8
+                            queue.push(target)
+                        }
+                    }
+                }
+            }
+        } else {
+            let teleport = params.damping * ru
+            for si in 0u64..seed_reps.len() {
+                let s = seed_reps[si]
+                let si_u = s.to_u64()
+                let next_rs = r[si_u] + teleport * seed_mass[si_u]
+                r[si_u] = next_rs
+                if next_rs >= params.approx_epsilon && in_q[si_u] == 0u8 {
+                    in_q[si_u] = 1u8
+                    queue.push(s)
+                }
+            }
+        }
+    }
+
+    let total_p = 0.0f64
+    for i in 0u64..touched.len() {
+        total_p += p[touched[i].to_u64()]
+    }
+    let norm = if total_p > 0.0f64 { 1.0f64 / total_p } else { 1.0f64 }
+    let results: Vec<PageRankEntry> = Vec.with_capacity<PageRankEntry>(touched.len())
+    for i in 0u64..touched.len() {
+        let u = touched[i]
+        let sc = p[u.to_u64()] * norm
+        if sc > 0.0f64 {
+            results.push(PageRankEntry { node: u, score: sc })
+        }
+    }
+
+    results.sort_by { a, b =>
+        if a.score != b.score {
+            if a.score > b.score { Ordering.Less } else { Ordering.Greater }
+        } else {
+            let ra = g.vertex_rank[a.node.to_u64()]
+            let rb = g.vertex_rank[b.node.to_u64()]
+            if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+    if params.top_k > 0u32 && params.top_k.to_u64() < results.len() {
+        results.truncate(params.top_k.to_u64())
+    }
+    .Ok(results)
+}
+
+// Andersen-Chung-Lang (ACL) Forward Push Local Personalized PageRank:
+// Touches ONLY vertices whose residual mass exceeds `approx_epsilon * deg(u)`.
+// Uses zero-allocation flat arrays for N <= 65,536 and sparse maps for larger graphs
+// so PPR stays O(1 / eps) and sub-millisecond even on 100k+ nodes!
+pub fn csr_local_ppr_impl(
+    g: SemanticCsr,
+    seed_nodes: [u32],
+    seed_weights: [f64],
+    edge_weights: [f64],
+    params: LocalPprParams
+) -> Result<Vec<PageRankEntry>, i32> {
+    if seed_nodes.len() == 0u64 || seed_nodes.len() != seed_weights.len() || params.approx_epsilon <= 0.0f64 {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    if g.node_count <= 65_536u32 {
+        return csr_local_ppr_dense(g, seed_nodes, seed_weights, edge_weights, params)
+    }
+    let alpha = 1.0f64 - params.damping
+    let has_custom_weights = params.use_edge_weights && edge_weights.len() > 0u64
+
+    let p_map: Map<u32, f64> = Map.new<u32, f64>()
+    let r_map: Map<u32, f64> = Map.new<u32, f64>()
+    let out_deg_map: Map<u32, f64> = Map.new<u32, f64>()
+    let in_queue: Map<u32, u8> = Map.new<u32, u8>()
+    let queue: Vec<u32> = []
+    let seed_reps: Vec<u32> = []
+    let seed_mass: Map<u32, f64> = Map.new<u32, f64>()
+
+    for i in 0u64..seed_nodes.len() {
+        let raw_u = seed_nodes[i]
+        if !is_node_alive(g, raw_u) {
+            return .Err(STATUS_INVALID_ARG)
+        }
+        let u = canonical_of(g, raw_u, params.resolve_identity)
+        if !is_canonical_in_scope(g, u, params.node_kind_mask, params.resolve_identity) {
+            return .Err(STATUS_INVALID_ARG)
+        }
+        let w = seed_weights[i]
+        let prev_r = r_map.lookup(u) ?? 0.0f64
+        r_map.insert(u, prev_r + w)
+        let prev_s_opt = seed_mass.lookup(u)
+        if prev_s_opt is .Some(prev_s) {
+            seed_mass.insert(u, prev_s + w)
+        } else {
+            seed_reps.push(u)
+            seed_mass.insert(u, w)
+        }
+        if !in_queue.contains(u) {
+            in_queue.insert(u, 1u8)
+            queue.push(u)
+        }
+    }
+
+    let q_head: u64 = 0u64
+    let pushes: u32 = 0u32
+    let push_limit = if params.max_pushes > 0u32 { params.max_pushes } else { 200_000u32 }
+
+    while q_head < queue.len() && pushes < push_limit {
+        let u = queue[q_head]
+        q_head += 1u64
+        in_queue.remove(u)
+
+        let ru = r_map.lookup(u) ?? 0.0f64
+        if ru <= 0.0f64 {
+            continue
+        }
+
+        let total_out = if out_deg_map.lookup(u) is .Some(cached) {
+            cached
+        } else {
+            let computed = compute_scoped_out_weight(g, u, edge_weights, has_custom_weights, params)
+            out_deg_map.insert(u, computed)
+            computed
+        }
+
+        let eff_deg = if total_out > 1.0f64 { total_out } else { 1.0f64 }
+        if ru < params.approx_epsilon * eff_deg {
+            continue
+        }
+
+        pushes += 1u32
+        r_map.insert(u, 0.0f64)
+        let prev_p = p_map.lookup(u) ?? 0.0f64
+        p_map.insert(u, prev_p + alpha * ru)
+
+        if total_out > 0.0f64 {
+            let scale = (params.damping * ru) / total_out
+            for_each_semantic_edge(g, u, params.fwd_mask, params.inv_mask, params.resolve_identity) { target, eid, slot_w, _rev =>
+                if is_canonical_in_scope(g, target, params.node_kind_mask, params.resolve_identity) {
+                    let raw_w = if params.use_edge_weights {
+                        if has_custom_weights && eid.to_u64() < edge_weights.len() {
+                            edge_weights[eid.to_u64()]
+                        } else {
+                            slot_w.to_f64()
+                        }
+                    } else {
+                        1.0f64
+                    }
+                    let tw = if !params.is_both {
+                        raw_w
+                    } else if target == u {
+                        if params.use_edge_weights { raw_w } else { 0.5f64 }
+                    } else {
+                        if params.use_edge_weights { 2.0f64 * raw_w } else { 1.0f64 }
+                    }
+                    if tw > 0.0f64 {
+                        let next_rv = (r_map.lookup(target) ?? 0.0f64) + scale * tw
+                        r_map.insert(target, next_rv)
+                        let v_out = out_deg_map.lookup(target) ?? 1.0f64
+                        let v_thresh = if v_out > 1.0f64 { params.approx_epsilon * v_out } else { params.approx_epsilon }
+                        if next_rv >= v_thresh && !in_queue.contains(target) {
+                            in_queue.insert(target, 1u8)
+                            queue.push(target)
+                        }
+                    }
+                }
+            }
+        } else {
+            let teleport = params.damping * ru
+            for si in 0u64..seed_reps.len() {
+                let s = seed_reps[si]
+                let sw = seed_mass.lookup(s) ?? 0.0f64
+                let next_rs = (r_map.lookup(s) ?? 0.0f64) + teleport * sw
+                r_map.insert(s, next_rs)
+                if next_rs >= params.approx_epsilon && !in_queue.contains(s) {
+                    in_queue.insert(s, 1u8)
+                    queue.push(s)
+                }
+            }
+        }
+    }
+
+    let total_p = 0.0f64
+    let raw_entries: Vec<PageRankEntry> = []
+    p_map.for_each { node, sc =>
+        if sc > 0.0f64 {
+            total_p += sc
+            raw_entries.push(PageRankEntry { node: node, score: sc })
+        }
+    }
+
+    let results: Vec<PageRankEntry> = Vec.with_capacity<PageRankEntry>(raw_entries.len())
+    let norm = if total_p > 0.0f64 { 1.0f64 / total_p } else { 1.0f64 }
+    for i in 0u64..raw_entries.len() {
+        let e = raw_entries[i]
+        results.push(PageRankEntry { node: e.node, score: e.score * norm })
+    }
+
+    results.sort_by { a, b =>
+        if a.score != b.score {
+            if a.score > b.score { Ordering.Less } else { Ordering.Greater }
+        } else {
+            let ra = g.vertex_rank[a.node.to_u64()]
+            let rb = g.vertex_rank[b.node.to_u64()]
+            if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+
+    if params.top_k > 0u32 && params.top_k.to_u64() < results.len() {
+        results.truncate(params.top_k.to_u64())
+    }
+    .Ok(results)
+}
+
+priv fn csr_pagerank_impl(
+    g: SemanticCsr,
+    node_kind_mask: u64,
+    fwd_mask: u64,
+    inv_mask: u64,
+    is_both: bool,
+    resolve_identity: bool,
+    damping: f64,
+    tolerance: f64,
+    max_iters: u32,
+    top_k: u32,
+    seed_nodes: [u32],
+    seed_weights: [f64],
+    edge_weights: [f64],
+    use_edge_weights: bool
+) -> Result<Vec<PageRankEntry>, i32> {
+    if seed_nodes.len() != seed_weights.len() {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    let scope = compute_active_scope(g, node_kind_mask, resolve_identity)
+    let n = g.node_count.to_u64()
+    let active_nodes: Vec<u32> = []
+    for u in 0u64..n {
+        if scope[u] != 0u8 {
+            active_nodes.push(u.to_u32())
+        }
+    }
+    let active_count = active_nodes.len()
+    if active_count == 0u64 {
+        if seed_nodes.len() > 0u64 {
+            return .Err(STATUS_INVALID_ARG)
+        }
+        return .Ok([])
+    }
+
+    let score = Vec.filled<f64>(n, 0.0f64)
+    let next_score = Vec.filled<f64>(n, 0.0f64)
+    let contrib = Vec.filled<f64>(n, 0.0f64)
+    let pers = Vec.filled<f64>(n, 0.0f64)
+    let out_weight = Vec.filled<f64>(n, 0.0f64)
+
+    if seed_nodes.len() == 0u64 {
+        let uniform = 1.0f64 / active_count.to_f64()
+        for i in 0u64..active_count {
+            let u = active_nodes[i].to_u64()
+            score[u] = uniform
+            pers[u] = uniform
+        }
+    } else {
+        for i in 0u64..seed_nodes.len() {
+            let raw_u = seed_nodes[i]
+            if !is_node_alive(g, raw_u) {
+                return .Err(STATUS_INVALID_ARG)
+            }
+            let u = canonical_of(g, raw_u, resolve_identity)
+            if u >= g.node_count || scope[u.to_u64()] == 0u8 {
+                return .Err(STATUS_INVALID_ARG)
+            }
+            let u_idx = u.to_u64()
+            pers[u_idx] = pers[u_idx] + seed_weights[i]
+            score[u_idx] = score[u_idx] + seed_weights[i]
+        }
+    }
+
+    // Build compact active-only transition adjacency lists once, coalescing parallel
+    // transitions (u -> v) into a single summed weight so power iterations scan tightly
+    // packed memory and stay immune to 1-ULP float64 forward-vs-reverse summation order drift!
+    let tr_offsets = Vec.filled<u32>(active_count + 1u64, 0u32)
+    let tr_targets: Vec<u32> = []
+    let tr_weights: Vec<f64> = []
+    let has_custom_weights = use_edge_weights && edge_weights.len() > 0u64
+
+    for ai in 0u64..active_count {
+        tr_offsets[ai] = tr_targets.len().to_u32()
+        let u = active_nodes[ai]
+        let u_idx = u.to_u64()
+        let sum_w = 0.0f64
+        let edge_map: Map<u32, f64> = Map.new<u32, f64>()
+        let unique_targets: Vec<u32> = []
+        for_each_semantic_edge(g, u, fwd_mask, inv_mask, resolve_identity) { target, eid, slot_w, _rev =>
+            if target < g.node_count && scope[target.to_u64()] != 0u8 {
+                let raw_w = if use_edge_weights {
+                    if has_custom_weights && eid.to_u64() < edge_weights.len() {
+                        edge_weights[eid.to_u64()]
+                    } else {
+                        slot_w.to_f64()
+                    }
+                } else {
+                    1.0f64
+                }
+                // Match TypeGraph page-rank.ts compileTransitionWeight exactly:
+                // under `both`, a self-loop appears in both fwd and rev branches,
+                // so each incidence carries 0.5 (unweighted) or w (vs 2*w for non-self-loop).
+                let tw = if !is_both {
+                    raw_w
+                } else if target == u {
+                    if use_edge_weights { raw_w } else { 0.5f64 }
+                } else {
+                    if use_edge_weights { 2.0f64 * raw_w } else { 1.0f64 }
+                }
+                let prev_opt = edge_map.lookup(target)
+                if prev_opt is .Some(prev) {
+                    edge_map.insert(target, prev + tw)
+                } else {
+                    edge_map.insert(target, tw)
+                    unique_targets.push(target)
+                }
+                sum_w += tw
+            }
+        }
+        unique_targets.sort()
+        for ti in 0u64..unique_targets.len() {
+            let v = unique_targets[ti]
+            let w = edge_map.get(v) ?? 0.0f64
+            tr_targets.push(v)
+            tr_weights.push(w)
+        }
+        out_weight[u_idx] = sum_w
+    }
+    tr_offsets[active_count] = tr_targets.len().to_u32()
+
+    let converged = false
+    let iter: u32 = 0u32
+    while iter < max_iters {
+        iter += 1u32
+        let dangling_mass = 0.0f64
+        for ai in 0u64..active_count {
+            let u = active_nodes[ai].to_u64()
+            if out_weight[u] == 0.0f64 {
+                dangling_mass += score[u]
+            }
+        }
+        let base_factor = (1.0f64 - damping) + damping * dangling_mass
+        for ai in 0u64..active_count {
+            let u = active_nodes[ai].to_u64()
+            contrib[u] = 0.0f64
+        }
+
+        for ai in 0u64..active_count {
+            let u = active_nodes[ai].to_u64()
+            let ow = out_weight[u]
+            if ow <= 0.0f64 {
+                continue
+            }
+            let src_score = score[u]
+            let s = tr_offsets[ai].to_u64()
+            let e = tr_offsets[ai + 1u64].to_u64()
+            if use_edge_weights {
+                for p in s..e {
+                    let v = tr_targets[p].to_u64()
+                    contrib[v] = contrib[v] + (src_score * (tr_weights[p] / ow))
+                }
+            } else {
+                for p in s..e {
+                    let v = tr_targets[p].to_u64()
+                    contrib[v] = contrib[v] + (src_score * tr_weights[p] / ow)
+                }
+            }
+        }
+
+        for ai in 0u64..active_count {
+            let u = active_nodes[ai].to_u64()
+            next_score[u] = pers[u] * base_factor + damping * contrib[u]
+        }
+
+        let max_diff = f64_max_abs_diff(score.view_of(), next_score.view_of())
+        let tmp = score
+        score = next_score
+        next_score = tmp
+
+        if max_diff <= tolerance {
+            converged = true
+            break
+        }
+    }
+
+    if !converged {
+        return .Err(STATUS_NO_CONVERGENCE)
+    }
+
+    let results: Vec<PageRankEntry> = Vec.with_capacity<PageRankEntry>(active_count)
+    for ai in 0u64..active_count {
+        let u = active_nodes[ai]
+        results.push(PageRankEntry { node: u, score: score[u.to_u64()] })
+    }
+
+    results.sort_by { a, b =>
+        if a.score != b.score {
+            if a.score > b.score { Ordering.Less } else { Ordering.Greater }
+        } else {
+            let ra = g.vertex_rank[a.node.to_u64()]
+            let rb = g.vertex_rank[b.node.to_u64()]
+            if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+
+    if top_k > 0u32 && top_k.to_u64() < results.len() {
+        results.truncate(top_k.to_u64())
+    }
+    .Ok(results)
+}
+
+@derive(Copy)
+pub struct WccEntry {
+    pub node: u32
+    pub component: u32
+    pub size: u32
+}
+
+priv fn uf_find(mut parent: Vec<u32>, start: u32) -> u32 {
+    let root = start
+    while parent[root.to_u64()] != root {
+        root = parent[root.to_u64()]
+    }
+    let cur = start
+    while parent[cur.to_u64()] != root {
+        let nxt = parent[cur.to_u64()]
+        parent[cur.to_u64()] = root
+        cur = nxt
+    }
+    root
+}
+
+// Weakly Connected Components via Union-Find with min vertex_rank representative.
+pub fn csr_wcc_impl(
+    g: SemanticCsr,
+    node_kind_mask: u64,
+    edge_kind_mask: u64,
+    resolve_identity: bool,
+    min_size: u32
+) -> Vec<WccEntry> {
+    let scope = compute_active_scope(g, node_kind_mask, resolve_identity)
+    let n = g.node_count.to_u64()
+    if n == 0u64 {
+        return []
+    }
+
+    let parent = Vec.with_capacity<u32>(n)
+    let rep = Vec.with_capacity<u32>(n)
+    for u in 0u64..n {
+        let u32_id = u.to_u32()
+        parent.push(u32_id)
+        rep.push(u32_id)
+    }
+
+    for u in 0u64..n {
+        if scope[u] == 0u8 {
+            continue
+        }
+        let u32_id = u.to_u32()
+        for_each_semantic_edge(g, u32_id, edge_kind_mask, edge_kind_mask, resolve_identity) { target, _eid, _w, _rev =>
+            if target < g.node_count && scope[target.to_u64()] != 0u8 {
+                let ru = uf_find(mut parent, u32_id)
+                let rv = uf_find(mut parent, target)
+                if ru != rv {
+                    let best = if g.vertex_rank[rep[ru.to_u64()].to_u64()] < g.vertex_rank[rep[rv.to_u64()].to_u64()] {
+                        rep[ru.to_u64()]
+                    } else {
+                        rep[rv.to_u64()]
+                    }
+                    parent[rv.to_u64()] = ru
+                    rep[ru.to_u64()] = best
+                }
+            }
+        }
+    }
+
+    let comp_sizes = Vec.filled<u32>(n, 0u32)
+    let roots = Vec.filled<u32>(n, INVALID_U32)
+    for u in 0u64..n {
+        if scope[u] == 0u8 {
+            continue
+        }
+        let root = uf_find(mut parent, u.to_u32())
+        let c = rep[root.to_u64()]
+        roots[u] = c
+        comp_sizes[c.to_u64()] = comp_sizes[c.to_u64()] + 1u32
+    }
+
+    let min_req = if min_size > 1u32 { min_size } else { 1u32 }
+    let out: Vec<WccEntry> = []
+    for u in 0u64..n {
+        if scope[u] == 0u8 {
+            continue
+        }
+        let c = roots[u]
+        let sz = comp_sizes[c.to_u64()]
+        if sz >= min_req {
+            out.push(WccEntry { node: u.to_u32(), component: c, size: sz })
+        }
+    }
+
+    out.sort_by { a, b =>
+        let rca = g.vertex_rank[a.component.to_u64()]
+        let rcb = g.vertex_rank[b.component.to_u64()]
+        if rca != rcb {
+            if rca < rcb { Ordering.Less } else { Ordering.Greater }
+        } else {
+            let rna = g.vertex_rank[a.node.to_u64()]
+            let rnb = g.vertex_rank[b.node.to_u64()]
+            if rna < rnb { Ordering.Less } else if rna > rnb { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct SccEntry {
+    pub node: u32
+    pub component: u32
+    pub size: u32
+    pub has_cycle: u32
+}
+
+@derive(Copy)
+priv struct TarjanFrame {
+    pub node: u32
+    pub edge_idx: u64
+}
+
+// Iterative Tarjan SCC over directed semantic subgraph.
+priv fn run_tarjan_components(
+    g: SemanticCsr,
+    scope: [u8],
+    adj: Vec<Vec<u32>>
+) -> Vec<Vec<u32>> {
+    let n = g.node_count.to_u64()
+    let index_arr = Vec.filled<u32>(n, INVALID_U32)
+    let lowlink = Vec.filled<u32>(n, 0u32)
+    let on_stack = Vec.filled<u8>(n, 0u8)
+    let tarjan_stack: Vec<u32> = []
+    let call_stack: Vec<TarjanFrame> = []
+    let components: Vec<Vec<u32>> = []
+    let next_index: u32 = 0u32
+
+    for start_u64 in 0u64..n {
+        if scope[start_u64] == 0u8 || index_arr[start_u64] != INVALID_U32 {
+            continue
+        }
+        let start = start_u64.to_u32()
+        index_arr[start_u64] = next_index
+        lowlink[start_u64] = next_index
+        next_index += 1u32
+        tarjan_stack.push(start)
+        on_stack[start_u64] = 1u8
+        call_stack.push(TarjanFrame { node: start, edge_idx: 0u64 })
+
+        while call_stack.len() > 0u64 {
+            let top_idx = call_stack.len() - 1u64
+            let frame = call_stack[top_idx]
+            let v = frame.node
+            let v_idx = v.to_u64()
+            let ei = frame.edge_idx
+            let deg = adj[v_idx].len()
+
+            if ei < deg {
+                call_stack[top_idx] = TarjanFrame { node: v, edge_idx: ei + 1u64 }
+                let w = adj[v_idx][ei]
+                let w_idx = w.to_u64()
+                if index_arr[w_idx] == INVALID_U32 {
+                    index_arr[w_idx] = next_index
+                    lowlink[w_idx] = next_index
+                    next_index += 1u32
+                    tarjan_stack.push(w)
+                    on_stack[w_idx] = 1u8
+                    call_stack.push(TarjanFrame { node: w, edge_idx: 0u64 })
+                } else if on_stack[w_idx] != 0u8 {
+                    if index_arr[w_idx] < lowlink[v_idx] {
+                        lowlink[v_idx] = index_arr[w_idx]
+                    }
+                }
+            } else {
+                call_stack.truncate(top_idx)
+                if lowlink[v_idx] == index_arr[v_idx] {
+                    let comp: Vec<u32> = []
+                    loop () {
+                        let sl = tarjan_stack.len()
+                        if sl == 0u64 {
+                            break
+                        }
+                        let w = tarjan_stack[sl - 1u64]
+                        tarjan_stack.truncate(sl - 1u64)
+                        on_stack[w.to_u64()] = 0u8
+                        comp.push(w)
+                        if w == v {
+                            break
+                        }
+                    }
+                    components.push(move comp)
+                }
+                if call_stack.len() > 0u64 {
+                    let parent = call_stack[call_stack.len() - 1u64].node.to_u64()
+                    if lowlink[v_idx] < lowlink[parent] {
+                        lowlink[parent] = lowlink[v_idx]
+                    }
+                }
+            }
+        }
+    }
+
+    components
+}
+
+priv fn csr_tarjan_scc_impl(
+    g: SemanticCsr,
+    node_kind_mask: u64,
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: bool,
+    cycles_only: bool
+) -> Vec<SccEntry> {
+    let scope = compute_active_scope(g, node_kind_mask, resolve_identity)
+    let n = g.node_count.to_u64()
+    if n == 0u64 {
+        return []
+    }
+
+    let has_self_loop = Vec.filled<u8>(n, 0u8)
+    let adj: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    for u in 0u64..n {
+        if scope[u] == 0u8 {
+            adj.push([])
+            continue
+        }
+        let u32_id = u.to_u32()
+        let out_edges: Vec<u32> = []
+        for_each_semantic_edge(g, u32_id, fwd_mask, inv_mask, resolve_identity) { target, _eid, _w, _rev =>
+            if target < g.node_count && scope[target.to_u64()] != 0u8 {
+                if target == u32_id {
+                    has_self_loop[u] = 1u8
+                }
+                out_edges.push(target)
+            }
+        }
+        adj.push(sort_and_dedup_u32(move out_edges))
+    }
+
+    let components = run_tarjan_components(g, scope.view_of(), adj)
+    let out: Vec<SccEntry> = []
+    for ci in 0u64..components.len() {
+        let comp = components[ci].view_of()
+        let sz = comp.len()
+        if sz == 0u64 {
+            continue
+        }
+        let first = comp[0u64]
+        let cyclic = sz > 1u64 || has_self_loop[first.to_u64()] != 0u8
+        if cycles_only && !cyclic {
+            continue
+        }
+        let rep = first
+        for mi in 1u64..sz {
+            let m = comp[mi]
+            if g.vertex_rank[m.to_u64()] < g.vertex_rank[rep.to_u64()] {
+                rep = m
+            }
+        }
+        let has_cycle_u32 = if cyclic { 1u32 } else { 0u32 }
+        let sz_u32 = sz.to_u32()
+        for mi in 0u64..sz {
+            out.push(SccEntry { node: comp[mi], component: rep, size: sz_u32, has_cycle: has_cycle_u32 })
+        }
+    }
+
+    out.sort_by { a, b =>
+        let rca = g.vertex_rank[a.component.to_u64()]
+        let rcb = g.vertex_rank[b.component.to_u64()]
+        if rca != rcb {
+            if rca < rcb { Ordering.Less } else { Ordering.Greater }
+        } else {
+            let rna = g.vertex_rank[a.node.to_u64()]
+            let rnb = g.vertex_rank[b.node.to_u64()]
+            if rna < rnb { Ordering.Less } else if rna > rnb { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct CycleHop {
+    pub target: u32
+    pub edge_id: u32
+}
+
+pub struct CycleRecord {
+    pub nodes: Vec<u32>
+    pub edges: Vec<u32>
+}
+
+pub struct FindCyclesOut {
+    pub truncated: bool
+    pub cycles: Vec<CycleRecord>
+}
+
+@derive(Copy)
+priv struct CycleFrame {
+    pub node: u32
+    pub hop_idx: u64
+    pub is_start_self_only: bool
+}
+
+// Bounded shortest-first elementary directed cycle enumeration matching TypeGraph find-cycles.ts.
+pub fn csr_find_cycles_impl(
+    g: SemanticCsr,
+    node_kind_mask: u64,
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: bool,
+    max_cycles: u32,
+    max_length: u32,
+    max_steps: u32
+) -> Result<FindCyclesOut, i32> {
+    if max_cycles == 0u32 || max_length == 0u32 || max_steps == 0u32 {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    let scope = compute_active_scope(g, node_kind_mask, resolve_identity)
+    let n = g.node_count.to_u64()
+    if n == 0u64 {
+        return .Ok(FindCyclesOut { truncated: false, cycles: [] })
+    }
+
+    // Build deduplicated directed adjacency for Tarjan SCC + parallel-edge best representative
+    let tarjan_adj: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let has_self_loop = Vec.filled<u8>(n, 0u8)
+    for u in 0u64..n {
+        if scope[u] == 0u8 {
+            tarjan_adj.push([])
+            continue
+        }
+        let u32_id = u.to_u32()
+        let out_t: Vec<u32> = []
+        for_each_semantic_edge(g, u32_id, fwd_mask, inv_mask, resolve_identity) { target, _eid, _w, _rev =>
+            if target < g.node_count && scope[target.to_u64()] != 0u8 {
+                if target == u32_id {
+                    has_self_loop[u] = 1u8
+                }
+                out_t.push(target)
+            }
+        }
+        tarjan_adj.push(sort_and_dedup_u32(move out_t))
+    }
+
+    let components = run_tarjan_components(g, scope.view_of(), tarjan_adj)
+
+    // Assign SCC IDs only to cyclic components
+    let comp_of = Vec.filled<u32>(n, INVALID_U32)
+    let starts: Vec<u32> = []
+    for ci in 0u64..components.len() {
+        let comp = components[ci].view_of()
+        if comp.len() == 0u64 {
+            continue
+        }
+        let cyclic = comp.len() > 1u64 || has_self_loop[comp[0u64].to_u64()] != 0u8
+        if !cyclic {
+            continue
+        }
+        let cid = ci.to_u32()
+        for mi in 0u64..comp.len() {
+            let m = comp[mi]
+            comp_of[m.to_u64()] = cid
+            starts.push(m)
+        }
+    }
+
+    if starts.len() == 0u64 {
+        return .Ok(FindCyclesOut { truncated: false, cycles: [] })
+    }
+
+    starts.sort_by { a, b =>
+        let ra = g.vertex_rank[a.to_u64()]
+        let rb = g.vertex_rank[b.to_u64()]
+        if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    // Build intra-SCC representative outgoing hops (min edge_rank per target, sorted by target vertex_rank)
+    let outgoing: Vec<Vec<CycleHop>> = Vec.with_capacity<Vec<CycleHop>>(n)
+    let incoming: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let self_loop_edge = Vec.filled<u32>(n, INVALID_U32)
+    let active_incoming = Vec.filled<u32>(n, 0u32)
+    for _ in 0u64..n {
+        outgoing.push([])
+        incoming.push([])
+    }
+
+    for si in 0u64..starts.len() {
+        let u = starts[si]
+        let u_idx = u.to_u64()
+        let cid = comp_of[u_idx]
+        let best_hops: Map<u32, u32> = Map.new<u32, u32>()
+        for_each_semantic_edge(g, u, fwd_mask, inv_mask, resolve_identity) { target, eid, _w, _rev =>
+            if target < g.node_count && comp_of[target.to_u64()] == cid {
+                let er = if eid.to_u64() < g.edge_rank.len() { g.edge_rank[eid.to_u64()] } else { eid }
+                if best_hops.lookup(target) is .Some(prev_eid) {
+                    let pr = if prev_eid.to_u64() < g.edge_rank.len() { g.edge_rank[prev_eid.to_u64()] } else { prev_eid }
+                    if er < pr {
+                        best_hops.insert(target, eid)
+                    }
+                } else {
+                    best_hops.insert(target, eid)
+                }
+            }
+        }
+        let hops: Vec<CycleHop> = []
+        best_hops.for_each { t, eid =>
+            hops.push(CycleHop { target: t, edge_id: eid })
+        }
+        hops.sort_by { a, b =>
+            let ra = g.vertex_rank[a.target.to_u64()]
+            let rb = g.vertex_rank[b.target.to_u64()]
+            if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater } else { Ordering.Equal }
+        }
+        for hi in 0u64..hops.len() {
+            let h = hops[hi]
+            if h.target == u {
+                self_loop_edge[u_idx] = h.edge_id
+            } else {
+                incoming[h.target.to_u64()].push(u)
+                active_incoming[h.target.to_u64()] = active_incoming[h.target.to_u64()] + 1u32
+            }
+        }
+        outgoing[u_idx] = hops
+    }
+
+    // Cycles bucketed by length 1..=max_length
+    let max_len_u64 = max_length.to_u64()
+    let buckets: Vec<Vec<CycleRecord>> = Vec.with_capacity<Vec<CycleRecord>>(max_len_u64 + 1u64)
+    for _ in 0u64..(max_len_u64 + 1u64) {
+        buckets.push([])
+    }
+    let cycle_count: u32 = 0u32
+    let truncated = false
+    let remaining_steps = max_steps
+    let on_path = Vec.filled<u8>(n, 0u8)
+
+    // Reusable reverse-distance BFS buffers (generation stamped)
+    let dist_gen: u32 = 0u32
+    let ret_gen = Vec.filled<u32>(n, 0u32)
+    let ret_dist = Vec.filled<u32>(n, INVALID_U32)
+
+    for si in 0u64..starts.len() {
+        let start = starts[si]
+        let start_idx = start.to_u64()
+        let full_start = max_length > 1u32 && active_incoming[start_idx] > 0u32
+        let has_sl = self_loop_edge[start_idx] != INVALID_U32
+        if !full_start && !has_sl {
+            continue
+        }
+        if full_start && outgoing[start_idx].len() == 0u64 {
+            continue
+        }
+
+        let stack: Vec<CycleFrame> = []
+        let path_nodes: Vec<u32> = []
+        let path_edges: Vec<u32> = []
+        let ret_computed = false
+
+        stack.push(CycleFrame { node: start, hop_idx: 0u64, is_start_self_only: !full_start })
+        path_nodes.push(start)
+        on_path[start_idx] = 1u8
+
+        while stack.len() > 0u64 {
+            let top_i = stack.len() - 1u64
+            let frame = stack[top_i]
+            let u = frame.node
+            let u_idx = u.to_u64()
+
+            let hop_opt: Option<CycleHop> = if frame.is_start_self_only {
+                if frame.hop_idx == 0u64 {
+                    stack[top_i] = CycleFrame { node: u, hop_idx: 1u64, is_start_self_only: true }
+                    .Some(CycleHop { target: u, edge_id: self_loop_edge[u_idx] })
+                } else {
+                    .None
+                }
+            } else {
+                if frame.hop_idx < outgoing[u_idx].len() {
+                    let h = outgoing[u_idx][frame.hop_idx]
+                    stack[top_i] = CycleFrame { node: u, hop_idx: frame.hop_idx + 1u64, is_start_self_only: false }
+                    .Some(h)
+                } else {
+                    .None
+                }
+            }
+
+            let .Some(hop) = hop_opt else {
+                stack.truncate(top_i)
+                on_path[u_idx] = 0u8
+                if path_nodes.len() > 0u64 {
+                    path_nodes.truncate(path_nodes.len() - 1u64)
+                }
+                if path_edges.len() > 0u64 {
+                    path_edges.truncate(path_edges.len() - 1u64)
+                }
+                continue
+            }
+
+            if remaining_steps < 1u32 {
+                return .Err(STATUS_SEARCH_LIMIT)
+            }
+            remaining_steps -= 1u32
+
+            // Compute current longest kept length and search bound
+            let longest_kept: u32 = 0u32
+            if cycle_count > 0u32 {
+                let l = max_len_u64
+                while l >= 1u64 {
+                    if buckets[l].len() > 0u64 {
+                        longest_kept = l.to_u32()
+                        break
+                    }
+                    l -= 1u64
+                }
+            }
+            let bound = if cycle_count < max_cycles || !truncated {
+                max_length
+            } else if longest_kept > 0u32 {
+                longest_kept - 1u32
+            } else {
+                0u32
+            }
+
+            let cur_len = stack.len().to_u32()
+            if hop.target == start {
+                if cur_len > bound {
+                    continue
+                }
+                if cycle_count == max_cycles && cur_len >= longest_kept {
+                    truncated = true
+                    continue
+                }
+                let copy_cost = cur_len - 1u32
+                if remaining_steps < copy_cost {
+                    return .Err(STATUS_SEARCH_LIMIT)
+                }
+                remaining_steps -= copy_cost
+
+                let cyc_nodes = path_nodes.clone()
+                let cyc_edges = path_edges.clone()
+                cyc_edges.push(hop.edge_id)
+                buckets[cur_len.to_u64()].push(CycleRecord { nodes: cyc_nodes, edges: cyc_edges })
+                cycle_count += 1u32
+
+                if cycle_count > max_cycles {
+                    let evict_l = max_len_u64
+                    while evict_l >= 1u64 {
+                        let blen = buckets[evict_l].len()
+                        if blen > 0u64 {
+                            buckets[evict_l].truncate(blen - 1u64)
+                            cycle_count -= 1u32
+                            truncated = true
+                            break
+                        }
+                        evict_l -= 1u64
+                    }
+                }
+                continue
+            }
+
+            let t_idx = hop.target.to_u64()
+            if cur_len >= bound || active_incoming[t_idx] == 0u32 || on_path[t_idx] != 0u8 {
+                continue
+            }
+
+            if !ret_computed {
+                ret_computed = true
+                dist_gen += 1u32
+                ret_gen[start_idx] = dist_gen
+                ret_dist[start_idx] = 0u32
+                let q: Vec<u32> = [start]
+                let qi: u64 = 0u64
+                while qi < q.len() {
+                    let tgt = q[qi]
+                    qi += 1u64
+                    let nd = ret_dist[tgt.to_u64()] + 1u32
+                    if nd >= max_length {
+                        break
+                    }
+                    let inc_len = incoming[tgt.to_u64()].len()
+                    for ii in 0u64..inc_len {
+                        if remaining_steps < 1u32 {
+                            return .Err(STATUS_SEARCH_LIMIT)
+                        }
+                        remaining_steps -= 1u32
+                        let src = incoming[tgt.to_u64()][ii]
+                        let s_idx = src.to_u64()
+                        if active_incoming[s_idx] == 0u32 || ret_gen[s_idx] == dist_gen {
+                            continue
+                        }
+                        ret_gen[s_idx] = dist_gen
+                        ret_dist[s_idx] = nd
+                        q.push(src)
+                    }
+                }
+            }
+
+            if ret_gen[t_idx] == dist_gen && cur_len + ret_dist[t_idx] <= bound {
+                stack.push(CycleFrame { node: hop.target, hop_idx: 0u64, is_start_self_only: false })
+                path_nodes.push(hop.target)
+                path_edges.push(hop.edge_id)
+                on_path[t_idx] = 1u8
+            }
+        }
+
+        // Retire `start` and cascading vertices with zero remaining incoming non-loop hops
+        if max_length > 1u32 && active_incoming[start_idx] > 0u32 {
+            active_incoming[start_idx] = 0u32
+            let retired: Vec<u32> = [start]
+            let ri: u64 = 0u64
+            while ri < retired.len() {
+                let rv = retired[ri]
+                ri += 1u64
+                let r_idx = rv.to_u64()
+                for hi in 0u64..outgoing[r_idx].len() {
+                    let t = outgoing[r_idx][hi].target
+                    let t_idx = t.to_u64()
+                    if active_incoming[t_idx] == 0u32 {
+                        continue
+                    }
+                    active_incoming[t_idx] = active_incoming[t_idx] - 1u32
+                    if active_incoming[t_idx] == 0u32 {
+                        retired.push(t)
+                    }
+                }
+            }
+        }
+    }
+
+    let flat: Vec<CycleRecord> = []
+    for l in 1u64..(max_len_u64 + 1u64) {
+        for ci in 0u64..buckets[l].len() {
+            let rec = buckets[l][ci]
+            flat.push(CycleRecord { nodes: rec.nodes.clone(), edges: rec.edges.clone() })
+        }
+    }
+    .Ok(FindCyclesOut { truncated: truncated, cycles: flat })
+}
+
+@derive(Copy)
+pub struct LabelEntry {
+    pub node: u32
+    pub label: u32
+}
+
+// Deterministic synchronous Community Detection using Label Propagation (CDLP)
+// matching TypeGraph label-propagation.ts exact tie-break and period-2 oscillation detection.
+priv fn csr_label_propagation_impl(
+    g: SemanticCsr,
+    node_kind_mask: u64,
+    edge_kind_mask: u64,
+    resolve_identity: bool,
+    max_iters: u32,
+    throw_on_max: bool
+) -> Result<Vec<LabelEntry>, i32> {
+    if max_iters == 0u32 {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    let scope = compute_active_scope(g, node_kind_mask, resolve_identity)
+    let n = g.node_count.to_u64()
+    if n == 0u64 {
+        return .Ok([])
+    }
+
+    // Materialize symmetric deduplicated neighbors excluding self-loops
+    let neighbors: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let active_nodes: Vec<u32> = []
+    for u in 0u64..n {
+        if scope[u] == 0u8 {
+            neighbors.push([])
+            continue
+        }
+        let u32_id = u.to_u32()
+        active_nodes.push(u32_id)
+        let raw: Vec<u32> = []
+        for_each_semantic_edge(g, u32_id, edge_kind_mask, edge_kind_mask, resolve_identity) { target, _eid, _w, _rev =>
+            if target != u32_id && target < g.node_count && scope[target.to_u64()] != 0u8 {
+                raw.push(target)
+            }
+        }
+        neighbors.push(sort_and_dedup_u32(move raw))
+    }
+
+    let labels = Vec.with_capacity<u32>(n)
+    let next_labels = Vec.with_capacity<u32>(n)
+    let prev_labels = Vec.with_capacity<u32>(n)
+    for u in 0u64..n {
+        let u32_id = u.to_u32()
+        labels.push(u32_id)
+        next_labels.push(u32_id)
+        prev_labels.push(u32_id)
+    }
+
+    // Active frontier tracking: round 1 votes for all non-isolated nodes
+    let active_round = Vec.filled<u32>(n, 0u32)
+    let active_frontier: Vec<u32> = []
+    for ai in 0u64..active_nodes.len() {
+        let u = active_nodes[ai]
+        if neighbors[u.to_u64()].len() > 0u64 {
+            active_round[u.to_u64()] = 1u32
+            active_frontier.push(u)
+        }
+    }
+
+    let finish_next_round = false
+    let converged = active_frontier.len() == 0u64
+    let prev_changed: Vec<u32> = []
+
+    let iter: u32 = 0u32
+    while !converged && iter < max_iters {
+        iter += 1u32
+        let changed: Vec<u32> = []
+
+        for fi in 0u64..active_frontier.len() {
+            let u = active_frontier[fi]
+            let u_idx = u.to_u64()
+            let nbs = neighbors[u_idx].view_of()
+            let deg = nbs.len()
+            if deg == 0u64 {
+                continue
+            }
+            // Collect neighbor labels and sort by label value to count frequencies
+            let vote_labels: Vec<u32> = Vec.with_capacity<u32>(deg)
+            for ni in 0u64..deg {
+                vote_labels.push(labels[nbs[ni].to_u64()])
+            }
+            vote_labels.sort()
+
+            let best_label = vote_labels[0u64]
+            let best_count: u32 = 0u32
+            let run_label = vote_labels[0u64]
+            let run_count: u32 = 1u32
+
+            for vi in 1u64..deg {
+                let lv = vote_labels[vi]
+                if lv == run_label {
+                    run_count += 1u32
+                } else {
+                    if run_count > best_count || (run_count == best_count && g.vertex_rank[run_label.to_u64()] < g.vertex_rank[best_label.to_u64()]) {
+                        best_count = run_count
+                        best_label = run_label
+                    }
+                    run_label = lv
+                    run_count = 1u32
+                }
+            }
+            if run_count > best_count || (run_count == best_count && g.vertex_rank[run_label.to_u64()] < g.vertex_rank[best_label.to_u64()]) {
+                best_count = run_count
+                best_label = run_label
+            }
+
+            next_labels[u_idx] = best_label
+            if best_label != labels[u_idx] {
+                changed.push(u)
+            }
+        }
+
+        if changed.len() == 0u64 {
+            converged = true
+            break
+        }
+
+        // Check period-2 oscillation: exact match against labeling two rounds back
+        let oscillating = if iter >= 2u32 && changed.len() == prev_changed.len() {
+            let fwd_ok = for ci in 0u64..changed.len() {
+                let u_idx = changed[ci].to_u64()
+                if next_labels[u_idx] != prev_labels[u_idx] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if fwd_ok {
+                for ci in 0u64..prev_changed.len() {
+                    let u_idx = prev_changed[ci].to_u64()
+                    if next_labels[u_idx] != prev_labels[u_idx] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+
+        // Commit previous labels for oscillation detection and apply next_labels
+        for ci in 0u64..prev_changed.len() {
+            let u_idx = prev_changed[ci].to_u64()
+            prev_labels[u_idx] = labels[u_idx]
+        }
+        for ci in 0u64..changed.len() {
+            let u_idx = changed[ci].to_u64()
+            prev_labels[u_idx] = labels[u_idx]
+            labels[u_idx] = next_labels[u_idx]
+        }
+
+        if finish_next_round {
+            converged = true
+            break
+        }
+
+        if oscillating {
+            if throw_on_max {
+                return .Err(STATUS_OSCILLATING)
+            }
+            let remaining = max_iters - iter
+            if remaining % 2u32 == 0u32 {
+                converged = true
+                break
+            } else {
+                finish_next_round = true
+            }
+        }
+
+        if !throw_on_max && iter == max_iters {
+            converged = true
+            break
+        }
+
+        // Activate neighbors of changed nodes for next round
+        let next_round = iter + 1u32
+        let next_frontier: Vec<u32> = []
+        for ci in 0u64..changed.len() {
+            let u_idx = changed[ci].to_u64()
+            let nbs = neighbors[u_idx].view_of()
+            for ni in 0u64..nbs.len() {
+                let nb = nbs[ni]
+                let nb_idx = nb.to_u64()
+                if active_round[nb_idx] != next_round {
+                    active_round[nb_idx] = next_round
+                    next_frontier.push(nb)
+                }
+            }
+        }
+        prev_changed = changed
+        active_frontier = next_frontier
+    }
+
+    if !converged && throw_on_max {
+        return .Err(STATUS_NO_CONVERGENCE)
+    }
+
+    let out: Vec<LabelEntry> = Vec.with_capacity<LabelEntry>(active_nodes.len())
+    for ai in 0u64..active_nodes.len() {
+        let u = active_nodes[ai]
+        out.push(LabelEntry { node: u, label: labels[u.to_u64()] })
+    }
+
+    out.sort_by { a, b =>
+        let rla = g.vertex_rank[a.label.to_u64()]
+        let rlb = g.vertex_rank[b.label.to_u64()]
+        if rla != rlb {
+            if rla < rlb { Ordering.Less } else { Ordering.Greater }
+        } else {
+            let rna = g.vertex_rank[a.node.to_u64()]
+            let rnb = g.vertex_rank[b.node.to_u64()]
+            if rna < rnb { Ordering.Less } else if rna > rnb { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+    .Ok(out)
+}
