@@ -315,16 +315,25 @@ export function classifyWeightValue(raw: unknown): ClassifiedWeight {
   return { status: WEIGHT_OK, value: raw };
 }
 
+export function bq1WordCountFor(dims: number): number {
+  if (dims <= 0) return 0;
+  return Math.ceil(dims / 128) * 2;
+}
+
 export type QuantizedSq8Result = Readonly<{
   present: boolean;
   scale: number;
   normSq: number;
   codes: Int8Array;
+  bq1Words: BigUint64Array;
 }>;
+
+const EMPTY_BQ1 = new BigUint64Array(0);
 
 /**
  * Parses a raw embedding column value (SQLite JSON string or PostgreSQL number[])
- * and quantizes it into 16-byte-aligned SQ8 `Int8Array` codes in `[-127, 127]`.
+ * and quantizes it into 16-byte-aligned SQ8 `Int8Array` codes in `[-127, 127]`
+ * plus 16-byte-aligned BQ1 sign-bit `BigUint64Array` words (`v >= 0` -> bit 1).
  */
 export function parseAndQuantizeEmbeddingSq8(
   raw: unknown,
@@ -332,7 +341,13 @@ export function parseAndQuantizeEmbeddingSq8(
   stride: number,
 ): QuantizedSq8Result {
   if (raw === undefined || raw === null) {
-    return { present: false, scale: 0, normSq: 0, codes: new Int8Array(0) };
+    return {
+      present: false,
+      scale: 0,
+      normSq: 0,
+      codes: new Int8Array(0),
+      bq1Words: EMPTY_BQ1,
+    };
   }
   let values: readonly number[] | Float32Array | undefined;
   if (Array.isArray(raw)) {
@@ -346,19 +361,43 @@ export function parseAndQuantizeEmbeddingSq8(
         values = parsed as readonly number[];
       }
     } catch {
-      return { present: false, scale: 0, normSq: 0, codes: new Int8Array(0) };
+      return {
+        present: false,
+        scale: 0,
+        normSq: 0,
+        codes: new Int8Array(0),
+        bq1Words: EMPTY_BQ1,
+      };
     }
   }
   if (values?.length !== dims) {
-    return { present: false, scale: 0, normSq: 0, codes: new Int8Array(0) };
+    return {
+      present: false,
+      scale: 0,
+      normSq: 0,
+      codes: new Int8Array(0),
+      bq1Words: EMPTY_BQ1,
+    };
   }
 
+  const bq1Words = new BigUint64Array(bq1WordCountFor(dims));
   let maxAbs = 0;
   let normSq = 0;
   for (let index = 0; index < dims; index++) {
     const value = values[index];
     if (typeof value !== "number" || !Number.isFinite(value)) {
-      return { present: false, scale: 0, normSq: 0, codes: new Int8Array(0) };
+      return {
+        present: false,
+        scale: 0,
+        normSq: 0,
+        codes: new Int8Array(0),
+        bq1Words: EMPTY_BQ1,
+      };
+    }
+    if (value >= 0) {
+      const wordIndex = index >>> 6;
+      const bit = 1n << BigInt(index & 63);
+      bq1Words[wordIndex] = (bq1Words[wordIndex] ?? 0n) | bit;
     }
     const absValue = Math.abs(value);
     if (absValue > maxAbs) maxAbs = absValue;
@@ -367,7 +406,7 @@ export function parseAndQuantizeEmbeddingSq8(
 
   const codes = new Int8Array(stride);
   if (maxAbs <= 0) {
-    return { present: true, scale: 0, normSq: 0, codes };
+    return { present: true, scale: 0, normSq: 0, codes, bq1Words };
   }
 
   const scale = Math.fround(maxAbs / 127);
@@ -382,5 +421,6 @@ export function parseAndQuantizeEmbeddingSq8(
     scale,
     normSq: Math.fround(normSq),
     codes,
+    bq1Words,
   };
 }

@@ -10,6 +10,7 @@ export {
   type HybridGraphRagSubgraphEdgeRef,
   type HybridGraphRagWitnessPath,
   type LocalPersonalizedPageRankOptions,
+  type VectorPrefilterMode,
   type VectorSearchOptions,
   type VectorSearchResult,
   withBloodCsr,
@@ -24,6 +25,25 @@ export {
   type SaveSnapshotToR2Options,
   type WorkersCacheLike,
 } from "./cloudflare-snapshot";
+export {
+  createDurableObjectBloodCsr,
+  type CreateDurableObjectBloodCsrOptions,
+  type DurableObjectAlarmResult,
+  type DurableObjectBloodCsrHandle,
+  type DurableObjectPersistResult,
+  type DurableObjectReadyResult,
+  type DurableObjectSqlStorageLike,
+} from "./platforms/durable-object";
+export {
+  createNeonBloodCsr,
+  type CreateNeonBloodCsrOptions,
+  createPostgresBloodCsr,
+  type CreatePostgresBloodCsrOptions,
+  type NeonBloodCsrHandle,
+  type PostgresBloodCsrHandle,
+  type PostgresSnapshotLoadResult,
+  type PostgresSnapshotSaveResult,
+} from "./platforms/postgres";
 export { type VectorMetricName } from "./schema-discovery";
 export {
   type BloodCsrSyncMode,
@@ -32,9 +52,16 @@ export {
   type SemanticCsrSyncManagerOptions,
 } from "./sync-manager";
 export {
+  type BatchTraverseQuerySpec,
   BloodCsrStatusError,
   BloodCsrWasmEngine,
+  PREFILTER_AUTO,
+  PREFILTER_BINARY,
+  PREFILTER_NONE,
+  type RawBatchTraverseResult,
+  type RawBatchTraverseTuple,
   STATUS_BUFFER_TOO_SMALL,
+  STATUS_FALLBACK,
   STATUS_INVALID_ARG,
   STATUS_INVALID_EDGE_WEIGHT,
   STATUS_INVALID_HANDLE,

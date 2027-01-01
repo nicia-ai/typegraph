@@ -14,6 +14,7 @@ import {
 } from "@nicia-ai/typegraph/store";
 
 import {
+  bq1WordCountFor,
   classifyWeightValue,
   compareCodePoints,
   discoverEdgeWeightProperties,
@@ -221,6 +222,7 @@ export class SemanticCsrSyncManager {
   #revision = 0n;
   #journalRowCount = 0;
   #journalReady = false;
+  #dirty = false;
   #lastFingerprint: AcceleratorLiveFingerprint | undefined;
 
   #hydrations = 0;
@@ -414,7 +416,24 @@ export class SemanticCsrSyncManager {
     return this.#engine.decodeEdges(this.#handle, u32, this.#edgeKindNames);
   }
 
+  get isDirty(): boolean {
+    return this.#dirty;
+  }
+
+  get isHydrated(): boolean {
+    return (
+      this.#handle !== 0n &&
+      this.#engine !== undefined &&
+      !this.#engine.isLatched
+    );
+  }
+
+  markDirty(): void {
+    this.#dirty = true;
+  }
+
   invalidate(): void {
+    this.#dirty = false;
     this.#lastFingerprint = undefined;
     if (
       this.#engine !== undefined &&
@@ -492,6 +511,7 @@ export class SemanticCsrSyncManager {
           : { conflictingMetrics: previousConflictingMetrics }),
         }
       );
+    this.#dirty = false;
     this.#lastFingerprint = undefined;
   }
 
@@ -539,9 +559,15 @@ export class SemanticCsrSyncManager {
     const nodeIdLens = new Uint32Array(nodeCount);
 
     const vecCol = this.#vectorColumn;
+    const bq1WordCount =
+      vecCol === undefined ? 0 : bq1WordCountFor(vecCol.dims);
     const sq8Codes =
       vecCol === undefined ? undefined : (
         new Int8Array(nodeCount * vecCol.stride)
+      );
+    const bq1Words =
+      vecCol === undefined ? undefined : (
+        new BigUint64Array(nodeCount * bq1WordCount)
       );
     const vecScale =
       vecCol === undefined ? undefined : new Float32Array(nodeCount);
@@ -567,6 +593,7 @@ export class SemanticCsrSyncManager {
       if (
         vecCol !== undefined &&
         sq8Codes !== undefined &&
+        bq1Words !== undefined &&
         vecScale !== undefined &&
         vecNormSq !== undefined &&
         hasVecWords !== undefined
@@ -578,6 +605,7 @@ export class SemanticCsrSyncManager {
         );
         if (q.present) {
           sq8Codes.set(q.codes, index * vecCol.stride);
+          bq1Words.set(q.bq1Words, index * bq1WordCount);
           vecScale[index] = q.scale;
           vecNormSq[index] = q.normSq;
           hasVecWords[wordIndex] = (hasVecWords[wordIndex] ?? 0n) | bit;
@@ -670,7 +698,9 @@ export class SemanticCsrSyncManager {
       edgeCount * 26 +
       wcCount * (8 + edgeCount * 9) +
       (vecCol === undefined ? 0 : (
-        20 + nodeCount * (vecCol.stride + 8) + aliveWordCount * 8
+        20 +
+        nodeCount * (vecCol.stride + bq1WordCount * 8 + 8) +
+        aliveWordCount * 8
       ));
 
     const writer = createByteWriter(estimatedBytes);
@@ -744,6 +774,7 @@ export class SemanticCsrSyncManager {
       vecCol !== undefined &&
       vecColSpan !== undefined &&
       sq8Codes !== undefined &&
+      bq1Words !== undefined &&
       vecScale !== undefined &&
       vecNormSq !== undefined &&
       hasVecWords !== undefined
@@ -766,6 +797,9 @@ export class SemanticCsrSyncManager {
         writer.writeF32(vecNormSq[index] ?? 0);
       for (let index = 0; index < aliveWordCount; index++)
         writer.writeU64(hasVecWords[index] ?? 0n);
+      for (const word of bq1Words) {
+        writer.writeU64(word);
+      }
     }
 
     if (this.#handle !== 0n) {
@@ -775,6 +809,7 @@ export class SemanticCsrSyncManager {
     this.#revision = snapshot.revision;
     this.#journalRowCount = snapshot.journalRowCount;
     this.#journalReady = snapshot.journalReady;
+    this.#dirty = false;
     this.#hydrations += 1;
     if (!this.#journalReady) {
       this.#lastFingerprint = await readAcceleratorLiveFingerprint(ctx);
@@ -787,7 +822,7 @@ export class SemanticCsrSyncManager {
       this.#engine !== undefined &&
       !this.#engine.isLatched
     ) {
-      if (this.#syncMode === "manual") {
+      if (this.#syncMode === "manual" && !this.#dirty) {
         this.#cacheHits += 1;
         return;
       }
@@ -801,6 +836,7 @@ export class SemanticCsrSyncManager {
         }
         if (delta.changes.length === 0) {
           if (delta.journalRowCount === this.#journalRowCount) {
+            this.#dirty = false;
             this.#cacheHits += 1;
             return;
           }
@@ -822,6 +858,7 @@ export class SemanticCsrSyncManager {
 
       const fingerprint = await readAcceleratorLiveFingerprint(ctx);
       if (fingerprintsEqual(this.#lastFingerprint, fingerprint)) {
+        this.#dirty = false;
         this.#cacheHits += 1;
         return;
       }
@@ -939,7 +976,13 @@ export class SemanticCsrSyncManager {
               vecCol.dims,
               vecCol.stride,
             )
-          : { present: false, scale: 0, normSq: 0, codes: new Int8Array(0) };
+          : {
+              present: false,
+              scale: 0,
+              normSq: 0,
+              codes: new Int8Array(0),
+              bq1Words: new BigUint64Array(0),
+            };
         writer.writeU8(q.present ? 1 : 0);
         writer.writeU8(0);
         writer.writeU16(0);
@@ -953,6 +996,9 @@ export class SemanticCsrSyncManager {
               q.codes.byteLength,
             ),
           );
+          for (const word of q.bq1Words) {
+            writer.writeU64(word);
+          }
         }
       }
     }
@@ -1005,6 +1051,7 @@ export class SemanticCsrSyncManager {
     engine.applyDelta(this.#handle, writer.finish());
     this.#revision = newRevision;
     this.#journalRowCount = newJournalRowCount;
+    this.#dirty = false;
     this.#deltaSyncs += 1;
   }
 }

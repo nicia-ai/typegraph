@@ -35,7 +35,7 @@ import {
   tables as defaultTables,
 } from "@nicia-ai/typegraph/adapters/drizzle/sqlite";
 
-import { withBloodCsr } from "../../src";
+import { createDurableObjectBloodCsr, withBloodCsr } from "../../src";
 import bloodCsrWasm from "../../wasm/blood_csr.wasm";
 import type { BloodCsrDO } from "./worker";
 
@@ -440,6 +440,108 @@ describe("Cloudflare Durable Objects workerd + Blood WASM Semantic CSR", () => {
       expect(coldRag.results.map((r) => r.id)).toEqual(["p1", "p2", "t1"]);
       expect(coldRag.paths).toEqual(warmRag.paths);
       expect(coldAccel.stats().hydrations).toBe(0);
+    });
+  });
+
+  it("createDurableObjectBloodCsr provides turnkey chunked persistence, write-through dirty tracking, onAlarm(), cold-start auto-load, and store.query() pushdown in workerd", async () => {
+    await inDurableObject("do-blood-csr-turnkey", async (storage) => {
+      const db = drizzle(storage);
+      const backend = createSqliteBackend(db, { tables: defaultTables });
+      const [rawStore] = await createAdapterStoreWithSchema(
+        DoSemanticGraph,
+        backend,
+      );
+
+      const alice = await rawStore.nodes.Person.create(
+        { name: "Alice" },
+        { id: "alice" },
+      );
+      const bob = await rawStore.nodes.Engineer.create(
+        { name: "Bob" },
+        { id: "bob" },
+      );
+      await rawStore.edges.knows.create(alice, bob, { weight: 1 });
+
+      // 1. 3-line turnkey setup with opt-in alarmDelayMs
+      let scheduledAlarmTime: number | Date | undefined;
+      const trackedStorage = {
+        sql: storage.sql,
+        transactionSync: <T>(cb: () => T): T => storage.transactionSync(cb),
+        setAlarm: async (when: number | Date): Promise<void> => {
+          scheduledAlarmTime = when;
+        },
+      };
+
+      const doCsr = createDurableObjectBloodCsr(rawStore, trackedStorage, {
+        wasmModule: bloodCsrWasm,
+        alarmDelayMs: 5000,
+      });
+
+      // First read auto-hydrates (no snapshot yet) and runs recursive store.query() pushdown
+      const initialReach = await doCsr.store
+        .query()
+        .from("Person", "p")
+        .whereNode("p", (p) => p.id.eq("alice"))
+        .traverse("knows", "e", { expand: "all" })
+        .recursive({ maxHops: 2, depth: "hops" })
+        .to("Person", "f")
+        .select((ctx) => ({ id: ctx.f.id, hops: ctx.hops }))
+        .orderBy("f", "id", "asc")
+        .execute();
+      expect(initialReach).toEqual([{ id: "bob", hops: 1 }]);
+      expect(doCsr.accelerator.stats().nodeCount).toBe(2);
+
+      // 2. Write-through dirty tracking on store.nodes.*.create + store.edges.*.create
+      const carol = await doCsr.store.nodes.Engineer.create(
+        { name: "Carol" },
+        { id: "carol" },
+      );
+      await doCsr.store.edges.mentoredBy.create(carol, bob, { weight: 2 });
+      expect(scheduledAlarmTime).toBeDefined();
+
+      // Next read sees Carol via dirty-flag sync without manual invalidate()!
+      const updatedReach = await doCsr.store
+        .query()
+        .from("Person", "p")
+        .whereNode("p", (p) => p.id.eq("alice"))
+        .traverse("knows", "e", { expand: "all" })
+        .recursive({ maxHops: 3, depth: "hops" })
+        .to("Person", "f")
+        .select((ctx) => ({ id: ctx.f.id, hops: ctx.hops }))
+        .orderBy("f", "id", "asc")
+        .execute();
+      expect(updatedReach).toEqual([
+        { id: "bob", hops: 1 },
+        { id: "carol", hops: 2 },
+      ]);
+
+      // 3. Flush snapshot to chunked DO SQLite table via onAlarm()
+      const alarmResult = await doCsr.onAlarm();
+      expect(alarmResult.persisted).toBe(true);
+      expect(alarmResult.bytes).toBeGreaterThan(64);
+      expect(alarmResult.chunks).toBeGreaterThanOrEqual(1);
+
+      // Clean onAlarm() is a no-op
+      const cleanAlarm = await doCsr.onAlarm();
+      expect(cleanAlarm.persisted).toBe(false);
+
+      // 4. Cold-start a brand-new Durable Object instance: auto-loads from _typegraph_blood_csr_chunks!
+      const coldCsr = createDurableObjectBloodCsr(rawStore, storage, {
+        wasmModule: bloodCsrWasm,
+      });
+      const readyInfo = await coldCsr.ready();
+      expect(readyInfo.source).toBe("snapshot");
+      expect(readyInfo.bytes).toBe(alarmResult.bytes);
+      expect(coldCsr.accelerator.stats().hydrations).toBe(0);
+      expect(coldCsr.accelerator.stats().nodeCount).toBe(3);
+
+      const coldPpr = await coldCsr.store.algorithms.personalizedPageRank({
+        edges: ["knows"],
+        expandOntology: true,
+        seeds: [{ id: "alice", kind: "Person", weight: 1 }],
+      });
+      expect(coldPpr.map((entry) => entry.id)).toContain("carol");
+      expect(coldCsr.accelerator.stats().hydrations).toBe(0);
     });
   });
 });

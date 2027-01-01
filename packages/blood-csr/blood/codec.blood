@@ -5,6 +5,7 @@
 pub const SNAPSHOT_V2_HEADER_BYTES: u64 = 64u64
 pub const SNAPSHOT_V2_SECTION_COUNT: u64 = 8u64
 pub const SNAPSHOT_V2_DIR_ENTRY_BYTES: u64 = 16u64
+pub const SNAPSHOT_FLAG_HAS_BQ1: u32 = 1u32
 
 pub const TAG_STR_ARENA: u32 = 1u32
 pub const TAG_KINDS: u32 = 2u32
@@ -159,6 +160,27 @@ priv fn bulk_read_f64_vec(data: [u8], start: u64, count: u64, limit: u64) -> Opt
     .Some(out)
 }
 
+priv fn bulk_read_u64_vec(data: [u8], start: u64, count: u64, limit: u64) -> Option<Vec<u64>> {
+    let bytes = count * 8u64
+    if start > limit || bytes > limit - start {
+        return .None
+    }
+    let out = Vec.filled<u64>(count, 0u64)
+    let dst = std.Vec.view_of_mut(mut out)
+    let i: u64 = 0u64
+    while i + 2u64 <= count {
+        let v = std.simd.u64x2.load(data, start + i * 8u64)
+        std.simd.u64x2.store_slice(v, mut dst, i)
+        i += 2u64
+    }
+    while i < count {
+        let .Some(v) = read_u64_le(data, start + i * 8u64) else { return .None }
+        dst[i] = v
+        i += 1u64
+    }
+    .Some(out)
+}
+
 priv fn bulk_read_i8_vec(data: [u8], start: u64, count: u64, limit: u64) -> Option<Vec<i8>> {
     if start > limit || count > limit - start {
         return .None
@@ -227,7 +249,7 @@ pub fn export_snapshot(mut g: SemanticCsr) -> Vec<u8> {
     buf.push_u32_le(g.graph_id_off)
     buf.push_u32_le(g.graph_id_len)
     buf.push_u32_le(SNAPSHOT_V2_SECTION_COUNT.to_u32())
-    buf.push_u32_le(0u32)
+    buf.push_u32_le(SNAPSHOT_FLAG_HAS_BQ1)
 
     // Placeholder section directory (8 * 16 = 128 bytes -> offset 192, 16-byte aligned)
     let tags: Vec<u32> = [
@@ -407,7 +429,7 @@ pub fn export_snapshot(mut g: SemanticCsr) -> Vec<u8> {
         buf.push_u32_le(vc.dims)
         buf.push_u32_le(vc.stride)
         buf.push_u32_le(vc.default_metric)
-        buf.push_u32_le(0u32)
+        buf.push_u32_le(vc.bq1_word_count)
         buf.push_u32_le(0u32)
         buf.push_u32_le(0u32)
 
@@ -429,6 +451,12 @@ pub fn export_snapshot(mut g: SemanticCsr) -> Vec<u8> {
         pad_bytes_to_16(mut buf)
         for wi in 0u64..alive_w {
             let w = if wi < vc.has_vec_words.len() { vc.has_vec_words[wi] } else { 0u64 }
+            buf.push_u64_le(w)
+        }
+        pad_bytes_to_16(mut buf)
+        let total_bq1 = n * vc.bq1_word_count.to_u64()
+        for bi in 0u64..total_bq1 {
+            let w = if bi < vc.bq1_words.len() { vc.bq1_words[bi] } else { 0u64 }
             buf.push_u64_le(w)
         }
     }
@@ -474,6 +502,8 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
     let .Some(graph_id_off) = read_u32_le(data, 48u64) else { return .None }
     let .Some(graph_id_len) = read_u32_le(data, 52u64) else { return .None }
     let .Some(sec_cnt_u32) = read_u32_le(data, 56u64) else { return .None }
+    let .Some(header_flags) = read_u32_le(data, 60u64) else { return .None }
+    let has_bq1_section = (header_flags & SNAPSHOT_FLAG_HAS_BQ1) != 0u32
 
     if sec_cnt_u32.to_u64() != SNAPSHOT_V2_SECTION_COUNT {
         return .None
@@ -747,10 +777,15 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
         let .Some(dims) = read_u32_le(data, pos7 + 8u64) else { return .None }
         let .Some(stride) = read_u32_le(data, pos7 + 12u64) else { return .None }
         let .Some(default_metric) = read_u32_le(data, pos7 + 16u64) else { return .None }
+        let .Some(stored_bq1_wc) = read_u32_le(data, pos7 + 20u64) else { return .None }
         if !validate_arena_span(field_off, field_len, arena_len) {
             return .None
         }
         if dims == 0u32 || stride != vector_stride_for(dims) {
+            return .None
+        }
+        let expected_bq1_wc = bq1_word_count_for(dims)
+        if has_bq1_section && stored_bq1_wc != expected_bq1_wc {
             return .None
         }
         pos7 += 32u64
@@ -761,19 +796,26 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
         pos7 = align_up_16(pos7 + n * 4u64)
         let .Some(vec_norm_sq) = bulk_read_f32_vec(data, pos7, n, end7) else { return .None }
         pos7 = align_up_16(pos7 + n * 4u64)
-        let has_vec_words = Vec.with_capacity<u64>(alive_w)
-        for _ in 0u64..alive_w {
-            let .Some(v) = read_u64_le(data, pos7) else { return .None }
-            has_vec_words.push(v)
-            pos7 += 8u64
+        let .Some(has_vec_words) = bulk_read_u64_vec(data, pos7, alive_w, end7) else { return .None }
+        pos7 += alive_w * 8u64
+        let bq1_words = if has_bq1_section {
+            pos7 = align_up_16(pos7)
+            let total_bq1 = n * expected_bq1_wc.to_u64()
+            let .Some(loaded_bq1) = bulk_read_u64_vec(data, pos7, total_bq1, end7) else { return .None }
+            pos7 += total_bq1 * 8u64
+            loaded_bq1
+        } else {
+            derive_bq1_from_sq8(sq8_codes.view_of(), n, dims, stride, expected_bq1_wc)
         }
         vector_columns.push(VectorColumn {
             field_off: field_off,
             field_len: field_len,
             dims: dims,
             stride: stride,
+            bq1_word_count: expected_bq1_wc,
             default_metric: default_metric,
             sq8_codes: sq8_codes,
+            bq1_words: bq1_words,
             vec_scale: vec_scale,
             vec_norm_sq: vec_norm_sq,
             has_vec_words: has_vec_words,

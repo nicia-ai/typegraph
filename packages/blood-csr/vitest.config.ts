@@ -5,6 +5,18 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   resolve: {
     alias: {
+      "@nicia-ai/typegraph/adapters/drizzle/postgres/pglite": resolve(
+        import.meta.dirname,
+        "../typegraph/src/backend/postgres/pglite.ts",
+      ),
+      "@nicia-ai/typegraph/postgres/pglite": resolve(
+        import.meta.dirname,
+        "../typegraph/src/backend/postgres/pglite-store.ts",
+      ),
+      "@nicia-ai/typegraph/sqlite/local": resolve(
+        import.meta.dirname,
+        "../typegraph/src/backend/sqlite/local-store.ts",
+      ),
       "@nicia-ai/typegraph/adapters/drizzle/sqlite/local": resolve(
         import.meta.dirname,
         "../typegraph/src/backend/sqlite/local.ts",

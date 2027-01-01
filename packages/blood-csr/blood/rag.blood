@@ -57,6 +57,8 @@ pub struct HybridGraphRagParams {
     pub max_iters: u32
     pub top_k: u32
     pub max_bridge_hops: u32
+    pub prefilter_mode: u32
+    pub oversample: u32
 }
 
 // Single sparse multi-source forward BFS from all active seeds bounded by `max_hops`.
@@ -204,6 +206,8 @@ pub fn csr_hybrid_graph_rag_impl(
                 k: params.vector_seed_k,
                 has_min_score: params.has_min_score,
                 min_score: params.min_score,
+                prefilter_mode: params.prefilter_mode,
+                oversample: params.oversample,
             }
         )
         let hits = match move vec_res {

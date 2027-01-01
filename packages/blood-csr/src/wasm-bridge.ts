@@ -10,6 +10,7 @@ export const STATUS_SEARCH_LIMIT = 6;
 export const STATUS_INVALID_SNAPSHOT = 7;
 export const STATUS_NOT_FOUND = 8;
 export const STATUS_INVALID_EDGE_WEIGHT = 9;
+export const STATUS_FALLBACK = 10;
 
 export const WEIGHT_OK = 0;
 export const WEIGHT_MISSING = 1;
@@ -20,6 +21,10 @@ export const WEIGHT_OUT_OF_RANGE = 4;
 export const METRIC_COSINE = 0;
 export const METRIC_L2 = 1;
 export const METRIC_INNER_PRODUCT = 2;
+
+export const PREFILTER_AUTO = 0;
+export const PREFILTER_BINARY = 1;
+export const PREFILTER_NONE = 2;
 
 export const FUSION_RRF = 0;
 export const FUSION_WEIGHTED_SUM = 1;
@@ -296,6 +301,8 @@ type BloodCsrExports = Readonly<{
     k: number,
     hasMinScore: number,
     minScore: number,
+    prefilterMode: number,
+    oversample: number,
     outPtr: number,
     outCap: number,
     outLengthPtr: number,
@@ -314,8 +321,38 @@ type BloodCsrExports = Readonly<{
     outCap: number,
     outLengthPtr: number,
   ) => number;
+  csr_batch_traverse: (
+    handle: bigint,
+    specPtr: number,
+    specLength: number,
+    outPtr: number,
+    outCap: number,
+    outLengthPtr: number,
+  ) => number;
 }>;
 
+export type BatchTraverseQuerySpec = Readonly<{
+  minDepth: number;
+  maxDepth: number;
+  cyclePolicy: "prevent" | "allow";
+  resolveIdentity: boolean;
+  targetKindMask: bigint;
+  fwdMask: bigint;
+  invMask: bigint;
+  seeds: readonly number[];
+  targetFilterNodes?: readonly number[] | undefined;
+}>;
+
+export type RawBatchTraverseTuple = Readonly<{
+  queryIdx: number;
+  source: number;
+  target: number;
+  depth: number;
+}>;
+
+export type RawBatchTraverseResult =
+  | Readonly<{ fallback: true }>
+  | Readonly<{ fallback: false; tuples: readonly RawBatchTraverseTuple[] }>;
 export type WasmSource = Readonly<{
   /** Pre-compiled WebAssembly.Module (required in Cloudflare workerd). */
   wasmModule?: WebAssembly.Module | undefined;
@@ -1475,6 +1512,8 @@ export class BloodCsrWasmEngine {
       resolveIdentity: boolean;
       k: number;
       minScore?: number | undefined;
+      prefilterMode?: number | undefined;
+      oversample?: number | undefined;
     }>,
   ): readonly RawVectorSearchEntry[] {
     const queryBuf = this.#copyF32In(params.query);
@@ -1493,6 +1532,8 @@ export class BloodCsrWasmEngine {
             params.k,
             params.minScore === undefined ? 0 : 1,
             params.minScore ?? 0,
+            params.prefilterMode ?? PREFILTER_AUTO,
+            params.oversample ?? 16,
             ptr,
             cap,
             lengthPtr,
@@ -1537,12 +1578,14 @@ export class BloodCsrWasmEngine {
       maxIters: number;
       topK: number;
       maxBridgeHops: number;
+      prefilterMode?: number | undefined;
+      oversample?: number | undefined;
       query: Float32Array;
       explicitSeeds: Uint32Array;
       explicitSeedWeights: Float64Array;
     }>,
   ): RawHybridGraphRagResult {
-    const config = new Uint8Array(132);
+    const config = new Uint8Array(140);
     const cv = new DataView(config.buffer);
     cv.setUint32(0, params.vectorColIdx >>> 0, true);
     cv.setUint32(4, params.metric >>> 0, true);
@@ -1566,6 +1609,8 @@ export class BloodCsrWasmEngine {
     cv.setUint32(116, params.topK >>> 0, true);
     cv.setUint32(120, params.maxBridgeHops >>> 0, true);
     cv.setFloat64(124, params.approxEpsilon, true);
+    cv.setUint32(132, (params.prefilterMode ?? PREFILTER_AUTO) >>> 0, true);
+    cv.setUint32(136, (params.oversample ?? 16) >>> 0, true);
 
     const cfgBuf = this.#copyU8In(config);
     const queryBuf = this.#copyF32In(params.query);
@@ -1655,6 +1700,92 @@ export class BloodCsrWasmEngine {
         this.#free(seedsBuf.ptr, seedsBuf.bytes);
         this.#free(seedWeightsBuf.ptr, seedWeightsBuf.bytes);
       }
+    }
+  }
+
+  batchTraverse(
+    handle: bigint,
+    specs: readonly BatchTraverseQuerySpec[],
+    maxTuples = 100_000,
+  ): RawBatchTraverseResult {
+    let totalBytes = 8;
+    for (const spec of specs) {
+      totalBytes +=
+        44 + spec.seeds.length * 4 + (spec.targetFilterNodes?.length ?? 0) * 4;
+    }
+    const payload = new Uint8Array(totalBytes);
+    const view = new DataView(payload.buffer);
+    let offset = 0;
+    view.setUint32(offset, specs.length >>> 0, true);
+    offset += 4;
+    view.setUint32(offset, maxTuples >>> 0, true);
+    offset += 4;
+
+    for (const spec of specs) {
+      view.setUint32(offset, spec.minDepth >>> 0, true);
+      view.setUint32(offset + 4, spec.maxDepth >>> 0, true);
+      view.setUint8(offset + 8, spec.cyclePolicy === "allow" ? 1 : 0);
+      view.setUint8(offset + 9, spec.resolveIdentity ? 1 : 0);
+      view.setUint8(offset + 10, spec.targetFilterNodes === undefined ? 0 : 1);
+      view.setUint8(offset + 11, 0);
+      view.setBigUint64(offset + 12, spec.targetKindMask, true);
+      view.setBigUint64(offset + 20, spec.fwdMask, true);
+      view.setBigUint64(offset + 28, spec.invMask, true);
+      view.setUint32(offset + 36, spec.seeds.length >>> 0, true);
+      offset += 40;
+      for (const seed of spec.seeds) {
+        view.setUint32(offset, seed >>> 0, true);
+        offset += 4;
+      }
+      const tf = spec.targetFilterNodes ?? [];
+      view.setUint32(offset, tf.length >>> 0, true);
+      offset += 4;
+      for (const target of tf) {
+        view.setUint32(offset, target >>> 0, true);
+        offset += 4;
+      }
+    }
+
+    const specBuf = this.#copyU8In(payload);
+    try {
+      const { status, bytes } = this.#callIntoScratchWithStatus(
+        "csr_batch_traverse",
+        STATUS_FALLBACK,
+        (ptr, cap, lengthPtr) =>
+          this.#exports.csr_batch_traverse(
+            handle,
+            specBuf.ptr,
+            specBuf.len,
+            ptr,
+            cap,
+            lengthPtr,
+          ),
+      );
+      if (status === STATUS_FALLBACK) {
+        return { fallback: true };
+      }
+      if (status !== STATUS_OK) {
+        throw new BloodCsrStatusError("csr_batch_traverse", status);
+      }
+      const outView = new DataView(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength,
+      );
+      const count = outView.getUint32(0, true);
+      const tuples: RawBatchTraverseTuple[] = [];
+      for (let index = 0; index < count; index++) {
+        const base = 4 + index * 16;
+        tuples.push({
+          queryIdx: outView.getUint32(base, true),
+          source: outView.getUint32(base + 4, true),
+          target: outView.getUint32(base + 8, true),
+          depth: outView.getUint32(base + 12, true),
+        });
+      }
+      return { fallback: false, tuples };
+    } finally {
+      if (!this.#latched) this.#free(specBuf.ptr, specBuf.len);
     }
   }
 }

@@ -5,6 +5,10 @@ import {
 } from "../../backend/types";
 import type { GraphDef } from "../../core/define-graph";
 import { resolveGraphVectorSlots } from "../../core/embedding";
+import {
+  type AcceleratorQueryInspection,
+  inspectExecutableQueryForAccelerator,
+} from "../../query/builder/executable-query";
 import { compileKindFilter } from "../../query/compiler/predicate-utils";
 import {
   resolveRevisionChangesTableName,
@@ -71,6 +75,29 @@ import type {
 export type AcceleratorOutcome<T> =
   Readonly<{ handled: true; value: T }> | Readonly<{ handled: false }>;
 
+export {
+  type AcceleratorQueryInspection,
+  inspectExecutableQueryForAccelerator as inspectAcceleratorQuery,
+} from "../../query/builder/executable-query";
+
+/**
+ * Optional query & `batchOnce()` recursive traversal pushdown seam.
+ *
+ * Returning `{ handled: false }` guarantees no partial side effect and routes
+ * execution untouched through TypeGraph's portable SQL compiler.
+ */
+export type GraphQueryPushdownAccelerator = Readonly<{
+  executeQuery?: (
+    ctx: AlgorithmContext,
+    query: AcceleratorQueryInspection,
+  ) => Promise<AcceleratorOutcome<readonly unknown[]>>;
+  executeBatchOnce?: (
+    ctx: AlgorithmContext,
+    queries: readonly AcceleratorQueryInspection[],
+    options?: unknown,
+  ) => Promise<AcceleratorOutcome<readonly (readonly unknown[])[]>>;
+}>;
+
 /**
  * Experimental pluggable accelerator seam for TypeGraph store algorithms.
  *
@@ -80,6 +107,7 @@ export type AcceleratorOutcome<T> =
  */
 export type GraphAlgorithmAccelerator<G extends GraphDef = GraphDef> =
   Readonly<{
+    queryPushdown?: GraphQueryPushdownAccelerator | undefined;
     shortestPath?: (
       ctx: AlgorithmContext,
       from: NodeIdentifier,
@@ -160,8 +188,78 @@ export type AcceleratableStore<G extends GraphDef = GraphDef> = Readonly<{
   [STORE_RUNTIME]?: StoreRuntime<G>;
 }>;
 
+const ACCELERATED_QUERY_RAW = Symbol("TYPEGRAPH_ACCELERATED_QUERY_RAW");
+const BATCH_READ_PROBE_SENTINEL = Symbol("TYPEGRAPH_BATCH_READ_PROBE_SENTINEL");
+
+function unwrapAcceleratedValue<T>(value: T): T {
+  if (typeof value !== "object" || value === null) return value;
+  const raw = (value as Readonly<Record<symbol, unknown>>)[
+    ACCELERATED_QUERY_RAW
+  ];
+  return (raw === undefined ? value : raw) as T;
+}
+
+function wrapQueryBuilderForPushdown(
+  target: object,
+  pushdown: GraphQueryPushdownAccelerator,
+  ctx: AlgorithmContext,
+): object {
+  return new Proxy(target, {
+    get(object, property) {
+      if (property === ACCELERATED_QUERY_RAW) {
+        return object;
+      }
+      if (property === "execute" && pushdown.executeQuery !== undefined) {
+        const inspect = inspectExecutableQueryForAccelerator(object);
+        if (inspect !== undefined) {
+          const executePushdown = pushdown.executeQuery;
+          const nativeExecute = Reflect.get(object, property, object) as (
+            ...args: readonly unknown[]
+          ) => Promise<readonly unknown[]>;
+          return async (...args: readonly unknown[]): Promise<unknown> => {
+            if (args.length === 0) {
+              const outcome = await executePushdown(ctx, inspect);
+              if (outcome.handled) {
+                return outcome.value;
+              }
+            }
+            return Reflect.apply(nativeExecute, object, args);
+          };
+        }
+      }
+      const value: unknown = Reflect.get(object, property, object);
+      if (typeof value === "function") {
+        const method = value as (...args: readonly unknown[]) => unknown;
+        return (...args: readonly unknown[]): unknown => {
+          const unwrappedArguments = args.map((argument) =>
+            unwrapAcceleratedValue(argument),
+          );
+          const result = Reflect.apply(method, object, unwrappedArguments);
+          if (
+            typeof result === "object" &&
+            result !== null &&
+            !(result instanceof Promise) &&
+            property !== "toAst" &&
+            property !== "toSQL" &&
+            property !== "compile" &&
+            property !== "compileNodeCandidateIds" &&
+            property !== "compileOneStatementBatchItem" &&
+            property !== "oneStatementBatchProvenance" &&
+            property !== "toNodeCandidateSelection"
+          ) {
+            return wrapQueryBuilderForPushdown(result, pushdown, ctx);
+          }
+          return result;
+        };
+      }
+      return value;
+    },
+  });
+}
+
 /**
- * Returns a lightweight Store facade that routes `store.algorithms` through
+ * Returns a lightweight Store facade that routes `store.algorithms` (and
+ * optionally `store.query()` / `store.batchOnce()` recursive pushdown) through
  * `accelerator` while forwarding every other property and method to `store`.
  *
  * Uncommitted transaction views created via `store.transaction(...)` or
@@ -175,22 +273,94 @@ export function withGraphAccelerator<
   accelerator: GraphAlgorithmAccelerator<TStore["graph"]>,
 ): TStore {
   const runtime = storeRuntime(store);
+  const ctx = createAcceleratorContext(store);
   const acceleratedAlgorithms: ResolvedGraphAlgorithms<TStore["graph"]> =
     createGraphAlgorithms<TStore["graph"]>({
       graphId: store.graphId,
       graph: store.graph,
       registry: store.registry,
-      backend: storeBackend(store),
+      backend: ctx.backend,
       schema: store.revisionSchema,
       recordedReadBinding: runtime.recordedReadBinding,
       defaultTemporalMode: store.graph.defaults.temporalMode,
       accelerator: accelerator,
     });
+  const queryPushdown = accelerator.queryPushdown;
 
   return new Proxy(store, {
     get(target, property) {
       if (property === "algorithms") {
         return acceleratedAlgorithms;
+      }
+      if (property === "query" && queryPushdown?.executeQuery !== undefined) {
+        const nativeQuery = Reflect.get(target, property, target) as (
+          ...args: readonly unknown[]
+        ) => unknown;
+        return (...args: readonly unknown[]): unknown => {
+          const builder = Reflect.apply(nativeQuery, target, args);
+          if (typeof builder === "object" && builder !== null) {
+            return wrapQueryBuilderForPushdown(builder, queryPushdown, ctx);
+          }
+          return builder;
+        };
+      }
+      if (
+        property === "batchOnce" &&
+        queryPushdown?.executeBatchOnce !== undefined
+      ) {
+        const executeBatchOnce = queryPushdown.executeBatchOnce;
+        const nativeBatchOnce = Reflect.get(target, property, target) as (
+          build: (read: unknown) => readonly unknown[],
+          options?: unknown,
+        ) => Promise<unknown>;
+        return async (
+          build: (read: unknown) => readonly unknown[],
+          options?: unknown,
+        ): Promise<unknown> => {
+          const state = { usedBuilderRead: false };
+          const probeReadBuilder = {
+            neighbors: (): unknown => {
+              state.usedBuilderRead = true;
+              return { [BATCH_READ_PROBE_SENTINEL]: true };
+            },
+            countNeighbors: (): unknown => {
+              state.usedBuilderRead = true;
+              return { [BATCH_READ_PROBE_SENTINEL]: true };
+            },
+            subgraph: (): unknown => {
+              state.usedBuilderRead = true;
+              return { [BATCH_READ_PROBE_SENTINEL]: true };
+            },
+          };
+          const built: unknown = build(probeReadBuilder);
+          if (state.usedBuilderRead || !Array.isArray(built)) {
+            return Reflect.apply(nativeBatchOnce, target, [build, options]);
+          }
+          const builtItems = built as readonly unknown[];
+          const unwrapped = builtItems.map((item) =>
+            unwrapAcceleratedValue(item),
+          );
+          const inspections: AcceleratorQueryInspection[] = [];
+          let allExecutable = unwrapped.length > 0;
+          for (const item of unwrapped) {
+            const inspected = inspectExecutableQueryForAccelerator(item);
+            if (inspected === undefined) {
+              allExecutable = false;
+              break;
+            }
+            inspections.push(inspected);
+          }
+          if (allExecutable) {
+            const outcome = await executeBatchOnce(ctx, inspections, options);
+            if (outcome.handled) {
+              return outcome.value;
+            }
+          }
+          return Reflect.apply(nativeBatchOnce, target, [
+            () => unwrapped,
+            options,
+          ]);
+        };
       }
       const value: unknown = Reflect.get(target, property, target);
       if (typeof value === "function") {
@@ -799,6 +969,64 @@ export async function readAcceleratorEntitiesForHydration(
   return { nodes, edges };
 }
 
+export type AcceleratorHydratedNodeRow = Readonly<{
+  id: string;
+  kind: string;
+  props: StoreNodeRow["props"];
+  version: number;
+  valid_from: string | null;
+  valid_to: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}>;
+
+/**
+ * Hydrates full raw node rows for a set of `(kind, id)` keys in **one single
+ * flat non-recursive SQL SELECT** using the dialect's `inListParameter`
+ * (`= ANY($1)` on PostgreSQL/PGlite, `json_each` on SQLite).
+ */
+export async function readAcceleratorNodeRowsByKeys(
+  ctx: AlgorithmContext,
+  keys: readonly Readonly<{ kind: string; id: string }>[],
+): Promise<readonly AcceleratorHydratedNodeRow[]> {
+  if (keys.length === 0) return [];
+  const uniqueIds = [...new Set(keys.map((key) => key.id))];
+  const requested = new Set(
+    keys.map((key) => JSON.stringify([key.kind, key.id])),
+  );
+  const query = withPinnedReadInstant(() => {
+    const now = currentReadInstant();
+    const nodeFilter = compileTemporalFilter({
+      mode: "current",
+      tableAlias: "n",
+      currentTimestamp: now,
+    });
+    return sql`
+      SELECT
+        n.id,
+        n.kind,
+        n.props,
+        n.version,
+        n.valid_from,
+        n.valid_to,
+        n.created_at,
+        n.updated_at,
+        n.deleted_at
+      FROM ${ctx.schema.nodesTable} n
+      WHERE n.graph_id = ${ctx.graphId}
+        AND ${ctx.dialect.inListParameter(sql`n.id`, sql`${ctx.dialect.packListValue(uniqueIds)}`, { negated: false, elementType: undefined })}
+        AND ${nodeFilter}
+    `;
+  });
+  const rows = await ctx.backend.execute<AcceleratorHydratedNodeRow>(
+    asCompiledReadRowsSql(query),
+  );
+  return rows.filter((row) =>
+    requested.has(JSON.stringify([row.kind, row.id])),
+  );
+}
+
 /** Reads the current `identityClosure` table for delta sync after identity writes. */
 export async function readAcceleratorIdentityClosure(
   ctx: AlgorithmContext,
@@ -830,7 +1058,7 @@ export async function readAcceleratorLiveFingerprint(
         SELECT
           COUNT(*) AS cnt,
           COALESCE(SUM(n.version), 0) AS vsum,
-          COALESCE(MAX(n.updated_at), '') AS max_upd
+          MAX(n.updated_at) AS max_upd
         FROM ${ctx.schema.nodesTable} n
         WHERE n.graph_id = ${ctx.graphId}
           AND ${nodeFilter}
@@ -838,8 +1066,8 @@ export async function readAcceleratorLiveFingerprint(
       edgesQuery: sql`
         SELECT
           COUNT(*) AS cnt,
-          COALESCE(MAX(e.updated_at), '') AS max_upd,
-          COALESCE(SUM(LENGTH(e.props)), 0) AS props_len_sum
+          MAX(e.updated_at) AS max_upd,
+          COALESCE(SUM(LENGTH(CAST(e.props AS TEXT))), 0) AS props_len_sum
         FROM ${ctx.schema.edgesTable} e
         WHERE e.graph_id = ${ctx.graphId}
           AND ${edgeFilter}
@@ -851,13 +1079,13 @@ export async function readAcceleratorLiveFingerprint(
     Readonly<{
       cnt: number | string;
       vsum: number | string | null;
-      max_upd: string | null;
+      max_upd: Date | string | null;
     }>
   >(asCompiledReadRowsSql(queries.nodesQuery));
   const edgeRows = await ctx.backend.execute<
     Readonly<{
       cnt: number | string;
-      max_upd: string | null;
+      max_upd: Date | string | null;
       props_len_sum: number | string | null;
     }>
   >(asCompiledReadRowsSql(queries.edgesQuery));
@@ -880,12 +1108,17 @@ export async function readAcceleratorLiveFingerprint(
     }
   }
 
+  function formatUpdatedAt(value: Date | string | null | undefined): string {
+    if (value === null || value === undefined) return "";
+    return value instanceof Date ? value.toISOString() : value;
+  }
+
   return {
     nodeCount: Number(nodeRows[0]?.cnt ?? 0),
     nodeVersionSum: Number(nodeRows[0]?.vsum ?? 0),
-    nodeMaxUpdatedAt: nodeRows[0]?.max_upd ?? "",
+    nodeMaxUpdatedAt: formatUpdatedAt(nodeRows[0]?.max_upd),
     edgeCount: Number(edgeRows[0]?.cnt ?? 0),
-    edgeMaxUpdatedAt: edgeRows[0]?.max_upd ?? "",
+    edgeMaxUpdatedAt: formatUpdatedAt(edgeRows[0]?.max_upd),
     edgePropsLengthSum: Number(edgeRows[0]?.props_len_sum ?? 0),
     identityCount,
   };

@@ -17,6 +17,7 @@ pub const STATUS_SEARCH_LIMIT: i32 = 6i32
 pub const STATUS_INVALID_SNAPSHOT: i32 = 7i32
 pub const STATUS_NOT_FOUND: i32 = 8i32
 pub const STATUS_INVALID_EDGE_WEIGHT: i32 = 9i32
+pub const STATUS_FALLBACK: i32 = 10i32
 
 pub const WEIGHT_OK: u8 = 0u8
 pub const WEIGHT_MISSING: u8 = 1u8
@@ -27,6 +28,10 @@ pub const WEIGHT_OUT_OF_RANGE: u8 = 4u8
 pub const METRIC_COSINE: u32 = 0u32
 pub const METRIC_L2: u32 = 1u32
 pub const METRIC_INNER_PRODUCT: u32 = 2u32
+
+pub const PREFILTER_AUTO: u32 = 0u32
+pub const PREFILTER_BINARY: u32 = 1u32
+pub const PREFILTER_NONE: u32 = 2u32
 
 pub const DEFAULT_COMPACT_THRESHOLD: u32 = 4096u32
 
@@ -50,8 +55,10 @@ pub struct VectorColumn {
     pub field_len: u32
     pub dims: u32
     pub stride: u32
+    pub bq1_word_count: u32
     pub default_metric: u32
     pub sq8_codes: Vec<i8>
+    pub bq1_words: Vec<u64>
     pub vec_scale: Vec<f32>
     pub vec_norm_sq: Vec<f32>
     pub has_vec_words: Vec<u64>
@@ -136,6 +143,14 @@ pub fn vector_stride_for(dims: u32) -> u32 {
         return 0u32
     }
     ((dims + 15u32) / 16u32) * 16u32
+}
+
+// 16-byte-aligned count of u64 words (multiple of 2) holding 1-bit sign codes for BQ1.
+pub fn bq1_word_count_for(dims: u32) -> u32 {
+    if dims == 0u32 {
+        return 0u32
+    }
+    ((dims + 127u32) / 128u32) * 2u32
 }
 
 pub fn kind_matches_mask(kind: u16, mask: u64) -> bool {
@@ -530,6 +545,11 @@ pub fn extend_vertex_capacity(mut g: SemanticCsr, target_count: u32) {
             vc.sq8_codes.reserve(s)
             for _ in 0u64..s {
                 vc.sq8_codes.push(0i8)
+            }
+            let bw = vc.bq1_word_count.to_u64()
+            vc.bq1_words.reserve(bw)
+            for _ in 0u64..bw {
+                vc.bq1_words.push(0u64)
             }
             vc.vec_scale.push(0.0f32)
             vc.vec_norm_sq.push(0.0f32)

@@ -38,6 +38,7 @@ import {
   withGraphAccelerator,
 } from "@nicia-ai/typegraph/store";
 
+import { createBloodCsrQueryPushdown } from "./query-pushdown";
 import {
   classifyWeightValue,
   compareCodePoints,
@@ -57,6 +58,9 @@ import {
   FUSION_RRF,
   FUSION_WEIGHTED_SUM,
   INVALID_U32,
+  PREFILTER_AUTO,
+  PREFILTER_BINARY,
+  PREFILTER_NONE,
   STATUS_NO_CONVERGENCE,
   STATUS_OSCILLATING,
   STATUS_SEARCH_LIMIT,
@@ -122,9 +126,41 @@ export type CreateBloodCsrAcceleratorOptions = WasmSource &
      * field declared on the graph's node schemas (0 overhead for non-vector graphs).
      */
     vectorField?: string | undefined;
+    /**
+     * Enables `store.query()` and `store.batchOnce()` recursive traversal
+     * pushdown into Blood WASM + single-statement flat SQL hydration (default: `true`).
+     */
+    enableQueryPushdown?: boolean | undefined;
     /** Internal test hook for load-bearing mutation checks. */
     __testMutationHook?: BloodCsrTestMutationHook | undefined;
   }>;
+
+export type VectorPrefilterMode = "auto" | "binary" | "none";
+
+const DEFAULT_BQ1_OVERSAMPLE = 16;
+
+function resolvePrefilterMode(
+  mode: VectorPrefilterMode | undefined,
+  operation: string,
+): number {
+  switch (mode ?? "auto") {
+    case "auto": {
+      return PREFILTER_AUTO;
+    }
+    case "binary": {
+      return PREFILTER_BINARY;
+    }
+    case "none": {
+      return PREFILTER_NONE;
+    }
+    default: {
+      throw new ConfigurationError(
+        `${operation} prefilter must be "auto", "binary", or "none", got ${String(mode)}.`,
+        { prefilter: mode },
+      );
+    }
+  }
+}
 
 export type VectorSearchOptions<G extends GraphDef = GraphDef> = Readonly<{
   query: readonly number[] | Float32Array;
@@ -133,6 +169,15 @@ export type VectorSearchOptions<G extends GraphDef = GraphDef> = Readonly<{
   field?: string | undefined;
   metric?: VectorMetricName | undefined;
   minScore?: number | undefined;
+  /**
+   * Two-stage BQ1 (`u64x2.popcount`) + SQ8 (`i8x16.sdot`) prefilter mode:
+   * - `"auto"` (default): uses BQ1 prefiltering on cosine graphs with >4,096 vectors.
+   * - `"binary"`: forces BQ1 prefiltering + SQ8 re-ranking on cosine searches.
+   * - `"none"`: scans all eligible vectors with exact SQ8 `i8x16.sdot`.
+   */
+  prefilter?: VectorPrefilterMode | undefined;
+  /** Candidate pool oversample factor for BQ1 prefilter (`max(128, k * oversample)`, default `16`). */
+  oversample?: number | undefined;
   nodeKinds?: readonly (keyof G["nodes"] & string)[] | undefined;
   expandOntology?: boolean | undefined;
   resolveIdentity?: boolean | undefined;
@@ -159,6 +204,10 @@ export type HybridGraphRagOptions<G extends GraphDef = GraphDef> = Readonly<{
   vectorSeedK?: number | undefined;
   /** Optional score threshold for Stage 1 vector hits. */
   minScore?: number | undefined;
+  /** Two-stage BQ1 + SQ8 prefilter mode for Stage 1 vector search (default: `"auto"`). */
+  prefilter?: VectorPrefilterMode | undefined;
+  /** Candidate pool oversample factor for BQ1 prefiltering (default: `16`). */
+  oversample?: number | undefined;
   /** Restricts Stage 1 vector search to these node kinds (defaults to `nodeKinds`). */
   seedNodeKinds?: readonly (keyof G["nodes"] & string)[] | undefined;
   /** Multi-modal seed fusion strategy: `"rrf"` (default) or `"weighted_sum"`. */
@@ -270,6 +319,12 @@ export type BloodCsrAccelerator<G extends GraphDef = GraphDef> =
       compact: () => void;
       /** Invalidates the cached CSR handle so the next query re-hydrates. */
       invalidate: () => void;
+      /** Marks the CSR dirty so the next read syncs (delta-sync or re-hydrate) even in `"manual"` mode. */
+      markDirty: () => void;
+      /** Explicitly syncs (or hydrates) the WASM CSR against the backing store. */
+      sync: () => Promise<void>;
+      /** Returns whether a live WASM CSR snapshot is currently resident in memory. */
+      isHydrated: () => boolean;
       /** SIMD128 SQ8 (`i8x16.sdot`) vector similarity search with ontology + identity filters. */
       vectorSearch: (
         options: VectorSearchOptions<G>,
@@ -824,7 +879,13 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
     return { engine, handle: sync.handle };
   }
 
+  const queryPushdown =
+    options.enableQueryPushdown === false ?
+      undefined
+    : createBloodCsrQueryPushdown(sync);
+
   return {
+    ...(queryPushdown === undefined ? {} : { queryPushdown }),
     async degree(ctx, node, options_) {
       assertSemanticOptionsSupported(ctx, options_, "degree");
       assertValidEndpointKind(ctx, node);
@@ -1606,6 +1667,13 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
         );
       }
 
+      const prefilterMode = resolvePrefilterMode(
+        options_.prefilter,
+        "vectorSearch",
+      );
+      const oversample = options_.oversample ?? DEFAULT_BQ1_OVERSAMPLE;
+      assertPositiveSafeInt(oversample, "vectorSearch", "oversample");
+
       const outcome = await runWithCircuitBreaker(ctx, false, () => {
         const { engine, handle } = requireEngineAndHandle();
         const { vecCol, metricCode } = resolveHydratedVectorColumn(
@@ -1634,6 +1702,8 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
           resolveIdentity: options_.resolveIdentity === true,
           k: options_.k,
           minScore: options_.minScore,
+          prefilterMode,
+          oversample,
         });
         const decoded = sync.decodeNodes(raw.map((entry) => entry.node));
         return raw.map((entry, index): VectorSearchResult => ({
@@ -1849,6 +1919,13 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
         options_.expandOntology,
         mutationHook,
       );
+      const prefilterMode = resolvePrefilterMode(
+        options_.prefilter,
+        "hybridGraphRag",
+      );
+      const oversample = options_.oversample ?? DEFAULT_BQ1_OVERSAMPLE;
+      assertPositiveSafeInt(oversample, "hybridGraphRag", "oversample");
+
       const fusionCode =
         (options_.fusion ?? "rrf") === "weighted_sum" ?
           FUSION_WEIGHTED_SUM
@@ -1917,6 +1994,8 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
             maxIters,
             topK,
             maxBridgeHops,
+            prefilterMode,
+            oversample,
             query: queryF32,
             explicitSeeds: explicitSeeds.subarray(0, validSeedCount),
             explicitSeedWeights: explicitSeedWeights.subarray(
@@ -2064,6 +2143,19 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
 
     invalidate() {
       sync.invalidate();
+    },
+
+    markDirty() {
+      sync.markDirty();
+    },
+
+    async sync() {
+      const ctx = createAcceleratorContext(store);
+      await sync.sync(ctx);
+    },
+
+    isHydrated() {
+      return sync.isHydrated;
     },
 
     async triangleCount(options_ = {}) {

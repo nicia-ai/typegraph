@@ -1031,4 +1031,136 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
       await backend.close();
     }
   });
+
+  it("achieves >97% recall@10 with two-stage BQ1 (u64x2.popcount) + SQ8 (i8x16.sdot) on clustered 384-dim embeddings and honors zero-norm exclusion", async () => {
+    const DIMS_384 = 384;
+    const EmbedDocument = defineNode("EmbedDocument", {
+      schema: z.object({
+        title: z.string(),
+        vec: embedding(DIMS_384, { metric: "cosine" }),
+      }),
+    });
+    const linked = defineEdge("linked", { schema: z.object({}) });
+    const EmbedGraph = defineGraph({
+      id: "bq1-sq8-recall-graph",
+      nodes: { EmbedDocument: { type: EmbedDocument } },
+      edges: {
+        linked: { type: linked, from: [EmbedDocument], to: [EmbedDocument] },
+      },
+    });
+
+    const { backend } = createLocalSqliteBackend();
+    await backend.bootstrapTables?.();
+    try {
+      const [store] = await createStoreWithSchema(EmbedGraph, backend);
+
+      let seed = 0x12_34_56_78;
+      function nextRand(): number {
+        seed = (seed + 0x6d_2b_79_f5) >>> 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+      }
+      function normalize(values: number[]): number[] {
+        let sumSq = 0;
+        for (const v of values) sumSq += v * v;
+        const inv = 1 / Math.sqrt(sumSq);
+        return values.map((v) => v * inv);
+      }
+
+      const centroids = Array.from({ length: 16 }, () =>
+        normalize(Array.from({ length: DIMS_384 }, () => nextRand() * 2 - 1)),
+      );
+      const DOC_COUNT = 600;
+      const allVectors: Readonly<{ id: string; vec: number[] }>[] = [];
+
+      for (let index = 0; index < DOC_COUNT; index++) {
+        const centroid = centroids[index % centroids.length] ?? [];
+        // Multi-scale cluster spread so cosine similarities vary realistically within each cluster
+        const jitterScale = 0.08 + ((index >> 4) % 10) * 0.06;
+        const vec = normalize(
+          centroid.map((c) => c + (nextRand() * 2 - 1) * jitterScale),
+        );
+        const id = `doc_${String(index).padStart(4, "0")}`;
+        await store.nodes.EmbedDocument.create(
+          { title: `Doc ${index}`, vec },
+          { id },
+        );
+        allVectors.push({ id, vec });
+      }
+      // Zero-norm vector MUST be excluded from cosine under prefilter: "binary"
+      await store.nodes.EmbedDocument.create(
+        {
+          title: "Zero",
+          vec: Array.from({ length: DIMS_384 }, () => 0),
+        },
+        { id: "doc_zero" },
+      );
+
+      const { accelerator } = withBloodCsr(store);
+      await accelerator.sync();
+
+      let totalRecall = 0;
+      const QUERIES = 10;
+      for (let qi = 0; qi < QUERIES; qi++) {
+        const centroid = centroids[qi] ?? [];
+        const query = normalize(
+          centroid.map((c) => c + (nextRand() * 2 - 1) * 0.15),
+        );
+
+        const exactTop10 = new Set(
+          allVectors
+            .map((item) => {
+              let dot = 0;
+              for (let d = 0; d < DIMS_384; d++) {
+                dot += (query[d] ?? 0) * (item.vec[d] ?? 0);
+              }
+              return { id: item.id, score: dot };
+            })
+            .toSorted((a, b) => b.score - a.score)
+            .slice(0, 10)
+            .map((item) => item.id),
+        );
+
+        const bq1Hits = await accelerator.vectorSearch({
+          query,
+          k: 10,
+          prefilter: "binary",
+          oversample: 16,
+        });
+        expect(bq1Hits).toHaveLength(10);
+        expect(bq1Hits.some((hit) => hit.id === "doc_zero")).toBe(false);
+
+        let overlap = 0;
+        for (const hit of bq1Hits) {
+          if (exactTop10.has(hit.id)) overlap += 1;
+        }
+        totalRecall += overlap / 10;
+      }
+
+      const avgRecall = totalRecall / QUERIES;
+      expect(avgRecall).toBeGreaterThanOrEqual(0.97);
+
+      // Verify BQ1 survives .tgcsr v2 snapshot export -> cold load identically
+      const snapshot = accelerator.exportSnapshot();
+      const cold = createBloodCsrAccelerator(store, { syncMode: "manual" });
+      await cold.loadSnapshot(snapshot);
+      const q0 = centroids[0] ?? [];
+      const warmHits = await accelerator.vectorSearch({
+        query: q0,
+        k: 10,
+        prefilter: "binary",
+        oversample: 16,
+      });
+      const coldHits = await cold.vectorSearch({
+        query: q0,
+        k: 10,
+        prefilter: "binary",
+        oversample: 16,
+      });
+      expect(coldHits).toEqual(warmHits);
+    } finally {
+      await backend.close();
+    }
+  });
 });

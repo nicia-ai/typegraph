@@ -260,13 +260,23 @@ pub fn csr_create(payload: [u8]) -> u64 {
             has_vec_words.push(v)
             pos += 8u64
         }
+        let bq1_wc = bq1_word_count_for(dims)
+        let total_bq1 = n * bq1_wc.to_u64()
+        let bq1_words = Vec.with_capacity<u64>(total_bq1)
+        for _ in 0u64..total_bq1 {
+            let .Some(v) = read_u64_le(payload, pos) else { return 0u64 }
+            bq1_words.push(v)
+            pos += 8u64
+        }
         vector_columns.push(VectorColumn {
             field_off: field_off,
             field_len: field_len,
             dims: dims,
             stride: stride,
+            bq1_word_count: bq1_wc,
             default_metric: default_metric,
             sq8_codes: sq8_codes,
+            bq1_words: bq1_words,
             vec_scale: vec_scale,
             vec_norm_sq: vec_norm_sq,
             has_vec_words: has_vec_words,
@@ -352,7 +362,7 @@ pub fn csr_graph_info(handle: u64, mut out: [u8], mut out_len: u32) -> i32 {
         let vec_bytes: u64 = 0u64
         for i in 0u64..g.vector_columns.len() {
             let vc = g.vector_columns[i]
-            vec_bytes += vc.sq8_codes.len() + vc.vec_scale.len() * 4u64 + vc.vec_norm_sq.len() * 4u64 + vc.has_vec_words.len() * 8u64
+            vec_bytes += vc.sq8_codes.len() + vc.bq1_words.len() * 8u64 + vc.vec_scale.len() * 4u64 + vc.vec_norm_sq.len() * 4u64 + vc.has_vec_words.len() * 8u64
         }
         buf.push_u64_le(g.revision)
         buf.push_u32_le(g.node_count)
@@ -565,10 +575,11 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
                         return STATUS_INVALID_ARG
                     }
                     let stride = g.vector_columns[vc_idx].stride.to_u64()
+                    let bq1_wc = g.vector_columns[vc_idx].bq1_word_count.to_u64()
                     let .Some(scale) = read_f32_le(delta_bytes, pos) else { return STATUS_INVALID_ARG }
                     let .Some(norm_sq) = read_f32_le(delta_bytes, pos + 4u64) else { return STATUS_INVALID_ARG }
                     pos += 8u64
-                    if pos + stride > delta_bytes.len() {
+                    if pos + stride + bq1_wc * 8u64 > delta_bytes.len() {
                         return STATUS_INVALID_ARG
                     }
                     if u != INVALID_U32 {
@@ -576,12 +587,18 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
                         for k in 0u64..stride {
                             codes.push(delta_bytes[pos + k].to_i8())
                         }
-                        set_vertex_vector_sq8(mut g, vc_idx, u, true, codes.view_of(), scale, norm_sq)
+                        let bq1 = Vec.with_capacity<u64>(bq1_wc)
+                        for wi in 0u64..bq1_wc {
+                            let .Some(bw) = read_u64_le(delta_bytes, pos + stride + wi * 8u64) else { return STATUS_INVALID_ARG }
+                            bq1.push(bw)
+                        }
+                        set_vertex_vector_sq8(mut g, vc_idx, u, true, codes.view_of(), bq1.view_of(), scale, norm_sq)
                     }
-                    pos += stride
+                    pos += stride + bq1_wc * 8u64
                 } else if u != INVALID_U32 {
                     let empty_i8: Vec<i8> = []
-                    set_vertex_vector_sq8(mut g, vc_idx_u32.to_u64(), u, false, empty_i8.view_of(), 0.0f32, 0.0f32)
+                    let empty_u64: Vec<u64> = []
+                    set_vertex_vector_sq8(mut g, vc_idx_u32.to_u64(), u, false, empty_i8.view_of(), empty_u64.view_of(), 0.0f32, 0.0f32)
                 }
             }
         }
@@ -1129,7 +1146,7 @@ pub fn csr_triangle_count(
     STATUS_OK
 }
 
-// SIMD128 SQ8 vector search export.
+// Two-stage BQ1 + SQ8 SIMD128 vector search export.
 // Output format: count: u32, followed by count * (node: u32, score: f64)
 @export("csr_vector_search")
 pub fn csr_vector_search(
@@ -1142,6 +1159,8 @@ pub fn csr_vector_search(
     k: u32,
     has_min_score: u32,
     min_score: f64,
+    prefilter_mode: u32,
+    oversample: u32,
     mut out: [u8],
     mut out_len: u32
 ) -> i32 {
@@ -1157,6 +1176,8 @@ pub fn csr_vector_search(
                 k: k,
                 has_min_score: has_min_score != 0u32,
                 min_score: min_score,
+                prefilter_mode: prefilter_mode,
+                oversample: oversample,
             }
         )
     }
@@ -1228,13 +1249,14 @@ pub fn csr_local_ppr(
 }
 
 // Fused single-call Hybrid GraphRAG export.
-// Config payload (132 bytes):
+// Config payload (140 bytes):
 //   vector_col_idx: u32 (0), metric: u32 (4), vector_seed_k: u32 (8), has_min_score: u32 (12),
 //   min_score: f64 (16), seed_node_kind_mask: u64 (24), fusion_mode: u32 (32), pad: u32 (36),
 //   rrf_k: f64 (40), vector_weight: f64 (48), seed_weight: f64 (56),
 //   node_kind_mask: u64 (64), fwd_mask: u64 (72), inv_mask: u64 (80),
 //   is_both: u32 (88), resolve_identity: u32 (92), damping: f64 (96), tolerance: f64 (104),
-//   max_iters: u32 (112), top_k: u32 (116), max_bridge_hops: u32 (120), approx_epsilon: f64 (124) -> 132 bytes
+//   max_iters: u32 (112), top_k: u32 (116), max_bridge_hops: u32 (120), approx_epsilon: f64 (124),
+//   prefilter_mode: u32 (132), oversample: u32 (136) -> 140 bytes
 @export("csr_hybrid_graph_rag")
 pub fn csr_hybrid_graph_rag(
     handle: u64,
@@ -1245,7 +1267,7 @@ pub fn csr_hybrid_graph_rag(
     mut out: [u8],
     mut out_len: u32
 ) -> i32 {
-    if config_bytes.len() != 132u64 {
+    if config_bytes.len() != 140u64 {
         return STATUS_INVALID_ARG
     }
     let .Some(vector_col_idx) = read_u32_le(config_bytes, 0u64) else { return STATUS_INVALID_ARG }
@@ -1269,6 +1291,8 @@ pub fn csr_hybrid_graph_rag(
     let .Some(top_k) = read_u32_le(config_bytes, 116u64) else { return STATUS_INVALID_ARG }
     let .Some(max_bridge_hops) = read_u32_le(config_bytes, 120u64) else { return STATUS_INVALID_ARG }
     let .Some(approx_epsilon) = read_f64_le(config_bytes, 124u64) else { return STATUS_INVALID_ARG }
+    let .Some(prefilter_mode) = read_u32_le(config_bytes, 132u64) else { return STATUS_INVALID_ARG }
+    let .Some(oversample) = read_u32_le(config_bytes, 136u64) else { return STATUS_INVALID_ARG }
 
     let params = HybridGraphRagParams {
         vector_col_idx: vector_col_idx,
@@ -1292,6 +1316,8 @@ pub fn csr_hybrid_graph_rag(
         max_iters: max_iters,
         top_k: top_k,
         max_bridge_hops: max_bridge_hops,
+        prefilter_mode: prefilter_mode,
+        oversample: oversample,
     }
 
     let res_opt = std.hot.try_with_box<SemanticCsr, Result<HybridGraphRagOut, i32>>(handle) { g =>
@@ -1337,6 +1363,36 @@ pub fn csr_hybrid_graph_rag(
         for ni in 0u64..wp.nodes.len() {
             buf.push_u32_le(wp.nodes[ni])
         }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
+// Batch recursive traversal export for store.query() and store.batchOnce() pushdown.
+// Output format: tuple_count: u32, followed by tuple_count * (query_idx: u32, source: u32, target: u32, depth: u32)
+@export("csr_batch_traverse")
+pub fn csr_batch_traverse(
+    handle: u64,
+    spec_bytes: [u8],
+    mut out: [u8],
+    mut out_len: u32
+) -> i32 {
+    let res_opt = std.hot.try_with_box<SemanticCsr, Result<Vec<BatchTraverseTuple>, i32>>(handle) { g =>
+        csr_batch_traverse_impl(g, spec_bytes)
+    }
+    let .Some(tr_res) = res_opt else { return STATUS_INVALID_HANDLE }
+    let tuples = match move tr_res {
+        .Ok(v) => v
+        .Err(code) => { return code }
+    }
+    let buf = std.bytes.Bytes.with_capacity(4u64 + tuples.len() * 16u64)
+    buf.push_u32_le(tuples.len().to_u32())
+    for i in 0u64..tuples.len() {
+        let t = tuples[i]
+        buf.push_u32_le(t.query_idx)
+        buf.push_u32_le(t.source)
+        buf.push_u32_le(t.target)
+        buf.push_u32_le(t.depth)
     }
     let bytes = std.bytes.Bytes.into_vec(move buf)
     write_bytes_to_out(bytes.view_of(), mut out, mut out_len)

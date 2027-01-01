@@ -150,6 +150,30 @@ import {
 
 const NOT_COMPUTED = Symbol("NOT_COMPUTED");
 
+/** @internal Symbol exposing accelerator pushdown metadata on ExecutableQuery. */
+const ACCELERATOR_QUERY_META = Symbol("TYPEGRAPH_ACCELERATOR_QUERY_META");
+
+export type AcceleratorQueryInspection<R = unknown> = Readonly<{
+  ast: QueryAst;
+  hasParameterReferences: boolean;
+  isCheckedRead: boolean;
+  graphId: string;
+  executionTarget: object | undefined;
+  mapRows: (rows: readonly Record<string, unknown>[]) => readonly R[];
+}>;
+
+export function inspectExecutableQueryForAccelerator(
+  query: unknown,
+): AcceleratorQueryInspection | undefined {
+  if (typeof query !== "object" || query === null) return undefined;
+  const getter = (
+    query as Readonly<
+      Record<symbol, (() => AcceleratorQueryInspection) | undefined>
+    >
+  )[ACCELERATOR_QUERY_META];
+  return typeof getter === "function" ? getter.call(query) : undefined;
+}
+
 // Forward declaration for UnionableQuery to avoid circular imports
 type UnionableQueryConstructor = new (
   config: QueryBuilderConfig,
@@ -245,6 +269,29 @@ export class ExecutableQuery<
    */
   toAst(): QueryAst {
     return (this.#cachedAst ??= buildRowQueryAst(this.#config, this.#state));
+  }
+
+  /** @internal Metadata and row mapper for experimental query-pushdown accelerators. */
+  [ACCELERATOR_QUERY_META](): AcceleratorQueryInspection<R> {
+    return {
+      ast: this.toAst(),
+      hasParameterReferences: this.#hasParameterReferences(),
+      isCheckedRead:
+        getQueryBuilderInternalContext(this.#config).expectedSchemaVersion !==
+        undefined,
+      graphId: this.#config.graphId,
+      executionTarget:
+        this.#config.backend === undefined ?
+          undefined
+        : backendDerivationRoot(this.#config.backend),
+      mapRows: (rows) =>
+        mapResults<Aliases, EdgeAliases, R, RecursiveAliases>(
+          rows,
+          this.#state.startAlias,
+          this.#state.traversals,
+          this.#selectFn,
+        ),
+    };
   }
 
   /** Whether this query uses `param()` refs (memoized). */

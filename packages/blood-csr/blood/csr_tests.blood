@@ -67,17 +67,20 @@ priv fn make_simple_graph() -> SemanticCsr {
     g.edge_id_offs = [e0.0, e1.0, e2.0, e3.0]
     g.edge_id_lens = [e0.1, e1.1, e2.1, e3.1]
 
-    // Attach a 16-dim SQ8 vector column
+    // Attach a 16-dim SQ8 + BQ1 vector column
     let vf = push_str_into(mut g, "embedding")
     let dims = 16u32
     let stride = vector_stride_for(dims)
+    let bq1_wc = bq1_word_count_for(dims)
     let vc = VectorColumn {
         field_off: vf.0,
         field_len: vf.1,
         dims: dims,
         stride: stride,
+        bq1_word_count: bq1_wc,
         default_metric: METRIC_COSINE,
         sq8_codes: Vec.filled<i8>(5u64 * stride.to_u64(), 0i8),
+        bq1_words: Vec.filled<u64>(5u64 * bq1_wc.to_u64(), 0u64),
         vec_scale: Vec.filled<f32>(5u64, 0.0f32),
         vec_norm_sq: Vec.filled<f32>(5u64, 0.0f32),
         has_vec_words: Vec.filled<u64>(1u64, 0u64),
@@ -93,27 +96,27 @@ priv fn make_simple_graph() -> SemanticCsr {
     let v0 = Vec.filled<f32>(16u64, 0.0f32)
     v0[0u64] = 1.0f32
     let q0 = quantize_f32_sq8(v0.view_of(), dims, stride)
-    set_vertex_vector_sq8(mut g, 0u64, 0u32, true, q0.codes.view_of(), q0.scale, q0.norm_sq)
+    set_vertex_vector_sq8(mut g, 0u64, 0u32, true, q0.codes.view_of(), q0.bq1.view_of(), q0.scale, q0.norm_sq)
 
     let v1 = Vec.filled<f32>(16u64, 0.0f32)
     v1[0u64] = 0.8f32
     v1[1u64] = 0.6f32
     let q1 = quantize_f32_sq8(v1.view_of(), dims, stride)
-    set_vertex_vector_sq8(mut g, 0u64, 1u32, true, q1.codes.view_of(), q1.scale, q1.norm_sq)
+    set_vertex_vector_sq8(mut g, 0u64, 1u32, true, q1.codes.view_of(), q1.bq1.view_of(), q1.scale, q1.norm_sq)
 
     let v2 = Vec.filled<f32>(16u64, 0.0f32)
     v2[1u64] = 1.0f32
     let q2 = quantize_f32_sq8(v2.view_of(), dims, stride)
-    set_vertex_vector_sq8(mut g, 0u64, 2u32, true, q2.codes.view_of(), q2.scale, q2.norm_sq)
+    set_vertex_vector_sq8(mut g, 0u64, 2u32, true, q2.codes.view_of(), q2.bq1.view_of(), q2.scale, q2.norm_sq)
 
     let v3 = Vec.filled<f32>(16u64, 0.0f32)
     v3[2u64] = 1.0f32
     let q3 = quantize_f32_sq8(v3.view_of(), dims, stride)
-    set_vertex_vector_sq8(mut g, 0u64, 3u32, true, q3.codes.view_of(), q3.scale, q3.norm_sq)
+    set_vertex_vector_sq8(mut g, 0u64, 3u32, true, q3.codes.view_of(), q3.bq1.view_of(), q3.scale, q3.norm_sq)
 
     let v4 = Vec.filled<f32>(16u64, 0.0f32)
     let q4 = quantize_f32_sq8(v4.view_of(), dims, stride)
-    set_vertex_vector_sq8(mut g, 0u64, 4u32, true, q4.codes.view_of(), q4.scale, q4.norm_sq)
+    set_vertex_vector_sq8(mut g, 0u64, 4u32, true, q4.codes.view_of(), q4.bq1.view_of(), q4.scale, q4.norm_sq)
 
     rebuild_dict_tables(mut g)
     g
@@ -236,6 +239,7 @@ test "SQ8 SIMD128 i8x16.sdot cosine, L2, inner_product accuracy and zero-norm ex
     let cos_res = csr_vector_search_impl(g, q.view_of(), VectorSearchParams {
         col_idx: 0u64, metric: METRIC_COSINE, node_kind_mask: 3u64,
         resolve_identity: false, k: 10u32, has_min_score: false, min_score: 0.0f64,
+        prefilter_mode: PREFILTER_AUTO, oversample: 16u32,
     })
     let .Ok(cos_hits) = cos_res else {
         assert false
@@ -257,6 +261,7 @@ test "SQ8 SIMD128 i8x16.sdot cosine, L2, inner_product accuracy and zero-norm ex
     let z_res = csr_vector_search_impl(g, zero_q.view_of(), VectorSearchParams {
         col_idx: 0u64, metric: METRIC_COSINE, node_kind_mask: 3u64,
         resolve_identity: false, k: 10u32, has_min_score: false, min_score: 0.0f64,
+        prefilter_mode: PREFILTER_BINARY, oversample: 16u32,
     })
     let .Ok(z_hits) = z_res else {
         assert false
@@ -268,6 +273,7 @@ test "SQ8 SIMD128 i8x16.sdot cosine, L2, inner_product accuracy and zero-norm ex
     let l2_res = csr_vector_search_impl(g, q.view_of(), VectorSearchParams {
         col_idx: 0u64, metric: METRIC_L2, node_kind_mask: 3u64,
         resolve_identity: false, k: 10u32, has_min_score: false, min_score: 0.0f64,
+        prefilter_mode: PREFILTER_NONE, oversample: 16u32,
     })
     let .Ok(l2_hits) = l2_res else {
         assert false
@@ -283,6 +289,7 @@ test "SQ8 SIMD128 i8x16.sdot cosine, L2, inner_product accuracy and zero-norm ex
     let ip_res = csr_vector_search_impl(g, q.view_of(), VectorSearchParams {
         col_idx: 0u64, metric: METRIC_INNER_PRODUCT, node_kind_mask: 3u64,
         resolve_identity: false, k: 3u32, has_min_score: false, min_score: 0.0f64,
+        prefilter_mode: PREFILTER_AUTO, oversample: 16u32,
     })
     let .Ok(ip_hits) = ip_res else {
         assert false
@@ -323,6 +330,8 @@ test "fused csr_hybrid_graph_rag spreads activation and extracts induced subgrap
         max_iters: 200u32,
         top_k: 4u32,
         max_bridge_hops: 2u32,
+        prefilter_mode: PREFILTER_AUTO,
+        oversample: 16u32,
     }
     let rag_res = csr_hybrid_graph_rag_impl(g, q.view_of(), empty_seeds.view_of(), empty_sw.view_of(), params)
     let .Ok(rag) = rag_res else {
@@ -528,4 +537,221 @@ test "property: compact preserves reachable and WCC across random delta mutation
         assert before_wcc[i].component == after_wcc[i].component
         assert before_wcc[i].size == after_wcc[i].size
     }
+}
+
+test "BQ1 Hamming prefilter + SQ8 rerank matches exact cosine top-K and excludes zero-norm" {
+    let n_u64 = 260u64
+    let n = n_u64.to_u32()
+    let dims = 128u32
+    let stride = vector_stride_for(dims)
+    let bq1_wc = bq1_word_count_for(dims)
+    let nk = Vec.filled<u16>(n_u64, 0u16)
+    let canon: Vec<u32> = Vec.with_capacity<u32>(n_u64)
+    let ranks: Vec<u32> = Vec.with_capacity<u32>(n_u64)
+    for i in 0u64..n_u64 {
+        canon.push(i.to_u32())
+        ranks.push(i.to_u32())
+    }
+    let alive = Vec.filled<u64>(word_count_for(n), 0xFFFF_FFFF_FFFF_FFFFu64)
+    let empty_u32: Vec<u32> = []
+    let empty_u16: Vec<u16> = []
+    let empty_f32: Vec<f32> = []
+    let .Some(g) = csr_build(
+        1u64, nk.view_of(), canon.view_of(), ranks.view_of(), alive.view_of(),
+        empty_u32.view_of(), empty_u32.view_of(), empty_u16.view_of(), empty_f32.view_of(), empty_u32.view_of()
+    ) else { assert false; return }
+    let vc = VectorColumn {
+        field_off: 0u32,
+        field_len: 0u32,
+        dims: dims,
+        stride: stride,
+        bq1_word_count: bq1_wc,
+        default_metric: METRIC_COSINE,
+        sq8_codes: Vec.filled<i8>(n_u64 * stride.to_u64(), 0i8),
+        bq1_words: Vec.filled<u64>(n_u64 * bq1_wc.to_u64(), 0u64),
+        vec_scale: Vec.filled<f32>(n_u64, 0.0f32),
+        vec_norm_sq: Vec.filled<f32>(n_u64, 0.0f32),
+        has_vec_words: Vec.filled<u64>(word_count_for(n), 0u64),
+    }
+    g.vector_columns.push(move vc)
+
+    // Plant a query and 10 near-neighbors plus 249 far/random vectors and 1 zero-norm vector (node 259)
+    let q = Vec.filled<f32>(128u64, 0.0f32)
+    for d in 0u64..128u64 {
+        q[d] = if d % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+    }
+    for u in 0u64..259u64 {
+        let v = Vec.filled<f32>(128u64, 0.0f32)
+        if u < 10u64 {
+            // Very close to q (flip only u dimensions)
+            for d in 0u64..128u64 {
+                let base = if d % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+                v[d] = if d < u { 0.0f32 - base } else { base }
+            }
+        } else {
+            // Mostly opposite / orthogonal sign pattern
+            for d in 0u64..128u64 {
+                let h = ((u * 2654435761u64 + d * 40503u64) >> 8u64) & 3u64
+                v[d] = if h == 0u64 { 1.0f32 } else { -1.0f32 }
+            }
+        }
+        let qv = quantize_f32_sq8(v.view_of(), dims, stride)
+        set_vertex_vector_sq8(mut g, 0u64, u.to_u32(), true, qv.codes.view_of(), qv.bq1.view_of(), qv.scale, qv.norm_sq)
+    }
+    // Zero-norm node 259 must be excluded even under BQ1 prefilter
+    let zv = Vec.filled<f32>(128u64, 0.0f32)
+    let qz = quantize_f32_sq8(zv.view_of(), dims, stride)
+    set_vertex_vector_sq8(mut g, 0u64, 259u32, true, qz.codes.view_of(), qz.bq1.view_of(), qz.scale, qz.norm_sq)
+
+    let exact_res = csr_vector_search_impl(g, q.view_of(), VectorSearchParams {
+        col_idx: 0u64, metric: METRIC_COSINE, node_kind_mask: 1u64,
+        resolve_identity: false, k: 10u32, has_min_score: false, min_score: 0.0f64,
+        prefilter_mode: PREFILTER_NONE, oversample: 16u32,
+    })
+    let bq1_res = csr_vector_search_impl(g, q.view_of(), VectorSearchParams {
+        col_idx: 0u64, metric: METRIC_COSINE, node_kind_mask: 1u64,
+        resolve_identity: false, k: 10u32, has_min_score: false, min_score: 0.0f64,
+        prefilter_mode: PREFILTER_BINARY, oversample: 8u32,
+    })
+    let .Ok(exact) = exact_res else { assert false; return }
+    let .Ok(bq1) = bq1_res else { assert false; return }
+    assert exact.len() == 10u64
+    assert bq1.len() == 10u64
+    for i in 0u64..10u64 {
+        assert bq1[i].node == exact[i].node
+        assert bq1[i].node != 259u32
+    }
+}
+
+test "property: BQ1 hamming_bq1 matches scalar XOR popcount" (seed: u64, mut t: std.Tape) {
+    let dims = 128u32
+    let stride = vector_stride_for(dims)
+    let bw = bq1_word_count_for(dims).to_u64()
+    let a: Vec<f32> = Vec.with_capacity<f32>(128u64)
+    let b: Vec<f32> = Vec.with_capacity<f32>(128u64)
+    let expected: u32 = 0u32
+    for _ in 0u64..128u64 {
+        let va = (t.pick(201u64).to_i64() - 100i64).to_f32()
+        let vb = (t.pick(201u64).to_i64() - 100i64).to_f32()
+        a.push(va)
+        b.push(vb)
+        let sa = va >= 0.0f32
+        let sb = vb >= 0.0f32
+        if sa != sb {
+            expected += 1u32
+        }
+    }
+    let qa = quantize_f32_sq8(a.view_of(), dims, stride)
+    let qb = quantize_f32_sq8(b.view_of(), dims, stride)
+    let got = hamming_bq1(qa.bq1.view_of(), qb.bq1.view_of(), 0u64, bw)
+    assert got == expected
+}
+
+test "csr_batch_traverse matches SQL simple-path multiplicity, cycles, inverseOf self-loops, identity, and cap fallback" {
+    // Diamond + cycle + self-loop:
+    //   0 -> 1, 0 -> 2, 1 -> 3, 2 -> 3, 3 -> 0 (cycle), 0 -> 0 (self-loop, kind 0)
+    //   Plus 3 -> 4 (kind 1 = inverseOf kind 0) and node 4 sameAs node 0
+    let g = make_simple_graph()
+    // Add diamond edge 0 -> 2 (kind 0) and self-loop 0 -> 0 (kind 0)
+    let _ = add_delta_edge(mut g, 0u32, 2u32, 0u16, 1.0f32, 10u32)
+    let _ = add_delta_edge(mut g, 0u32, 0u32, 0u16, 1.0f32, 11u32)
+
+    // Query 0: from 0, minDepth=1, maxDepth=2, prevent cycles, fwd=1, inv=0, targets=all kinds
+    //   Paths from 0:
+    //     0 -> 1 (d=1), 0 -> 1 -> 2 (d=2)
+    //     0 -> 2 (d=1) (2 -> 0 blocked by cycle prevent)
+    //     0 -> 0 blocked by cycle prevent
+    //   Total: 3 tuples: (0,1,1), (0,2,2), (0,2,1) -> node 2 appears TWICE (UNION ALL multiplicity!)
+    // Query 1: from 0, minDepth=0, maxDepth=1, allow cycles, fwd=1, inv=1 (overlapping self-loop 0->0 counted ONCE!)
+    //   Depth 0: (0,0,0)
+    //   Depth 1 fwd: 0->1, 0->2, 0->0 (3 edges)
+    //   Depth 1 inv: 2->0 (rev gives 0->2), 0->0 (SUPPRESSED by duplicate guard!) -> 1 edge
+    //   Total: 5 tuples!
+    // Query 2: from 0, minDepth=1, maxDepth=1, prevent cycles, resolve_identity=1, fwd=1, inv=2
+    //   Includes identity peer 4 -> rev edge 3->4 (kind 1) reaches node 3 at depth 1!
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_u32_le(3u32) // query_count
+    buf.push_u32_le(1000u32) // max_tuples
+
+    // Q0
+    buf.push_u32_le(1u32) // min_depth
+    buf.push_u32_le(2u32) // max_depth
+    buf.push_byte(0u8) // prevent
+    buf.push_byte(0u8) // resolve_identity=false
+    buf.push_byte(0u8) // has_target_filter=false
+    buf.push_byte(0u8) // pad
+    buf.push_u64_le(3u64) // target_kind_mask
+    buf.push_u64_le(1u64) // fwd_mask
+    buf.push_u64_le(0u64) // inv_mask
+    buf.push_u32_le(1u32) // seed_count
+    buf.push_u32_le(0u32) // seed=0
+    buf.push_u32_le(0u32) // tf_count
+
+    // Q1
+    buf.push_u32_le(0u32) // min_depth
+    buf.push_u32_le(1u32) // max_depth
+    buf.push_byte(1u8) // allow
+    buf.push_byte(0u8) // resolve_identity=false
+    buf.push_byte(0u8) // has_target_filter=false
+    buf.push_byte(0u8) // pad
+    buf.push_u64_le(3u64) // target_kind_mask
+    buf.push_u64_le(1u64) // fwd_mask
+    buf.push_u64_le(1u64) // inv_mask (overlaps fwd_mask!)
+    buf.push_u32_le(1u32) // seed_count
+    buf.push_u32_le(0u32) // seed=0
+    buf.push_u32_le(0u32) // tf_count
+
+    // Q2
+    buf.push_u32_le(1u32) // min_depth
+    buf.push_u32_le(1u32) // max_depth
+    buf.push_byte(0u8) // prevent
+    buf.push_byte(1u8) // resolve_identity=true
+    buf.push_byte(0u8) // has_target_filter=false
+    buf.push_byte(0u8) // pad
+    buf.push_u64_le(3u64) // target_kind_mask
+    buf.push_u64_le(1u64) // fwd_mask
+    buf.push_u64_le(2u64) // inv_mask
+    buf.push_u32_le(1u32) // seed_count
+    buf.push_u32_le(0u32) // seed=0
+    buf.push_u32_le(0u32) // tf_count
+
+    let spec = std.bytes.Bytes.into_vec(move buf)
+    let res = csr_batch_traverse_impl(g, spec.view_of())
+    let .Ok(tuples) = res else { assert false; return }
+
+    let q0_cnt: u64 = 0u64
+    let q0_n2_cnt: u64 = 0u64
+    let q1_cnt: u64 = 0u64
+    let q1_self_d1: u64 = 0u64
+    let q2_saw_3 = false
+    for i in 0u64..tuples.len() {
+        let tup = tuples[i]
+        if tup.query_idx == 0u32 {
+            q0_cnt += 1u64
+            if tup.target == 2u32 {
+                q0_n2_cnt += 1u64
+            }
+        } else if tup.query_idx == 1u32 {
+            q1_cnt += 1u64
+            if tup.target == 0u32 && tup.depth == 1u32 {
+                q1_self_d1 += 1u64
+            }
+        } else if tup.query_idx == 2u32 {
+            if tup.target == 3u32 && tup.depth == 1u32 {
+                q2_saw_3 = true
+            }
+        }
+    }
+    assert q0_cnt == 3u64
+    assert q0_n2_cnt == 2u64
+    assert q1_cnt == 5u64
+    assert q1_self_d1 == 1u64
+    assert q2_saw_3
+
+    // Verify STATUS_FALLBACK when max_tuples cap is exceeded
+    let tight = spec.clone()
+    tight[4u64] = 2u8
+    tight[5u64] = 0u8
+    let fb_res = csr_batch_traverse_impl(g, tight.view_of())
+    assert fb_res is .Err(STATUS_FALLBACK)
 }
