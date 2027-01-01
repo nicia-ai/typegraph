@@ -419,7 +419,10 @@ it contains both the recorded instant and the branch's `base@V` token. The
 planner reads ancestor rows from the target's recorded relations, validates the
 origin, schema, and revision anchor, and enumerates only changed keys when
 lineage can prove a complete delta. A missing or incompatible anchor is refused
-before planning. The direct `mergeIncremental()` wrapper accepts the same fork
+before planning, and so is a fork point from before the target's
+[erasure floor](/backend-setup/#base-schema-version-10-the-erasure-floor)
+(`details.reason` is `"recorded-fork-point-erased"`): branch again from the
+current target. The direct `mergeIncremental()` wrapper accepts the same fork
 point. Keep the durable descriptor with the branch: reopening restores the
 recorded fork point from the sealed origin.
 
@@ -1733,6 +1736,9 @@ across a `Store.clear()` boundary, can mint numerically comparable clock
 values, and the origin is what keeps `changesSince` from mistaking one for
 the other — a revision whose origin no longer matches the graph's LIVE
 origin row is `unbounded`, regardless of what its numeric clock value is.
+So is a revision from before the graph's
+[erasure floor](/backend-setup/#base-schema-version-10-the-erasure-floor), the
+last commit that removed recorded history.
 
 The recorded-relations derivation's delta is trustworthy only when EVERY
 writer to the graph goes through a store that captures history — a precondition
@@ -3510,7 +3516,7 @@ caller-owned transaction callback rejects by default:
 | Error                        | When                                                                                                                                                                                                                                                                          |
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `BranchError`                | `branch()` or `ingestionBranch()` could not materialize a working copy.                                                                                                                                                                                                        |
-| `BaseVersionMismatchError`   | A branch forked from a different `base@V` than the target now has (snapshot `merge()`). Also the typed replan error `mergeIncremental()`'s in-transaction guards raise, and the by-ID freshness check both commit modes run, when the target moved in the plan→commit window. A `merge()` through a target handle whose schema another handle has since advanced is refused with it too, with the `StaleVersionError` as its `cause`, before the commit's first read and with nothing written; the commit does not retry it. Re-open the store against the current schema, then branch and merge again. |
+| `BaseVersionMismatchError`   | A branch forked from a different `base@V` than the target now has (snapshot `merge()`), or from a recorded fork point before the target's erasure floor. Also the typed replan error `mergeIncremental()`'s in-transaction guards raise, and the by-ID freshness check both commit modes run, when the target moved in the plan→commit window. A `merge()` through a target handle whose schema another handle has since advanced is refused with it too, with the `StaleVersionError` as its `cause`, before the commit's first read and with nothing written; the commit does not retry it. Re-open the store against the current schema, then branch and merge again. |
 | `IdentityMergeConflictError` | Code `GRAPH_MERGE_IDENTITY_CONFLICT` by default. Thrown by both `merge()` and `mergeIncremental()` for identity contradictions, assertion-ID collisions, opposing relations, and retract/reassert races — see [Identity conflicts](#identity-conflicts) and the [identity guide](/identity/#interchange-and-branch-merge). One related code on the same error class names a more specific cause: `GRAPH_MERGE_IDENTITY_SEPARATION_CONFLICT` (a definitional match or a transitive cluster crosses a class-lifted `different` assertion — see [Identity separation veto](#identity-separation-veto)). |
 | `AcyclicityMergeConflictError` | Code `GRAPH_MERGE_ACYCLICITY_CONFLICT`. Thrown at plan time by every entry point (`merge()`, `planMerge()`, `planMergeIncremental()`, `mergeIncremental()`) when the resolved plan's edge writes — after canonicalization and repointing — would close a cycle in a declared `acyclic: true` relation. Its `details` name the relation and every offending edge, and `details.witness` gives one return path (see [`AcyclicityMergeConflictError`](/errors#acyclicitymergeconflicterror)). |
 | `CardinalityMergeConflictError` | Code `GRAPH_MERGE_CARDINALITY_CONFLICT`. Returned at plan time by every planning entry point when the resolved plan would leave two live edges holding one part's whole or one declared `cardinality` / `targetCardinality` slot — two branches reparenting one part to different wholes, or a branch and the incremental target each adding an edge to a `targetCardinality: "one"` endpoint. Its `cause` is the `CompositionError` or `CardinalityError` apply would raise and `details.edges` names both edges. See [Structural conflicts](#structural-conflicts). |

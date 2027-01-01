@@ -618,8 +618,8 @@ these keeps loading**, and reading `store.introspect()` on it still works:
 - A relation naming `differentFrom` keeps being inert, as it always was.
 
 **Rolling deploys and rollback.** The upgrade is one-way at the database
-already: this release's first privileged open raises the base schema to
-version 9, and a release that knows only version 8 or lower refuses a database
+already: the first privileged open of the release that introduced it raises
+the base schema to version 9, and a release that knows only version 8 or lower refuses a database
 stamped 9 (see
 [Base-schema version 9](/backend-setup#base-schema-version-9-allocation-retention-and-the-identity-transition-log)).
 The narrowed `SerializedMetaEdge` shape adds no constraint of its own,

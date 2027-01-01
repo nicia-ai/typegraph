@@ -17,7 +17,10 @@ import {
   resolveGraphRelationNames,
 } from "../../src/backend/graph-relations";
 import { createLocalPgliteBackend } from "../../src/backend/postgres/pglite";
-import { RECORDED_ANCHOR_RETENTION_COLUMN } from "../../src/backend/recorded-storage";
+import {
+  RECORDED_ANCHOR_RETENTION_COLUMN,
+  RECORDED_ERASURE_FLOOR_COLUMN,
+} from "../../src/backend/recorded-storage";
 import { installRevisionChangesJournal } from "../../src/backend/revision-journal";
 import type { GraphBackend } from "../../src/backend/types";
 import { UnsupportedBackendCapabilityError } from "../../src/errors";
@@ -104,12 +107,19 @@ const SECOND_RELEASED_FORK_RELATION_KEYS = [
 const RELATION_NAMES = resolveGraphRelationNames(defaultPostgresTableNames);
 
 /** The content digest exactly as the released library computed it. */
-/** A released digest read rows from before the retention column existed. */
+/** A released digest read rows from before these columns existed. */
+const COLUMNS_ADDED_SINCE: ReadonlySet<string> = new Set([
+  RECORDED_ANCHOR_RETENTION_COLUMN,
+  RECORDED_ERASURE_FLOOR_COLUMN,
+]);
 function asReleasedRow(row: unknown): unknown {
   if (typeof row !== "object" || row === null) return row;
-  const { [RECORDED_ANCHOR_RETENTION_COLUMN]: retention, ...rest } =
-    row as Record<string, unknown>;
-  return retention === null ? rest : row;
+  return Object.fromEntries(
+    Object.entries(row).filter(
+      ([column, value]) =>
+        value !== null || !COLUMNS_ADDED_SINCE.has(column),
+    ),
+  );
 }
 
 async function releasedForkDigest(

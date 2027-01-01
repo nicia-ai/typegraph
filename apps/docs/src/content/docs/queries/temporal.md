@@ -417,6 +417,15 @@ It requires TypeGraph capture and `recordedAnchorLookup`, plus the additional
 `recordedAnchorPruning` capability and `assertBaseSchemaCurrent`.
 Like `resolveRecordedInstant`, it refuses live-only and engine-native stores.
 
+### Recorded history that was erased
+
+Recorded rows can be removed, and the rows that stay do not show it. The graph's erasure floor does:
+`store.recordedErasureFloor()` returns the instant of the last commit that removed recorded history,
+or `undefined` when none did. A recorded read before that instant returns what is left and raises no
+error, so check the floor when a missing entity matters. Reads at the instant or after it are
+complete. No operation of this release erases recorded history; see
+[Base-schema version 10](/backend-setup/#base-schema-version-10-the-erasure-floor).
+
 ### Anchor ownership and checkpoint upgrades
 
 A TypeGraph `r2:` anchor carries its durable origin and a separate digest of the recording namespace. A

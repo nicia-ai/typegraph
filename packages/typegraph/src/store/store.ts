@@ -521,6 +521,7 @@ import {
   lockRecordedGraphWrite,
   mintsOriginNamespacedAnchor,
   readRecordedClock,
+  readRecordedErasureFloor,
   recordedCaptureRequiresCallbackTransactionError,
   recordedCaptureSealedError,
   type RecordedFlushInstants,
@@ -1313,6 +1314,7 @@ export type AddedStoreReadsBoundary<G extends GraphDef> = Readonly<{
   resolveRecordedInstant?: (
     wallTime: string,
   ) => Promise<RecordedInstant | undefined>;
+  recordedErasureFloor?: () => Promise<RecordedInstant | undefined>;
   withCheckedReads?: <T>(
     expectedSchemaVersion: number | undefined,
     fn: (reads: CheckedReadScope<G>) => Promise<T>,
@@ -3706,6 +3708,21 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     wallTime: string,
   ): Promise<RecordedInstant | undefined> {
     return lookupRecordedAnchor(this.#recordedAnchorLogContext(), wallTime);
+  }
+
+  /**
+   * The instant of the last erasure of this graph's recorded history, or
+   * `undefined` when nothing was erased. Recorded reads before it may lack
+   * entities and do not say which. `changesSince()` answers `unbounded` for an
+   * anchor before it, and `tx.assertUnchangedSince()` and a merge from a
+   * recorded fork point refuse one. Reads at it or after it are complete.
+   */
+  async recordedErasureFloor(): Promise<RecordedInstant | undefined> {
+    return readRecordedErasureFloor(
+      this.#backend,
+      this.#sqlSchema(),
+      this.graphId,
+    );
   }
 
   /** Retire allocation coverage and delete at most one bounded batch per call. */

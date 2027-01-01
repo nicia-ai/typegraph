@@ -13,11 +13,13 @@ import { z } from "zod";
 
 import type { GraphBackend } from "../src";
 import {
+  asNodeId,
   createStore,
   createStoreWithSchema,
   defineEdge,
   defineGraph,
   defineNode,
+  ReadSetChangedError,
 } from "../src";
 import type { CompiledRowsSql } from "../src/backend";
 import { deriveBackend } from "../src/backend/derive-backend";
@@ -37,6 +39,7 @@ import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import { createSqliteBackend, createSqliteTables } from "../src/backend/sqlite";
 import { createLibsqlBackend } from "../src/backend/sqlite/libsql";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
+import { recordedInstantRevision } from "../src/core/temporal";
 import { BaseSchemaMigrationError } from "../src/errors-entry";
 import { defineGraphExtension } from "../src/graph-extension";
 import { systemIndexName } from "../src/indexes/system";
@@ -48,6 +51,7 @@ import {
 } from "../src/schema";
 import { requireDefined } from "../src/utils/presence";
 import { isSqliteMissingEdgeMatchIdentityColumnError } from "../src/utils/sql-errors";
+import { eraseRecordedHistory } from "./erase-recorded-history";
 
 const Person = defineNode("Person", {
   schema: z.object({ name: z.string() }),
@@ -1710,6 +1714,9 @@ describe("version 9: recorded allocation retention watermark", () => {
         await client.execute(
           "ALTER TABLE typegraph_recorded_clock DROP COLUMN anchor_retention",
         );
+        await client.execute(
+          "ALTER TABLE typegraph_recorded_clock DROP COLUMN erasure_floor",
+        );
         if (legacyEdges) {
           await client.execute("DROP TABLE typegraph_edges");
           await client.executeMultiple(LEGACY_EDGE_TABLE_SQL);
@@ -1725,6 +1732,10 @@ describe("version 9: recorded allocation retention watermark", () => {
         expect(marker.rows.map((row) => Number(row["version"]))).toEqual([
           CURRENT_BASE_SCHEMA_VERSION,
         ]);
+        const floors = await client.execute(
+          "SELECT erasure_floor FROM typegraph_recorded_clock",
+        );
+        expect(floors.rows).toHaveLength(1);
         expect(await attached.recordedNow()).toBe(anchor);
         expect(await attached.nodes.Person.getById(person.id)).toMatchObject({
           name: "latest",
@@ -1869,6 +1880,9 @@ describe("version 9: recorded allocation retention watermark", () => {
       client.exec(
         "ALTER TABLE typegraph_recorded_clock DROP COLUMN anchor_retention",
       );
+      client.exec(
+        "ALTER TABLE typegraph_recorded_clock DROP COLUMN erasure_floor",
+      );
       client.exec("DROP TABLE typegraph_edges");
       client.exec(LEGACY_EDGE_TABLE_SQL);
       await original.backend.close();
@@ -1883,6 +1897,11 @@ describe("version 9: recorded allocation retention watermark", () => {
             "typegraph_base_schema_versions",
           ),
         ).toBe(CURRENT_BASE_SCHEMA_VERSION);
+        expect(
+          sqliteClient(reopened.db)
+            .prepare("SELECT erasure_floor FROM typegraph_recorded_clock")
+            .all(),
+        ).toHaveLength(1);
         expect(
           await attached.resolveRecordedInstant("2099-01-01T00:00:00.000Z"),
         ).toBe(anchor);
@@ -1973,4 +1992,105 @@ describe("version 9: recorded allocation retention watermark", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+});
+
+describe("version 10: recorded erasure floor", () => {
+  const SUBJECT = {
+    kind: "Person",
+    id: asNodeId<typeof Person>("subject"),
+  } as const;
+  const DROP_FLOOR =
+    "ALTER TABLE typegraph_recorded_clock DROP COLUMN erasure_floor";
+  const STAMP_9 =
+    "UPDATE typegraph_base_schema_versions SET version=9 WHERE installation=1";
+
+  async function openVersion9(lane: "sqlite" | "pglite") {
+    const { backend } =
+      lane === "sqlite" ?
+        createLocalSqliteBackend()
+      : await createLocalPgliteBackend({ vector: false });
+    const [store] = await createStoreWithSchema(graph, backend, {
+      history: true,
+    });
+    const anchor = requireDefined(await store.lineageRevisionNow());
+    await store.nodes.Person.create({ name: "first" }, { id: SUBJECT.id });
+    const executeDdl = requireDefined(backend.executeDdl);
+    await executeDdl(DROP_FLOOR);
+    await executeDdl(STAMP_9);
+    return { backend, store, anchor };
+  }
+
+  it.each(["sqlite", "pglite"] as const)(
+    "reads a version 9 clock on %s as one without an erasure, then adopts the column",
+    async (lane) => {
+      const { backend, store, anchor } = await openVersion9(lane);
+      try {
+        // A plain store reads and captures before the adoption, in as many
+        // statements as after it.
+        const statementsOf = async (): Promise<number> => {
+          let statements = 0;
+          const reader = createStore(
+            graph,
+            deriveBackend(backend, {
+              execute<T>(query: CompiledRowsSql) {
+                statements += 1;
+                return backend.execute<T>(query);
+              },
+            }),
+            { history: true },
+          );
+          expect(await reader.changesSince(anchor)).toEqual({
+            kind: "keys",
+            nodes: [SUBJECT],
+            edges: [],
+          });
+          return statements;
+        };
+        const before = await statementsOf();
+        expect(await store.recordedErasureFloor()).toBeUndefined();
+        await store.nodes.Person.update(SUBJECT.id, { name: "second" });
+        await store.transaction(async (tx) => {
+          await expect(
+            tx.assertUnchangedSince(anchor, [{ node: SUBJECT }]),
+          ).rejects.toThrow(ReadSetChangedError);
+        });
+        await expect(
+          requireDefined(backend.assertBaseSchemaCurrent)(),
+        ).rejects.toMatchObject({
+          details: { installedVersion: 9, reason: "stale" },
+        });
+        await requireDefined(backend.adoptBaseSchema)();
+        await requireDefined(backend.adoptBaseSchema)();
+
+        const executeRaw = requireDefined(backend.executeRaw);
+        expect(
+          await executeRaw(
+            "SELECT CASE WHEN erasure_floor IS NULL THEN 1 ELSE 0 END AS whole FROM typegraph_recorded_clock",
+            [],
+          ),
+        ).toEqual([{ whole: 1 }]);
+        expect(
+          await executeRaw(
+            "SELECT version FROM typegraph_base_schema_versions WHERE installation=1",
+            [],
+          ),
+        ).toEqual([{ version: CURRENT_BASE_SCHEMA_VERSION }]);
+        expect(await statementsOf()).toBe(before);
+
+        const erased = requireDefined(
+          await eraseRecordedHistory(store, backend, SUBJECT),
+        );
+        // A later commit's clock upsert keeps the floor.
+        await store.nodes.Person.create({ name: "after" });
+        expect(
+          recordedInstantRevision(
+            requireDefined(await store.recordedErasureFloor()),
+          ),
+        ).toBe(erased);
+        expect(await store.changesSince(anchor)).toEqual({ kind: "unbounded" });
+      } finally {
+        await backend.close();
+      }
+    },
+  );
 });

@@ -39,7 +39,10 @@ import {
   systemIndexName,
 } from "../../../indexes/system";
 import { type IndexDeclaration } from "../../../indexes/types";
-import { RECORDED_ANCHOR_RETENTION_COLUMN } from "../../recorded-storage";
+import {
+  RECORDED_ANCHOR_RETENTION_COLUMN,
+  RECORDED_ERASURE_FLOOR_COLUMN,
+} from "../../recorded-storage";
 
 /**
  * Table name configuration.
@@ -254,6 +257,7 @@ export function createSqliteTables(
       revision: integer("revision").notNull(),
       recordedAt: text("recorded_at").notNull(),
       anchorRetention: text(RECORDED_ANCHOR_RETENTION_COLUMN),
+      erasureFloor: text(RECORDED_ERASURE_FLOOR_COLUMN),
     },
     (t) => [primaryKey({ columns: [t.graphId] })],
   );

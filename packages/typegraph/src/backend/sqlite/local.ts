@@ -48,7 +48,7 @@ import {
   edgeMatchIdentityColumnAdoption,
   generateSqliteMigrationSQL,
   quoteDdlIdentifier,
-  recordedAnchorRetentionColumnAdoption,
+  recordedClockColumnAdoption,
 } from "../drizzle/ddl";
 import {
   type AnySqliteDatabase,
@@ -103,9 +103,9 @@ function installLocalSqliteBaseSchema(
 ): void {
   // Versioned installations use privileged asynchronous adoption. Marker-less
   // bootstrap must finish current storage before installation SQL stamps it:
-  // v9's clock column below; its transition-log relations are covered by the
-  // installation SQL's CREATE TABLE IF NOT EXISTS.
-  if (CURRENT_BASE_SCHEMA_VERSION !== 9) {
+  // the clock columns of v9 and v10 below. The installation SQL's CREATE TABLE
+  // IF NOT EXISTS covers v9's transition-log relations.
+  if (CURRENT_BASE_SCHEMA_VERSION !== 10) {
     throw new CompilerInvariantError(
       "The synchronous managed SQLite bootstrap plan must be reviewed when the current base-schema version changes.",
       { currentVersion: CURRENT_BASE_SCHEMA_VERSION },
@@ -141,7 +141,7 @@ function installLocalSqliteBaseSchema(
   if (installedVersion === undefined) {
     const clockTable = getTableName(tables.recordedClock);
     adoptSqliteColumnsSync(
-      recordedAnchorRetentionColumnAdoption(clockTable),
+      recordedClockColumnAdoption(clockTable),
       columnDriver(clockTable),
     );
   }

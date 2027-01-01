@@ -37,7 +37,7 @@ import { resolveCatalog } from "../capabilities/catalog";
 import {
   generateSqliteMigrationSQL,
   quoteDdlIdentifier,
-  recordedAnchorRetentionColumnAdoption,
+  recordedClockColumnAdoption,
 } from "../drizzle/ddl";
 import {
   type AnySqliteDatabase,
@@ -80,21 +80,18 @@ async function installLibsqlBaseSchema(
       // A marker-less installation script publishes the current version. Finish
       // any existing clock's additive upgrade before that script can stamp it.
       const clockTable = getTableName(tables.recordedClock);
-      await adoptSqliteColumns(
-        recordedAnchorRetentionColumnAdoption(clockTable),
-        {
-          async readColumns() {
-            const result = await executeLibsqlProvisioningStatement(
-              client,
-              `PRAGMA table_info(${quoteDdlIdentifier(clockTable)})`,
-            );
-            return result.rows.map((row) => ({ name: row["name"] }));
-          },
-          async execute(statement) {
-            await executeLibsqlProvisioningStatement(client, statement);
-          },
+      await adoptSqliteColumns(recordedClockColumnAdoption(clockTable), {
+        async readColumns() {
+          const result = await executeLibsqlProvisioningStatement(
+            client,
+            `PRAGMA table_info(${quoteDdlIdentifier(clockTable)})`,
+          );
+          return result.rows.map((row) => ({ name: row["name"] }));
         },
-      );
+        async execute(statement) {
+          await executeLibsqlProvisioningStatement(client, statement);
+        },
+      });
     }
   }
   const installationSql = generateSqliteMigrationSQL(tables);

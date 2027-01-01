@@ -376,7 +376,7 @@ CREATE INDEX IF NOT EXISTS "tra_recorded_edges_valid_idx" ON "tra_recorded_edges
 CREATE INDEX IF NOT EXISTS "tra_recorded_edges_adjacency_from_idx" ON "tra_recorded_edges" ("graph_id", "from_kind", "from_id", "kind" COLLATE "C", "recorded_from", "id" COLLATE "C", "history_id" COLLATE "C");
 CREATE INDEX IF NOT EXISTS "tra_recorded_edges_adjacency_to_idx" ON "tra_recorded_edges" ("graph_id", "to_kind", "to_id", "kind" COLLATE "C", "recorded_from", "id" COLLATE "C", "history_id" COLLATE "C");
 CREATE INDEX IF NOT EXISTS "tra_recorded_edges_since_idx" ON "tra_recorded_edges" ("graph_id", "recorded_from");
-CREATE TABLE IF NOT EXISTS "tra_recorded_clock" ( "graph_id" TEXT NOT NULL, "revision" BIGINT NOT NULL, "recorded_at" TIMESTAMPTZ NOT NULL, "anchor_retention" TEXT, PRIMARY KEY ("graph_id") );
+CREATE TABLE IF NOT EXISTS "tra_recorded_clock" ( "graph_id" TEXT NOT NULL, "revision" BIGINT NOT NULL, "recorded_at" TIMESTAMPTZ NOT NULL, "anchor_retention" TEXT, "erasure_floor" TEXT, PRIMARY KEY ("graph_id") );
 CREATE TABLE IF NOT EXISTS "tra_recorded_anchors" ( "graph_id" TEXT NOT NULL, "origin" TEXT NOT NULL, "revision" BIGINT NOT NULL, "recorded_at" TEXT NOT NULL, PRIMARY KEY ("graph_id", "origin", "revision") );
 CREATE INDEX IF NOT EXISTS "tra_recorded_anchors_time_idx" ON "tra_recorded_anchors" ("graph_id", "origin", "recorded_at", "revision");
 CREATE TABLE IF NOT EXISTS "tra_store_operations" ( "graph_id" TEXT NOT NULL, "origin" TEXT NOT NULL, "scope" TEXT NOT NULL, "idempotency_key" TEXT NOT NULL, "operation_digest" TEXT NOT NULL, "evidence" TEXT NOT NULL, PRIMARY KEY ("graph_id", "origin", "scope", "idempotency_key") );

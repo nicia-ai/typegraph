@@ -158,6 +158,10 @@ import {
   retireObservedInterval,
 } from "../native-transaction-handle";
 import {
+  RECORDED_ANCHOR_RETENTION_COLUMN,
+  RECORDED_ERASURE_FLOOR_COLUMN,
+} from "../recorded-storage";
+import {
   REVISION_JOURNAL_ENTITY,
   type RevisionJournalEntity,
 } from "../revision-journal";
@@ -278,7 +282,8 @@ import {
   generateSqliteCreateIndexSQL,
   generateSqliteCreateTableSQL,
   generateSqliteDDL,
-  recordedAnchorRetentionColumnAdoption,
+  type RecordedClockAddedColumn,
+  recordedClockColumnAdoption,
   sqliteContributions,
 } from "./ddl";
 import {
@@ -2227,7 +2232,8 @@ export function buildSqliteEngineProfile(
     };
   }
 
-  async function ensureRecordedAnchorRetentionStorage(
+  async function ensureRecordedClockColumn(
+    column: RecordedClockAddedColumn,
     clockProvisioned: boolean,
   ): Promise<void> {
     if (!clockProvisioned)
@@ -2236,7 +2242,7 @@ export function buildSqliteEngineProfile(
       );
     const tableName = getTableName(tables.recordedClock);
     await adoptSqliteColumns(
-      recordedAnchorRetentionColumnAdoption(tableName),
+      recordedClockColumnAdoption(tableName, [column]),
       columnAdoptionDriver(tableName),
     );
   }
@@ -2424,7 +2430,16 @@ export function buildSqliteEngineProfile(
     ensureEdgeMatchIdentityStorage,
     fencesTableDdl: generateSqliteCreateTableSQL(tables.fences),
     storeOperationsDdl: [generateSqliteCreateTableSQL(tables.storeOperations)],
-    ensureRecordedAnchorRetentionStorage,
+    ensureRecordedAnchorRetentionStorage: (clockProvisioned) =>
+      ensureRecordedClockColumn(
+        RECORDED_ANCHOR_RETENTION_COLUMN,
+        clockProvisioned,
+      ),
+    ensureRecordedErasureFloorStorage: (clockProvisioned) =>
+      ensureRecordedClockColumn(
+        RECORDED_ERASURE_FLOOR_COLUMN,
+        clockProvisioned,
+      ),
     recordedAnchorsDdl: [
       generateSqliteCreateTableSQL(tables.recordedAnchors),
       ...generateSqliteCreateIndexSQL(tables.recordedAnchors),

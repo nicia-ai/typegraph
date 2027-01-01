@@ -63,6 +63,7 @@ export { registerAdvancedEdgePropertyIntegrationTests } from "./edge-properties-
 export { registerEdgeTargetCardinalityIntegrationTests } from "./edge-target-cardinality";
 export { registerEdgeTargetCardinalityTemporalIntegrationTests } from "./edge-target-cardinality-temporal";
 export { registerErasureAuditIntegrationTests } from "./erasure-audit";
+export { registerErasureFloorIntegrationTests } from "./erasure-floor";
 export { registerExpressionSubqueryQueryIntegrationTests } from "./expression-subquery-queries";
 export { registerFirstSchemaInstallIntegrationTests } from "./first-schema-install";
 export type { IntegrationStore } from "./fixtures";

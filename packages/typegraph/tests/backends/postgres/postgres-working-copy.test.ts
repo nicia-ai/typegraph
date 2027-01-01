@@ -173,9 +173,12 @@ describe.runIf(process.env["POSTGRES_URL"])(
         await branch.close();
         // Simulate an allocation created by an earlier release. Reopen adopts
         // the allocation's own base schema in place through the provisioning
-        // connection, restoring the retention column and the current marker.
+        // connection, restoring the clock's added columns and the current marker.
         await pool.query(
           `ALTER TABLE "${names.recordedClock}" DROP COLUMN anchor_retention`,
+        );
+        await pool.query(
+          `ALTER TABLE "${names.recordedClock}" DROP COLUMN erasure_floor`,
         );
         await pool.query(
           `UPDATE "${names.baseSchemaVersions}" SET version=8 WHERE installation=1`,
@@ -199,11 +202,11 @@ describe.runIf(process.env["POSTGRES_URL"])(
         expect(adoptedMarker.rows[0]?.version).toBe(
           CURRENT_BASE_SCHEMA_VERSION,
         );
-        const retentionColumn = await pool.query(
-          "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = 'anchor_retention'",
+        const addedColumns = await pool.query(
+          "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name IN ('anchor_retention', 'erasure_floor')",
           [names.recordedClock],
         );
-        expect(retentionColumn.rowCount).toBe(1);
+        expect(addedColumns.rowCount).toBe(2);
         const reopenedPerson = await reopened.store.nodes.Person.getById(
           person.id,
         );
