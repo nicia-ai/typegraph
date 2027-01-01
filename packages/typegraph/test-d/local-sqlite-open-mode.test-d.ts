@@ -26,7 +26,7 @@ const graph = defineGraph({
 declare const openMode: LocalSqliteOpenMode;
 declare const recordedRead: RecordedReadStoreOptions["recordedRead"];
 expectType<BackendOpenMode>(openMode);
-expectType<"create" | "existing">(openMode);
+expectType<"create" | "existing" | "read-only">(openMode);
 
 const options = { path: "./graph.db", openMode };
 expectType<Promise<Store<typeof graph>>>(
@@ -39,5 +39,8 @@ expectType<Promise<RecordedReadStore<typeof graph>>>(
   createLocalSqliteStore(graph, { ...options, store: { recordedRead } }),
 );
 
-expectError(createLocalSqliteBackend({ openMode: "read-only" }));
-expectError(createLocalSqliteStore(graph, { openMode: "read-only" }));
+expectType<Promise<Store<typeof graph>>>(
+  createLocalSqliteStore(graph, { path: "./graph.db", openMode: "read-only" }),
+);
+expectError(createLocalSqliteBackend({ openMode: "readonly" }));
+expectError(createLocalSqliteStore(graph, { openMode: "readonly" }));
