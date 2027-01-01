@@ -51,8 +51,10 @@
 
    The other writers are a transaction that updates the row, one that rewrites it
    with equal props, one that deletes and creates it again, a store without history that updates it or replaces it under
-   the row's lock alone, a clear, and a kind removal, which holds the clock but
-   not the graph, and the row when it is of the row's kind. *)
+   the row's lock alone, a clear, a kind removal, which holds the clock but
+   not the graph, and the row when it is of the row's kind, and an erasure. An
+   erasure removes the row and every interval of it and takes a revision for
+   that. Unlike a clear it keeps the clock row, and with it the origin. *)
 EXTENDS Naturals, FiniteSets
 CONSTANTS Mutant, Entity
 VARIABLES
@@ -78,7 +80,7 @@ Ones == {"a", "b"}
 Updates == Ones \union {"t"}
 Versioned == Entity = "node"
 \* A rewrite of a node changes its version, as the update in a transaction does.
-Others == {"recreate", "foreign", "replace", "clear", "removal"}
+Others == {"recreate", "foreign", "replace", "clear", "removal", "erase"}
           \union IF Versioned THEN {} ELSE {"rewrite"}
 Writers == Updates \union {"foreign"}
 Gone == [id |-> 0, version |-> 0, has |-> {}]
@@ -329,6 +331,20 @@ Clear ==
   /\ UNCHANGED <<issued, reissued, empty, twice, graphLock, rowLock, clockLock, stage,
                  read, saw, landed, removal, revision, lastId, deletes, claims, refused>>
 
+\* It waits for every lock, then removes the row and its history at a revision
+\* of its own, which no interval starts at.
+Erase ==
+  /\ "erase" \in others /\ (Unlocked \/ Mutant = "erase-skips-the-locks")
+  /\ (Exists \/ open.from > 0)
+  /\ others' = others \ {"erase"}
+  /\ row' = Gone /\ drift' = FALSE
+  /\ open' = IF Mutant = "erase-leaves-the-open-interval" THEN open ELSE NoInterval
+  /\ IF Mutant = "erase-drops-the-clock"
+     THEN clock' = NoClock /\ UNCHANGED <<issued, reissued>>
+     ELSE Commit(clock.revision)
+  /\ UNCHANGED <<empty, twice, graphLock, rowLock, clockLock, stage, read, saw, landed,
+                 removal, revision, lastId, deletes, claims, refused>>
+
 \* A removal of another kind takes no lock on the row.
 RemovalStarts ==
   /\ removal = "new" /\ "removal" \in others
@@ -359,7 +375,7 @@ Next == \/ \E w \in Ones : OneReads(w) \/ OneStart(w) \/ OneLocksGraph(w)
                            \/ OneLocksRow(w) \/ OneFinishes(w)
         \/ \E w \in Updates : TransactionLocksGraph(w) \/ TransactionCommits(w)
         \/ \E w \in Ones : ReadsAgain(w)
-        \/ Rewrite \/ Recreate \/ Foreign \/ Replace \/ Clear
+        \/ Rewrite \/ Recreate \/ Foreign \/ Replace \/ Clear \/ Erase
         \/ RemovalStarts \/ RemovalReads \/ RemovalCommits \/ Done
 Spec == Init /\ [][Next]_all
 

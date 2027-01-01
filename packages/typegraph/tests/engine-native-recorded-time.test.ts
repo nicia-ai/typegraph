@@ -1377,3 +1377,31 @@ describe("engine-native recorded time: historical identity refusal", () => {
     expect(text).toContain("identity_peer_class");
   });
 });
+
+describe("store.erase() under engine-native recorded time", () => {
+  it("refuses before it opens a transaction", async () => {
+    const { backend } = createEngineNativeBackend([]);
+    const [store] = await createStoreWithSchema(graph, backend, {
+      history: true,
+    });
+    const widget = await store.nodes.Widget.create({ label: "kept" });
+    const withoutTransactions = createStore(
+      graph,
+      deriveBackend(backend, {
+        transaction: () => Promise.reject(new Error("opened a transaction")),
+      }),
+      { history: true },
+    );
+
+    await expect(
+      withoutTransactions.erase([{ kind: "Widget", id: widget.id }]),
+    ).rejects.toMatchObject({
+      constructor: UnsupportedBackendCapabilityError,
+      details: {
+        capability: "typegraphRecordedTime",
+        operation: "store.erase()",
+      },
+    });
+    expect(await store.nodes.Widget.getById(widget.id)).toBeDefined();
+  });
+});

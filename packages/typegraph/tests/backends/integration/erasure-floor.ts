@@ -3,9 +3,8 @@
  * refuses an anchor below it, answers one at it or above it, and a graph
  * without one behaves as before.
  *
- * TypeGraph has no operation that erases yet; `tests/erase-recorded-history.ts`
- * is the transaction one will run. Every erasure here also ends another node in
- * the same commit. Its revision then keeps a recorded row, so that only the
+ * `tests/erase-recorded-history.ts` erases, not `store.erase()`: every erasure
+ * here also ends another node in the same commit. Its revision then keeps a recorded row, so that only the
  * floor tells that the span lost one. Each refusal has a control that erases
  * without raising the floor and shows the wrong answer the floor prevents.
  * The interleavings are `tests/formal/history-erasure.test.ts`'s subject; the

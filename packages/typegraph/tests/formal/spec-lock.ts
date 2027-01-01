@@ -50,9 +50,11 @@ export const SPEC_SOURCES = {
     "src/backend/drizzle/execution/sqlite-execution.ts",
     "src/backend/drizzle/execution/statement-queue.ts",
   ],
-  // The floor's one decision and the lineage reads that judge it. The merge's
-  // two checks are a few lines of `merge.ts`, which the conformance runs drive.
+  // The erasure, the floor's one decision and the lineage reads that judge it.
+  // The merge's two checks are a few lines of `merge.ts`, which the conformance
+  // runs drive.
   HistoryErasure: [
+    "src/store/erase.ts",
     "src/store/recorded-capture/erasure-floor.ts",
     "src/store/recorded-capture/lineage.ts",
   ],
@@ -67,8 +69,8 @@ export const SPEC_SOURCES = {
   // table-lock modes and NOWAIT, the schema row taken before the graph-write
   // lock, the provenance claim's table-drain site, the lock a fulltext rebuild
   // and a removal's vector drop take on a search table, and when the schema row
-  // rides inside a write's first INSERT, and where a recorded commit takes the
-  // clock lock among its history rows. The node-claim scenario also models
+  // rides inside a write's first INSERT, where a recorded commit takes the
+  // clock lock among its history rows, and where an erasure removes them. The node-claim scenario also models
   // when a create acquires its absent node ID and uniqueness claim.
   LockOrder: [
     "src/backend/schema-clear-fence.ts",
@@ -85,6 +87,7 @@ export const SPEC_SOURCES = {
     "src/backend/drizzle/postgres-schema-write-fence.ts",
     "src/graph-merge/provenance-store.ts",
     "src/identity/service-read.ts",
+    "src/store/erase.ts",
     "src/store/materialize-removals.ts",
     "src/store/operations/autocommit-single-statement.ts",
     "src/store/recorded-capture/clock.ts",

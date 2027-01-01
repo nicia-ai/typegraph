@@ -379,9 +379,9 @@ on SQLite and PostgreSQL, including custom table namespaces.
 Pruning removes allocation metadata only. It does not remove recorded node or edge versions, and
 neither does `pruneIdentityTransitions`, which removes transition log entries. A hard delete closes
 an entity's last recorded interval and keeps every earlier version, so `asOfRecorded(T)` at an
-instant before a `hardDelete()` still returns the deleted node, its properties and its edges. No
-operation removes the recorded versions of a single entity; see
-[Deleting is not erasure](/limitations#deleting-is-not-erasure).
+instant before a `hardDelete()` still returns the deleted node, its properties and its edges.
+[`store.erase(references)`](/schemas-stores#storeerasereferences) removes the recorded versions of the nodes you
+name and of their edges; see [Deleting is not erasure](/limitations#deleting-is-not-erasure).
 
 Among recorded-time APIs, only `pruneRecordedInstants` requires base-schema version 9.
 As with every base-schema bump, verified-schema loading, graph-template entry points,
@@ -419,12 +419,14 @@ Like `resolveRecordedInstant`, it refuses live-only and engine-native stores.
 
 ### Recorded history that was erased
 
-Recorded rows can be removed, and the rows that stay do not show it. The graph's erasure floor does:
+[`store.erase(references)`](/schemas-stores#storeerasereferences) removes recorded rows, and the rows that stay
+do not show it. The graph's erasure floor does:
 `store.recordedErasureFloor()` returns the instant of the last commit that removed recorded history,
 or `undefined` when none did. A recorded read before that instant returns what is left and raises no
 error, so check the floor when a missing entity matters. Reads at the instant or after it are
-complete. No operation of this release erases recorded history; see
-[Base-schema version 10](/backend-setup/#base-schema-version-10-the-erasure-floor).
+complete. `store.recordedNow()` returns an anchor at the floor or after it. See
+[Base-schema version 10](/backend-setup/#base-schema-version-10-the-erasure-floor) for what refuses
+an earlier anchor.
 
 ### Anchor ownership and checkpoint upgrades
 
