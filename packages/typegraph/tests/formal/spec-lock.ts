@@ -51,7 +51,7 @@ export const SPEC_SOURCES = {
     "src/backend/drizzle/execution/statement-queue.ts",
   ],
   // The floor's one decision and the lineage reads that judge it. The merge's
-  // two checks are a few lines of `merge.ts`, which the conformance runs drive.
+  // own checks are a few lines of `merge.ts`, which the conformance runs drive.
   HistoryErasure: [
     "src/store/recorded-capture/erasure-floor.ts",
     "src/store/recorded-capture/lineage.ts",

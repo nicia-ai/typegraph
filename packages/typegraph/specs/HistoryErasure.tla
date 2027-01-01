@@ -28,9 +28,13 @@
    The branch of a merge edited the subject. A merge that finds the subject in
    the ancestor but not in the target leaves it deleted; one that does not find
    it in the ancestor takes the branch's for a new node. Of two edits it may keep
-   the target's. A commit writes a row only at the version the plan saw.
-   Versions restart when an id is created again, so a version cannot tell an
-   erased node from its successor.
+   the target's. It deletes what the target had deleted, or what its branch did.
+   A commit writes or deletes a row only while it is what the plan saw: absent,
+   or at that version and with that content. Versions restart when an id is
+   created again, so a version cannot tell a node from its successor, and a
+   successor with the same content leads to the same plan. The commit of a merge
+   from a fork point that is a store of its own has the same rule, and no floor
+   to check.
 
    The consumers do not act on each other, so a behaviour has one. An erasure
    may leave a row of another subject at its revision or may not. Writers and
@@ -40,11 +44,12 @@
    the merge commits check the origin under the lock, and a pinned read's is
    RecordedRead's subject. *)
 EXTENDS Naturals, FiniteSets
-CONSTANTS Mutant, Last
+CONSTANTS Mutant, Last, Contents
 VARIABLES
   clock,   \* the graph's revision
   floor,   \* the erasure floor, 0 when there is none
   version, \* the live subject's version, 0 when there is no live subject
+  holds,   \* what its row holds, 0 when there is none
   linked,  \* the subject's edge is live
   nodes, edges, others, \* the revisions at which the relations hold a row of the
                         \* subject, of its edges, and of other subjects
@@ -62,12 +67,14 @@ VARIABLES
   missed,  \* a change of the subject up to seen is missing from the answer
   base,    \* the plan found the subject in the ancestor
   planned, \* the version the plan saw, 0 for none
+  read,    \* what the plan read in the row, 0 for none
+  overwrote, \* a merge wrote or deleted a row its plan had not read
   erased,  \* the subject was erased after the merge's branch forked
   revived  \* a merge wrote a branch's copy of an erased subject
 
-graph == <<clock, floor, version, linked, nodes, edges, others, wasNode, wasEdge, cleared>>
+graph == <<clock, floor, version, holds, linked, nodes, edges, others, wasNode, wasEdge, cleared>>
 eraser == <<erase, found, misreported>>
-consumer == <<since, seen, keyed, missed, base, planned, revived>>
+consumer == <<since, seen, keyed, missed, base, planned, read, overwrote, revived>>
 vars == <<graph, lock, eraser, role, step, consumer, erased>>
 
 \* A merge's commit may follow the last revision the others make.
@@ -90,17 +97,19 @@ TypeOK ==
   /\ step \in {"new", "forked", "fenced", "opened", "counted", "ancestor", "planned", "locked"} \cup Ends
   /\ since \in 0..Last /\ seen \in 0..Last /\ keyed \subseteq Keys
   /\ base \in BOOLEAN /\ planned \in 0..Last
+  /\ holds \in 0..Contents /\ read \in 0..Contents /\ overwrote \in BOOLEAN
   /\ missed \in BOOLEAN /\ erased \in BOOLEAN
   /\ misreported \in BOOLEAN /\ revived \in BOOLEAN
 
 Init ==
-  /\ clock = 1 /\ floor = 0 /\ version = 1 /\ linked = FALSE
+  /\ clock = 1 /\ floor = 0 /\ version = 1 /\ holds = 1 /\ linked = FALSE
   /\ nodes = {1} /\ wasNode = {1} /\ edges = {} /\ wasEdge = {} /\ others = {1}
   /\ cleared = FALSE /\ lock = Nobody
   /\ erase = "idle" /\ found = <<{}, {}>> /\ misreported = FALSE
   /\ role \in Roles /\ step = "new"
   /\ since = 0 /\ seen = 0 /\ keyed = {} /\ missed = FALSE
-  /\ base = FALSE /\ planned = 0 /\ erased = FALSE /\ revived = FALSE
+  /\ base = FALSE /\ planned = 0 /\ read = 0 /\ overwrote = FALSE
+  /\ erased = FALSE /\ revived = FALSE
 
 -------------------------------------------------------------------------------
 Next1 == clock + 1
@@ -115,6 +124,9 @@ Write(node, edge, other) ==
   /\ version' = CASE node = "put" -> version + 1
                   [] node = "delete" -> 0
                   [] OTHER -> version
+  /\ holds' \in CASE node = "put" -> IF role \in Merges THEN 1..Contents ELSE {1}
+                   [] node = "delete" -> {0}
+                   [] OTHER -> {holds}
   /\ nodes' = IF node = "keep" THEN nodes ELSE nodes \cup {Next1}
   /\ wasNode' = IF node = "keep" THEN wasNode ELSE wasNode \cup {Next1}
   /\ linked' = (edge \/ (linked /\ node # "delete"))
@@ -129,7 +141,7 @@ Write(node, edge, other) ==
 Clear ==
   /\ role \in Readers /\ lock = Nobody /\ ~cleared
   /\ role = "journal" => clock < Last
-  /\ cleared' = TRUE /\ clock' = (IF role = "journal" THEN Next1 ELSE 0) /\ floor' = 0 /\ version' = 0 /\ linked' = FALSE
+  /\ cleared' = TRUE /\ clock' = (IF role = "journal" THEN Next1 ELSE 0) /\ floor' = 0 /\ version' = 0 /\ holds' = 0 /\ linked' = FALSE
   /\ nodes' = {} /\ edges' = {} /\ others' = {}
   /\ UNCHANGED <<wasNode, wasEdge, lock, eraser, role, step, consumer, erased>>
 
@@ -167,7 +179,7 @@ EraseCommit(other) ==
      /\ wasNode' = IF version > 0 THEN wasNode \cup {at} ELSE wasNode
      /\ wasEdge' = IF linked THEN wasEdge \cup {at} ELSE wasEdge
      /\ others' = IF other THEN others \cup {at} ELSE others
-  /\ version' = 0 /\ linked' = FALSE
+  /\ version' = 0 /\ holds' = 0 /\ linked' = FALSE
   /\ nodes' = nodes \ found[1] /\ edges' = edges \ found[2]
   /\ misreported' = (misreported \/ nodes' # {} \/ edges' # {})
   /\ erase' = "done" /\ lock' = Nobody /\ found' = <<{}, {}>>
@@ -194,7 +206,7 @@ ReaderOpen ==
                [] Below(since') -> "erased"
                [] since' = clock -> IF role = "journal" THEN "bounded" ELSE "counted"
                [] OTHER -> "opened"
-  /\ UNCHANGED <<graph, lock, eraser, role, keyed, missed, base, planned, revived, erased>>
+  /\ UNCHANGED <<graph, lock, eraser, role, keyed, missed, base, planned, read, overwrote, revived, erased>>
 
 ReaderCount ==
   /\ role = "reader" /\ step = "opened"
@@ -215,7 +227,7 @@ ReaderKeys(key) ==
                      [] Carries(key) /\ Below(since) -> "erased"
                      [] OTHER -> next
   /\ keyed' = keyed \cup {key}
-  /\ UNCHANGED <<graph, lock, eraser, role, since, seen, base, planned, revived, erased>>
+  /\ UNCHANGED <<graph, lock, eraser, role, since, seen, base, planned, read, overwrote, revived, erased>>
 
 JournalRead ==
   /\ role = "journal" /\ step = "opened"
@@ -224,7 +236,7 @@ JournalRead ==
                [] Below(since) /\ Mutant # "checks-before-the-last" -> "erased"
                [] ~Evidenced(since, seen) -> "unbounded"
                [] OTHER -> "bounded"
-  /\ UNCHANGED <<graph, lock, eraser, role, since, seen, keyed, base, planned, revived, erased>>
+  /\ UNCHANGED <<graph, lock, eraser, role, since, seen, keyed, base, planned, read, overwrote, revived, erased>>
 
 -------------------------------------------------------------------------------
 ConsumerLock ==
@@ -242,20 +254,20 @@ FenceDecide ==
                [] OTHER -> "bounded"
   /\ missed' = (Omits(nodes, wasNode, since', clock) \/ Omits(edges, wasEdge, since', clock))
   /\ lock' = Nobody
-  /\ UNCHANGED <<graph, eraser, role, keyed, base, planned, revived, erased>>
+  /\ UNCHANGED <<graph, eraser, role, keyed, base, planned, read, overwrote, revived, erased>>
 
 -------------------------------------------------------------------------------
 Fork ==
   /\ role \in Merges /\ step = "new" /\ version > 0
   /\ since' = clock /\ step' = "forked" /\ erased' = FALSE
-  /\ UNCHANGED <<graph, lock, eraser, role, seen, keyed, missed, base, planned, revived>>
+  /\ UNCHANGED <<graph, lock, eraser, role, seen, keyed, missed, base, planned, read, overwrote, revived>>
 
 Recorded == role # "snapshot"
 \* A plan first notes the target's revision, to tell at its end that it moved.
 PlanFence ==
   /\ role \in Merges /\ step = "forked"
   /\ seen' = clock /\ step' = "fenced"
-  /\ UNCHANGED <<graph, lock, eraser, role, since, keyed, missed, base, planned, revived, erased>>
+  /\ UNCHANGED <<graph, lock, eraser, role, since, keyed, missed, base, planned, read, overwrote, revived, erased>>
 
 PlanOpen ==
   /\ role \in Merges /\ step = "fenced"
@@ -268,12 +280,12 @@ PlanAncestor ==
   /\ role \in Merges /\ step = "opened"
   /\ base' = IF Recorded THEN \E revision \in nodes : revision <= since ELSE version > 0
   /\ step' = "ancestor"
-  /\ UNCHANGED <<graph, lock, eraser, role, since, seen, keyed, missed, planned, revived, erased>>
+  /\ UNCHANGED <<graph, lock, eraser, role, since, seen, keyed, missed, planned, read, overwrote, revived, erased>>
 
 PlanTarget ==
   /\ role \in Merges /\ step = "ancestor"
-  /\ planned' = version /\ step' = "planned"
-  /\ UNCHANGED <<graph, lock, eraser, role, since, seen, keyed, missed, base, revived, erased>>
+  /\ planned' = version /\ read' = holds /\ step' = "planned"
+  /\ UNCHANGED <<graph, lock, eraser, role, since, seen, keyed, missed, base, overwrote, revived, erased>>
 
 \* A planner that sees the target move refuses at once. That only saves work: no
 \* invariant needs it.
@@ -286,28 +298,39 @@ PlanRefuse ==
 Holds == CASE role = "incremental" -> ~Below(since) \/ Mutant = "commit-ignores-the-floor"
            [] OTHER -> clock = seen \/ Mutant = "saved-plan-is-unfenced"
 Brings == planned > 0 \/ ~base
-Writable == Brings /\ version = planned
+SameRow == CASE Mutant = "commit-trusts-the-version" -> version = planned
+             [] Mutant = "commit-ignores-an-absent-row" -> planned = 0 \/ (version = planned /\ holds = read)
+             [] OTHER -> version = planned /\ holds = read
 
 MergeRefuse ==
-  /\ role \in Merges /\ step = "locked" /\ (~Holds \/ (Brings /\ ~Writable))
+  /\ role \in Merges /\ step = "locked" /\ (~Holds \/ ~SameRow)
   /\ step' = "refused" /\ lock' = Nobody
   /\ UNCHANGED <<graph, eraser, role, consumer, erased>>
 
 \* A commit may write rows of the target's own changes again, or nothing. One
-\* that wrote nothing may still advance the revision.
-MergeCommit(writes, edge, other) ==
+\* that wrote nothing may still advance the revision, and a delete of a row that
+\* is absent writes nothing.
+MergeCommit(node, edge, other) ==
   /\ role \in Merges /\ step = "locked" /\ Holds
-  /\ (writes => Writable) /\ (edge => linked)
-  /\ clock' \in (IF writes \/ edge \/ other THEN {Next1} ELSE {clock, Next1})
-  /\ version' = IF writes THEN version + 1 ELSE version
-  /\ nodes' = IF writes THEN nodes \cup {Next1} ELSE nodes
-  /\ wasNode' = IF writes THEN wasNode \cup {Next1} ELSE wasNode
-  /\ edges' = IF edge THEN edges \cup {Next1} ELSE edges
-  /\ wasEdge' = IF edge THEN wasEdge \cup {Next1} ELSE wasEdge
+  /\ node # "keep" => SameRow
+  /\ node = "put" => Brings
+  /\ node = "delete" => base
+  /\ edge => linked /\ node # "delete"
+  /\ LET writes == node = "put" \/ (node = "delete" /\ version > 0)
+         moved == edge \/ (node = "delete" /\ linked)
+     IN /\ clock' \in (IF writes \/ moved \/ other THEN {Next1} ELSE {clock, Next1})
+        /\ nodes' = IF writes THEN nodes \cup {Next1} ELSE nodes
+        /\ wasNode' = IF writes THEN wasNode \cup {Next1} ELSE wasNode
+        /\ edges' = IF moved THEN edges \cup {Next1} ELSE edges
+        /\ wasEdge' = IF moved THEN wasEdge \cup {Next1} ELSE wasEdge
+  /\ version' = CASE node = "put" -> version + 1 [] node = "delete" -> 0 [] OTHER -> version
+  /\ holds' = CASE node = "put" -> 1 [] node = "delete" -> 0 [] OTHER -> holds
+  /\ linked' = (linked /\ node # "delete")
   /\ others' = IF other THEN others \cup {Next1} ELSE others
-  /\ revived' = (writes /\ erased)
+  /\ overwrote' = (node # "keep" /\ holds # read)
+  /\ revived' = (node = "put" /\ erased)
   /\ step' = "merged" /\ lock' = Nobody
-  /\ UNCHANGED <<floor, linked, cleared, eraser, role, since, seen, keyed, missed, base, planned, erased>>
+  /\ UNCHANGED <<floor, cleared, eraser, role, since, seen, keyed, missed, base, planned, read, erased>>
 
 -------------------------------------------------------------------------------
 \* The model's clock is bounded. Otherwise a behaviour ends when the consumer is
@@ -322,7 +345,8 @@ Next ==
   \/ EraseLock \/ EraseFind \/ EraseNothing \/ \E other \in BOOLEAN : EraseCommit(other)
   \/ ReaderOpen \/ FenceDecide \/ ReaderCount \/ \E key \in Keys : ReaderKeys(key)
   \/ JournalRead \/ ConsumerLock \/ Fork \/ PlanFence \/ PlanOpen \/ PlanAncestor \/ PlanTarget \/ PlanRefuse
-  \/ MergeRefuse \/ \E writes, edge, other \in BOOLEAN : MergeCommit(writes, edge, other)
+  \/ MergeRefuse
+  \/ \E node \in {"keep", "put", "delete"}, edge, other \in BOOLEAN : MergeCommit(node, edge, other)
   \/ Done
 Spec == Init /\ [][Next]_vars
 
@@ -330,6 +354,8 @@ Spec == Init /\ [][Next]_vars
 NoSilentOmission == step = "bounded" => ~missed
 \* No merge brings back a copy of a subject that was erased after its fork.
 NoResurrection == ~revived
+\* No merge writes over, or deletes, a row that its plan has not read.
+NoLostWrite == ~overwrote
 \* A reported erasure left no row of the subject.
 ReportIsTrue == ~misreported
 \* The floor refuses only what starts below it.

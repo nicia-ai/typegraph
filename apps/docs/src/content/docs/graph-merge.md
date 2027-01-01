@@ -1673,6 +1673,13 @@ before applying anything, so a write landing on the fork point mid-merge is
 refused with `BaseVersionMismatchError` instead of committing diffs against an
 ancestor that no longer exists. Only the `target` may advance while the merge
 runs.
+The commit transaction also re-reads every target row the plan writes or
+deletes. If one is no longer what the plan read, including a row that was
+hard-deleted and created again under the same ID or one that did not exist when
+the merge was planned, the merge is refused with `BaseVersionMismatchError` and
+writes nothing. Run it again to plan against the current rows. Writes to other
+rows do not refuse it, and neither does a row created again with the same
+properties, validity window and version, because the plan would be the same.
 If both the branch and the live target changed the same inherited row, the target
 value/deletion wins and the conflict is reported. A change that cannot be
 resolved row by row because the two sides' results cannot coexist — the branch

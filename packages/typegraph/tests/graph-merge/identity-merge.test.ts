@@ -1384,8 +1384,8 @@ function stagingWithIdentityChanges(
     baseIdentityAssertions: retractedAssertions.map(
       (staged) => staged.assertion,
     ),
-    targetNodeVersions: new Map(),
-    targetEdgeSignatures: new Map(),
+    targetNodes: new Map(),
+    targetEdges: new Map(),
   };
 }
 
