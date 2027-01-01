@@ -116,8 +116,7 @@ function asReleasedRow(row: unknown): unknown {
   if (typeof row !== "object" || row === null) return row;
   return Object.fromEntries(
     Object.entries(row).filter(
-      ([column, value]) =>
-        value !== null || !COLUMNS_ADDED_SINCE.has(column),
+      ([column, value]) => value !== null || !COLUMNS_ADDED_SINCE.has(column),
     ),
   );
 }
