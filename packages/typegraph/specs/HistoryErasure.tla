@@ -2,7 +2,10 @@
 (* The erasure of a subject's history beside the consumers that reason from it.
 
    An erasure removes a subject, one node here with its incident edges, and
-   every row the recorded relations hold of it. What is left cannot say that
+   every row the recorded relations hold of it. An identity assertion of the
+   subject is an edge here: it links the subject to another node, it goes whole
+   with either, and the entries of the identity transition log that name it or
+   the subject are its rows at the revisions it changed. What is left cannot say that
    something is missing: a revision that also wrote another row still has a row.
    So the erasure commits a floor, its own revision, with the removal, and a
    consumer that starts below the floor is refused instead of answered.
@@ -14,10 +17,16 @@
      left a row; then the changed nodes and the changed edges, in any order.
      Each of these last carries the origin and the floor of its own snapshot.
      One check before them is not enough, and neither is a check on one of them.
-     A probe for changed identity rows, which the model has none of, is one more.
+     The probe for changed identity assertions is one more of these.
    - "journal": the same question of a store without history, which a journal
      answers in one statement after the first.
    - "fence": the same question inside a transaction that holds the graph lock.
+   - "replay": which identity changes are in a range of revisions, given by its
+     first. It reads the recorded assertions and the log in many statements
+     without a lock, and then the floor: what an erasure took from any of them,
+     a floor read afterwards tells. Two nodes that only the subject linked come
+     apart in the past that is left, and the erasure's own revision, at which
+     they came apart live, has lost its entry as well.
    - "incremental": a merge from a recorded fork point. Its plan reads the
      ancestor in the recorded relations and the target live, without a lock. Its
      commit holds the lock and checks the floor again.
@@ -81,7 +90,7 @@ vars == <<graph, lock, eraser, role, step, consumer, erased>>
 Revisions == 1..(Last + 1)
 Merges == {"incremental", "saved", "snapshot"}
 Readers == {"reader", "journal"}
-Roles == Merges \cup Readers \cup {"fence"}
+Roles == Merges \cup Readers \cup {"fence", "replay"}
 Keys == {"nodes", "edges", "identity"}
 Ends == {"bounded", "unbounded", "erased", "merged", "refused"}
 Nobody == "nobody"
@@ -238,10 +247,30 @@ JournalRead ==
                [] OTHER -> "bounded"
   /\ UNCHANGED <<graph, lock, eraser, role, since, seen, keyed, base, planned, read, overwrote, revived, erased>>
 
+\* A range that starts at a revision needs what changed since the one before it.
+ReplayOpen ==
+  /\ role = "replay" /\ step = "new"
+  /\ since' \in 0..clock /\ seen' = clock
+  /\ step' = IF Mutant = "replay-judges-first" /\ Below(since') THEN "erased" ELSE "opened"
+  /\ UNCHANGED <<graph, lock, eraser, role, keyed, missed, base, planned, read, overwrote, revived, erased>>
+
+ReplayRead ==
+  /\ role = "replay" /\ step = "opened"
+  /\ missed' = Omits(edges, wasEdge, since, seen) /\ step' = "counted"
+  /\ UNCHANGED <<graph, lock, eraser, role, since, seen, keyed, base, planned, read, overwrote, revived, erased>>
+
+ReplayFloor ==
+  /\ role = "replay" /\ step = "counted"
+  /\ step' = CASE Mutant = "replay-judges-first" -> "bounded"
+               [] Mutant = "replay-trusts-the-erasing-revision" /\ since + 1 = floor -> "bounded"
+               [] Below(since) -> "erased"
+               [] OTHER -> "bounded"
+  /\ UNCHANGED <<graph, lock, eraser, role, consumer, erased>>
+
 -------------------------------------------------------------------------------
 ConsumerLock ==
   /\ lock = Nobody
-  /\ step = (IF role = "fence" THEN "new" ELSE "planned") /\ role \notin Readers
+  /\ step = (IF role = "fence" THEN "new" ELSE "planned") /\ role \notin Readers \cup {"replay"}
   /\ lock' = "consumer" /\ step' = "locked"
   /\ UNCHANGED <<graph, eraser, role, consumer, erased>>
 
@@ -344,6 +373,7 @@ Next ==
   \/ Clear
   \/ EraseLock \/ EraseFind \/ EraseNothing \/ \E other \in BOOLEAN : EraseCommit(other)
   \/ ReaderOpen \/ FenceDecide \/ ReaderCount \/ \E key \in Keys : ReaderKeys(key)
+  \/ ReplayOpen \/ ReplayRead \/ ReplayFloor
   \/ JournalRead \/ ConsumerLock \/ Fork \/ PlanFence \/ PlanOpen \/ PlanAncestor \/ PlanTarget \/ PlanRefuse
   \/ MergeRefuse
   \/ \E node \in {"keep", "put", "delete"}, edge, other \in BOOLEAN : MergeCommit(node, edge, other)

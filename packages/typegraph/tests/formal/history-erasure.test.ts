@@ -12,7 +12,8 @@
  * `store.erase()`, except in two cases it does not have: a store without
  * history, and a commit that leaves another subject's row at the erasing
  * revision. `tests/erase-recorded-history.ts` follows the spec's transaction
- * there.
+ * there. The replay of identity history has its conformance runs in
+ * `history-erasure-replay.test.ts`.
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -101,6 +102,8 @@ const MUTANTS = [
   ["saved-plan-is-unfenced", "NoResurrection"],
   ["commit-trusts-the-version", "NoLostWrite"],
   ["commit-ignores-an-absent-row", "NoLostWrite"],
+  ["replay-judges-first", "NoSilentOmission"],
+  ["replay-trusts-the-erasing-revision", "NoSilentOmission"],
 ] as const;
 
 describe("HistoryErasure", () => {

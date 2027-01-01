@@ -647,6 +647,7 @@ order:
 | `more-pages` | `nextCursor` | `limit` capped the page; the same cursor is on the page as `nextCursor` |
 | `retention-truncated` | `before` (a `RecordedInstant`) | The range starts below this graph's [retention watermark](#retention), so its history below `before` is gone. `before` is the instant the prune was made at: pass it as `fromRecorded` to read the range the prune left whole |
 | `restored-retention-truncated` | `before` (a `RestoredRecordedInstant`) | An [archival restore](#archival-transitions-and-the-retention-watermark) brought in a log its source had already pruned below `before`, and the range starts below it. `before` is on the source's axis and is compared by raw revision, as the range is compared with restored rows; graph-wide, like the source's own watermark |
+| `erased` | `floor` (a `RecordedInstant`) | [`store.erase()`](/schemas-stores#storeerasereferences) removed recorded history up to and including `floor`, and the range does not start after it. Removed assertions and entries are missing from the page, and nodes that only an erased node linked are shown apart. Graph-wide: nothing says which lineages an erased node was in. A range that starts after `floor` is not affected |
 | `unattributed-restored` | `count` | The graph holds restored transitions lineage discovery could neither tie to the reference nor rule out; graph-wide, so the same on every page |
 | `uncaptured-members` | `count` | Members of the reference's current class arrived through writes capture never saw (made before `history: true` was enabled, or bypassing capture): the member's node has no recorded version, or no recorded evidence ties it to the reference. Transitions that involved them can be missing from the page. Not reported alongside `pending-transaction-notes` |
 | `restored-not-reconstructed` | `count` | `replay` only: this page's restored transitions, which are in `transitionsOf` but not in `steps` |
@@ -720,6 +721,11 @@ with `IDENTITY_REPLAY_HISTORY_TRUNCATED`, since it has no step to pair;
 `transitionsOf` answers that range with a page holding no transitions of this
 graph's own (restored rows keep their source revisions, so some can still
 fall in the range) that reports the cut.
+
+`store.erase()` also removes entries from the log, those that name an erased
+node. It does not move the watermark: pages report it as `erased`, and a range
+that lies entirely below the erasure is answered with what is left, never
+refused.
 
 ## Identity-expanded traversal
 
@@ -931,7 +937,8 @@ section is missing rows that were pruned before the export, with the recorded
 time of the instant the prune was made at. It is carried whenever the source
 had pruned, or had itself restored an archive whose source had: a re-export
 carries the higher of the two cuts, since every row of the section is read on
-the next destination by its raw revision.
+the next destination by its raw revision. An erasure on the source counts as
+such a cut, one revision above the erasing one, whose own entries it removed.
 
 A restore records that cut as the destination's **restored** cut and never
 touches the destination's own retention watermark: the restored rows' history

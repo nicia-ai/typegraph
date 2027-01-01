@@ -172,6 +172,7 @@ export { registerSharedNativeTransactionTests } from "./shared-native-transactio
 export { registerSqlIdentifierIdentityIntegrationTests } from "./sql-identifier-identity";
 export { registerStoreAnalysisIntegrationTests } from "./store-analysis";
 export { registerStoreEraseIntegrationTests } from "./store-erase";
+export { registerStoreEraseIdentityIntegrationTests } from "./store-erase-identity";
 export { registerStoreOperationIntegrationTests } from "./store-operation";
 export { registerStoreViewIntegrationTests } from "./store-view";
 export { registerStoredDateOverwriteMatrixIntegrationTests } from "./stored-date-overwrite-matrix";

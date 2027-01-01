@@ -2754,7 +2754,7 @@ IncompatibleKeys<NodeProps<B>, NodeProps<A>>
 ] extends [never] ? unknown : StructuralSubtypeMismatch<"equivalentTo", B["kind"], A["kind"], IncompatibleKeys<NodeProps<B>, NodeProps<A>>> : StructuralSubtypeMismatch<"equivalentTo", A["kind"], B["kind"], IncompatibleKeys<NodeProps<A>, NodeProps<B>>>;
 
 // @public
-type ErasedRelation = "nodes" | "edges" | "uniques" | "fulltext" | "recordedNodes" | "recordedEdges" | "revisionChanges";
+type ErasedRelation = "nodes" | "edges" | "uniques" | "fulltext" | "recordedNodes" | "recordedEdges" | "revisionChanges" | "identityAssertions" | "identityClosure" | "identitySeparation" | "recordedIdentityAssertions" | "identityTransitions";
 
 // @public
 type ErasureNotReached = Readonly<{
@@ -4731,6 +4731,9 @@ type IdentityHistoryIncompleteReason = Readonly<{
 }> | Readonly<{
     reason: "restored-retention-truncated";
     before: RestoredRecordedInstant;
+}> | Readonly<{
+    reason: "erased";
+    floor: RecordedInstant;
 }> | Readonly<{
     reason: "unattributed-restored";
     count: number;

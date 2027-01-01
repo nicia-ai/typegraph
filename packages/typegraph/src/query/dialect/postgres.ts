@@ -407,6 +407,11 @@ export const postgresDialect: BuiltinDialectAdapter = {
     return sql`SELECT pair.value ->> 0, pair.value ->> 1 FROM jsonb_array_elements(${packedPairs}::jsonb) AS pair(value)`;
   },
 
+  jsonHoldsAnyString(column, values) {
+    // In a select list, not in FROM: a function scan stores its rows first.
+    return sql`EXISTS (SELECT 1 FROM (SELECT jsonb_path_query(${column}, '$.**') AS value) AS held WHERE held.value IN (SELECT jsonb_array_elements(${values}::jsonb)))`;
+  },
+
   analyzeTemporaryTable(table) {
     return sql`ANALYZE ${table}`;
   },

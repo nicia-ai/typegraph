@@ -978,6 +978,18 @@ type BuiltinDialectMembers = Readonly<{
   textPairRows: (this: void, packedPairs: string) => SqlFragment;
 
   /**
+   * Whether the document a JSON column holds contains one of `values` as a
+   * string, at any depth; a key does not count. False for NULL. `values` is one
+   * list bound as one parameter (see {@link DialectAdapter.packListValue}), so
+   * the cost of a row does not depend on its length.
+   */
+  jsonHoldsAnyString: (
+    this: void,
+    column: SqlFragment,
+    values: SqlFragment,
+  ) => SqlFragment;
+
+  /**
    * Extracts the same value as {@link DialectAdapter.jsonExtractDate}, in a
    * form the engine accepts in an index. The declared index and every query
    * that should use it must both be built from this one expression.

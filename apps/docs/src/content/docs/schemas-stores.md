@@ -3289,6 +3289,8 @@ or schedule clears when writers on other graphs are quiet.
 
 Hard-deletes nodes and removes what this graph's tables still hold about them: every recorded
 version of each node and of every edge it was an endpoint of, and their revision journal entries.
+On a graph with [Operational Identity](/identity/) it also removes the identity assertions the nodes
+took part in, and the identity transition log entries that name them.
 
 ```typescript
 const report = await store.erase([
@@ -3325,6 +3327,16 @@ its first write. At the end it reads every relation again; if a row is left, it 
 back, so `remaining` is always `0`. Running the same call again is safe. It does not run operation
 hooks, and it is not available on a transaction's `tx`.
 
+**Identity.** An assertion links two nodes, so it goes as a whole with either of them, as an edge
+does. The classes of the nodes that stay become what `hardDelete()` makes them: two nodes that were
+one only through an erased node come apart, and a separation that only an erased node carried ends.
+Recorded history no longer holds the link either, so the same nodes are apart in every earlier read.
+A log entry goes when it is about the class of an erased node, cites a removed assertion, or quotes
+the node's id anywhere in its `decision`. A quoted id has no kind, so an entry whose decision uses
+the same text for something else goes too. Such a quote alone does not make a node known: when nothing
+else in the graph names the node, the report does not count it as `found` and the entry stays.
+Assertions that were kept while identity was disabled are removed as well. Replay reports the gap: see [Completeness](/identity/#completeness).
+
 **What it invalidates.** The call raises the graph's erasure floor to its own instant, for the whole
 graph. Recorded anchors from before it still read, but without the erased entities and without an
 error. `changesSince()` answers `unbounded` for them, and `tx.assertUnchangedSince()` and a merge
@@ -3334,15 +3346,17 @@ that finds nothing takes no revision and leaves the floor as it is.
 **What it costs.** The revision journal has no index by entity, so an erasure reads all of the
 graph's journal entries several times while it holds the lock. With one million entries, erasing a
 small node took about 0.3 seconds on PostgreSQL and 0.5 seconds on SQLite, nearly all of it in those
-reads; a node with 10,000 edges took 2.1 and 1.2 seconds. The time grows with the journal. Name many
-nodes in one call instead of calling once per node.
+reads; a node with 10,000 edges took 2.1 and 1.2 seconds. The time grows with the journal. An identity
+transition log is read twice, because no index covers the ids inside its entries: with one million
+entries that took about 5 seconds on PostgreSQL and 2 seconds on SQLite, and with 20,000 about 0.1
+seconds. [`pruneIdentityTransitions()`](/identity/#retention) makes it shorter. Name many nodes in one
+call instead of calling once per node.
 
 It refuses, before it writes anything:
 
 | Error | When |
 |-------|------|
 | `ConfigurationError`, `details.code` `"ERASURE_REQUIRES_HISTORY"` | The store was opened without `history: true`. |
-| `ConfigurationError`, `details.code` `"ERASURE_IDENTITY_UNSUPPORTED"` | The graph enables Operational Identity. Its assertions and transition log would keep the ids. |
 | `UnsupportedBackendCapabilityError` | The engine keeps recorded time itself. |
 | `RestrictedDeleteError` | A node with `onDelete: "restrict"` still has edges. Edges between two nodes of the same call count too; delete them first. |
 | `KindNotFoundError` | The graph no longer declares the kind but still holds live rows of the node. Run `store.materializeRemovals()` first. |

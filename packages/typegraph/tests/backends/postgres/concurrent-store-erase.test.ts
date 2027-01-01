@@ -26,6 +26,7 @@ import {
 import { deriveBackend } from "../../../src/backend/derive-backend";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
+import { lockIdentityGraph } from "../../../src/identity/service-read";
 import type { CompiledRowsSql } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate, type Gate } from "../../concurrency-utils";
@@ -43,6 +44,12 @@ const graph = defineGraph({
   edges: { knows: { type: knows, from: [Person], to: [Person] } },
 });
 type EraseStore = Store<typeof graph>;
+const identityGraph = defineGraph({
+  id: "concurrent_store_erase_identity",
+  nodes: { Person: { type: Person } },
+  edges: {},
+  identity: { sameIdAcrossKinds: "ignore" },
+});
 
 const person = (id: string) =>
   ({ kind: "Person", id: asNodeId<typeof Person>(id) }) as const;
@@ -91,21 +98,44 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       throw new Error("No session waited on a lock.");
     }
 
-    /** A store whose transactions stop before they commit. */
+    /** A backend whose transactions stop before they commit. */
+    function stoppingBackend(reached: Gate, commit: Gate): GraphBackend {
+      return deriveBackend(backend, {
+        transaction: (run, options) =>
+          backend.transaction(async (transaction) => {
+            const result = await run(transaction);
+            reached.open();
+            await commit.opened;
+            return result;
+          }, options),
+      });
+    }
     function stoppingBeforeCommit(reached: Gate, commit: Gate): EraseStore {
-      return createStore(
-        graph,
-        deriveBackend(backend, {
-          transaction: (run, options) =>
-            backend.transaction(async (transaction) => {
-              const result = await run(transaction);
-              reached.open();
-              await commit.opened;
-              return result;
-            }, options),
-        }),
-        { history: true },
+      return createStore(graph, stoppingBackend(reached, commit), {
+        history: true,
+      });
+    }
+
+    function createIdentityStore() {
+      return createStoreWithSchema(identityGraph, backend, { history: true });
+    }
+    async function openIdentityStore() {
+      const [earlier] = await createIdentityStore();
+      await earlier.clear();
+      const [opened] = await createIdentityStore();
+      for (const { id } of [SUBJECT, OTHER])
+        await opened.nodes.Person.create({ name: "first" }, { id });
+      return opened;
+    }
+    async function identityRowsOfSubject(): Promise<number> {
+      const { rows } = await pool.query<{ held: number }>(
+        `SELECT (SELECT count(*) FROM typegraph_identity_assertions WHERE $1 IN (a_id, b_id))::int
+              + (SELECT count(*) FROM typegraph_recorded_identity_assertions WHERE $1 IN (a_id, b_id))::int
+              + (SELECT count(*) FROM typegraph_identity_closure WHERE $1 IN (member_id, class_id))::int
+              + (SELECT count(*) FROM typegraph_identity_transitions WHERE $1 IN (class_id, prior_class_id))::int AS held`,
+        [SUBJECT.id],
       );
+      return requireDefined(rows[0]).held;
     }
 
     async function recordedRowsOfSubject(): Promise<number> {
@@ -214,6 +244,89 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       );
       expect(await reader.changesSince(anchor)).toEqual({ kind: "unbounded" });
       expect(statement).toBeGreaterThan(1);
+    });
+
+    describe("and an identity writer", () => {
+      it.each(["history", "no history"] as const)(
+        "an erasure that waited for an assertion of a writer with %s removes it",
+        async (kind) => {
+          const recording = await openIdentityStore();
+          const writer =
+            kind === "history" ? recording : (
+              createStore(identityGraph, backend)
+            );
+          const worked = createGate();
+          const commit = createGate();
+          const writing = writer.transaction(async (tx) => {
+            await tx.identity.assertSame(SUBJECT, OTHER);
+            worked.open();
+            await commit.opened;
+          });
+          await worked.opened;
+
+          const erasing = recording.erase([SUBJECT]);
+          await untilWaiting();
+          commit.open();
+          await writing;
+
+          const { removed } = await erasing;
+          expect(removed.identityAssertions).toBe(1);
+          expect(await identityRowsOfSubject()).toBe(0);
+          expect(await recording.identity.membersOf(OTHER)).toHaveLength(1);
+        },
+      );
+
+      it("an erasure of history only waits for the identity lock before it reads", async () => {
+        const recording = await openIdentityStore();
+        await recording.nodes.Person.hardDelete(SUBJECT.id);
+        const locked = createGate();
+        const release = createGate();
+        const holding = backend.transaction(async (transaction) => {
+          await lockIdentityGraph(transaction, identityGraph.id);
+          locked.open();
+          await release.opened;
+        });
+        await locked.opened;
+
+        const erasing = recording.erase([SUBJECT]);
+        try {
+          await untilWaiting();
+        } finally {
+          release.open();
+          await holding;
+          await erasing;
+        }
+      });
+
+      it.each(["history", "no history"] as const)(
+        "an assertion of a writer with %s that waited for the erasure finds no subject",
+        async (kind) => {
+          const recording = await openIdentityStore();
+          const writer =
+            kind === "history" ? recording : (
+              createStore(identityGraph, backend)
+            );
+          const reached = createGate();
+          const commit = createGate();
+          const erasing = createStore(
+            identityGraph,
+            stoppingBackend(reached, commit),
+            { history: true },
+          ).erase([SUBJECT]);
+          await reached.opened;
+
+          const asserting = Promise.allSettled([
+            writer.identity.assertSame(SUBJECT, OTHER),
+          ]);
+          await untilWaiting();
+          commit.open();
+          await erasing;
+
+          const [assertion] = await asserting;
+          expect(assertion.status).toBe("rejected");
+          expect(await identityRowsOfSubject()).toBe(0);
+        },
+      );
     });
   },
 );

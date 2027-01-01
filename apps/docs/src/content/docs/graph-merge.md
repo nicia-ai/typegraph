@@ -423,7 +423,9 @@ before planning, and so is a fork point from before the target's
 [erasure floor](/backend-setup/#base-schema-version-10-the-erasure-floor)
 (`details.reason` is `"recorded-fork-point-erased"`), because a branch from
 before an erasure can still hold what was erased: branch again from the
-current target. The direct `mergeIncremental()` wrapper accepts the same fork
+current target. A branch or store copy made before an erasure still holds the
+erased data, and a store that serves as the fork point is not refused. The
+direct `mergeIncremental()` wrapper accepts the same fork
 point. Keep the durable descriptor with the branch: reopening restores the
 recorded fork point from the sealed origin.
 

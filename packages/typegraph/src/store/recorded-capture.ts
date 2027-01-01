@@ -167,8 +167,10 @@ export {
   resetRevisionOrigin,
 } from "./recorded-capture/clock";
 export {
+  decodeErasureFloor,
   type ErasureFloor,
   precedesErasureFloor,
+  recordedErasureFloorValue,
 } from "./recorded-capture/erasure-floor";
 export { closeRecordedHardDeletedKind } from "./recorded-capture/flush";
 export {

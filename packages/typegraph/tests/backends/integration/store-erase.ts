@@ -2,7 +2,7 @@
  * Cross-backend contract of `store.erase()`: what it removes, what it leaves,
  * what it refuses before writing anything, and that a call that fails part-way
  * changes nothing. `erasure-audit.ts` scans every relation for a subject that
- * touches all of them; `tests/formal/history-erasure.test.ts` interleaves the
+ * touches all of them; `store-erase-identity.ts` covers a graph with identity; `tests/formal/history-erasure.test.ts` interleaves the
  * call with readers of history.
  */
 import { isDeepStrictEqual } from "node:util";
@@ -19,6 +19,7 @@ import {
   defineGraph,
   defineNode,
   type GraphBackend,
+  type GraphDef,
   partOf,
   RestrictedDeleteError,
   type Store,
@@ -108,8 +109,8 @@ const person = (id: string) =>
   ({ kind: "SePerson", id: personId(id) }) as const;
 
 /** Every row of every relation of the store's graph, as text. */
-async function dumpGraph(
-  store: EraseStore,
+export async function dumpGraph<G extends GraphDef>(
+  store: Store<G> & Readonly<{ backend: GraphBackend }>,
 ): Promise<Readonly<Record<string, readonly string[]>>> {
   const { relations } = await inspectGraphStorage(store);
   const dump: Record<string, readonly string[]> = {};
@@ -166,7 +167,7 @@ async function seedPeople(store: EraseStore): Promise<void> {
 }
 
 /** A backend whose transactions ask `decide` what becomes of each statement. */
-function intercepting(
+export function intercepting(
   backend: GraphBackend,
   decide: (text: string) => "run" | "skip" | "fail",
 ): GraphBackend {
@@ -189,6 +190,15 @@ function intercepting(
       ),
   });
 }
+
+/** What the report of a graph without identity counts there. */
+const NO_IDENTITY_ROWS = {
+  identityAssertions: 0,
+  identityClosure: 0,
+  identitySeparation: 0,
+  recordedIdentityAssertions: 0,
+  identityTransitions: 0,
+} as const;
 
 export function registerStoreEraseIntegrationTests(
   context: IntegrationTestContext,
@@ -238,6 +248,7 @@ export function registerStoreEraseIntegrationTests(
         recordedNodes: 2,
         recordedEdges: 2,
         revisionChanges: 0,
+        ...NO_IDENTITY_ROWS,
       });
       expect(JSON.stringify(report)).not.toContain("annalise");
 
@@ -298,6 +309,7 @@ export function registerStoreEraseIntegrationTests(
             recordedNodes: 0,
             recordedEdges: 0,
             revisionChanges: 0,
+            ...NO_IDENTITY_ROWS,
           },
         },
       );
@@ -595,17 +607,10 @@ export function registerStoreEraseIntegrationTests(
       }
     });
 
-    it("refuses a store without history and a graph with identity, before any statement", async () => {
+    it("refuses a store without history, before any statement", async () => {
       const graph = buildGraph(nextGraphId());
-      const identityGraph = defineGraph({
-        id: nextGraphId(),
-        nodes: { SePerson: { type: Person } },
-        edges: {},
-        identity: { sameIdAcrossKinds: "ignore" },
-      });
       const live = await context.createStore(graph, { revisionTracking: true });
       const plain = await context.createStore(graph);
-      const identity = await context.createHistoryStore(identityGraph);
 
       for (const store of [live, plain]) {
         await expect(store.erase([person("annalise")])).rejects.toMatchObject({
@@ -613,10 +618,6 @@ export function registerStoreEraseIntegrationTests(
           details: { code: "ERASURE_REQUIRES_HISTORY" },
         });
       }
-      await expect(identity.erase([person("annalise")])).rejects.toMatchObject({
-        constructor: ConfigurationError,
-        details: { code: "ERASURE_IDENTITY_UNSUPPORTED" },
-      });
     });
 
     it("refuses a session that cannot show it reads past the graph lock", async () => {

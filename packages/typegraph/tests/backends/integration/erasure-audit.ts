@@ -24,8 +24,7 @@
  * These tests pin CURRENT behaviour. Every expectation that a copy SURVIVES is
  * marked with #922, the work on erasure. The ones about recorded rows are what
  * tells a hard delete from `store.erase()`. The ones about a branch hold after
- * an erasure as well. `store.erase()` refuses a graph with identity, so its case
- * runs the same subject without an assertion.
+ * an erasure as well.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -35,7 +34,6 @@ import {
   defineGraph,
   defineNode,
   embedding,
-  type GraphDef,
   searchable,
 } from "../../../src";
 import {
@@ -105,13 +103,6 @@ const erasureDerives = defineEdge("erasureDerives");
 
 function buildGraph(id: string) {
   return defineGraph({
-    ...graphDefinition(id),
-    identity: { sameIdAcrossKinds: "ignore" },
-  });
-}
-
-function graphDefinition(id: string) {
-  return {
     id,
     nodes: {
       ErasureSubject: {
@@ -149,7 +140,8 @@ function graphDefinition(id: string) {
         to: [ErasureFact],
       },
     },
-  } as const;
+    identity: { sameIdAcrossKinds: "ignore" },
+  });
 }
 
 /** The subject is a provenance premise: a source of the justification. */
@@ -298,8 +290,8 @@ async function createFixtureStore(
 async function seedFixture(
   context: IntegrationTestContext,
   configuration: StoreConfiguration,
-  graph: ErasureGraph = buildGraph(nextGraphId()),
 ): Promise<Fixture> {
+  const graph = buildGraph(nextGraphId());
   const { store, history } = await createFixtureStore(
     context,
     configuration,
@@ -354,10 +346,7 @@ async function seedFixture(
     {},
     { id: PREMISE_EDGE_ID },
   );
-  // The identity-free variant shares this graph's static type.
-  const { identity }: Readonly<{ identity?: unknown }> = graph;
-  if (identity !== undefined)
-    await store.identity.assertSame(subjectRef, witnessRef);
+  await store.identity.assertSame(subjectRef, witnessRef);
   await store.nodes.ErasureSubject.update(SUBJECT_ID as never, {
     note: SECOND_NOTE,
   });
@@ -791,30 +780,19 @@ export function registerErasureAuditIntegrationTests(
       it(`erase()${earlier === undefined ? "" : ` after ${earlier}()`} leaves no row of a history store's graph mentioning the subject`, async () => {
         // A store that tracks revisions without history installs the journal,
         // which then has an entry for every graph's writes.
-        await context.createStore(defineGraph(graphDefinition(nextGraphId())), {
+        await context.createStore(buildGraph(nextGraphId()), {
           revisionTracking: true,
         });
-        const withoutIdentity: GraphDef = defineGraph(
-          graphDefinition(nextGraphId()),
-        );
-        const fixture = await seedFixture(
-          context,
-          "history",
-          withoutIdentity as ErasureGraph,
-        );
+        const fixture = await seedFixture(context, "history");
         const history = requireDefined(fixture.history);
         const forked = unwrap(
           await branch(history, () => context.createIsolatedBackend()),
         );
-        const baseline = expectedBaselineTables(fixture, "history");
         const scan = await scanTables(fixture.store);
         expect(journalNamesSubject(scan)).toBe(true);
-        expect(withoutJournal(scan)).toEqual({
-          sentinel: baseline.sentinel,
-          subjectId: baseline.subjectId.filter(
-            (label) => !label.toLowerCase().includes("identity"),
-          ),
-        });
+        expect(withoutJournal(scan)).toEqual(
+          expectedBaselineTables(fixture, "history"),
+        );
         if (earlier !== undefined) await runOperation(fixture.store, earlier);
 
         const report = await history.erase([subjectRef]);
@@ -837,6 +815,10 @@ export function registerErasureAuditIntegrationTests(
           expect(
             await past.nodes.ErasureWitness.getById(WITNESS_ID as never),
           ).toBeDefined();
+          // The assertion went whole, so the witness stands alone in the past.
+          expect(memberIds(await past.identity.membersOf(witnessRef))).toEqual([
+            WITNESS_ID,
+          ]);
         }
         // #922: the branch keeps the subject.
         const branchCopy = await forked.store.nodes.ErasureSubject.getById(

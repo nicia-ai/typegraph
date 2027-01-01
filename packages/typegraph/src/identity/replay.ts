@@ -52,6 +52,7 @@ import {
 import { type PlainNodeRef } from "./sql-target";
 import {
   countRestoredIdentityTransitions,
+  erasedTransitionCut,
   type IdentityDecisionProvenance,
   type IdentityTransitionCause,
   type IdentityTransitionCursor,
@@ -292,6 +293,11 @@ function requireWindowRevision(
  *   compared against the range by raw revision, the same comparison the
  *   window applies to restored rows. Graph-wide, like the source graph's own
  *   watermark: the restore cannot say which lineages the source pruned.
+ * - `erased`: `store.erase()` removed recorded history up to `floor`, and the
+ *   requested range does not start after it. The removed assertions and log
+ *   entries are missing from the page, and members that only an erased node
+ *   linked are shown apart. Graph-wide: nothing says which lineages an erased
+ *   node was part of. A range that starts after `floor` is whole.
  * - `unattributed-restored`: the graph holds `count` transitions an archival
  *   restore brought in that lineage discovery could neither tie to the
  *   reference nor rule out. Discovery follows this graph's own recorded
@@ -325,6 +331,7 @@ export type IdentityHistoryIncompleteReason =
       reason: "restored-retention-truncated";
       before: RestoredRecordedInstant;
     }>
+  | Readonly<{ reason: "erased"; floor: RecordedInstant }>
   | Readonly<{ reason: "unattributed-restored"; count: number }>
   | Readonly<{ reason: "uncaptured-members"; count: number }>
   | Readonly<{ reason: "restored-not-reconstructed"; count: number }>
@@ -1119,6 +1126,7 @@ type HistoryCompletenessFacts = Readonly<{
   nextCursor?: TransitionPageCursor | undefined;
   truncatedBefore?: RecordedInstant | undefined;
   restoredTruncatedBefore?: RestoredRecordedInstant | undefined;
+  erasureFloor?: RecordedInstant | undefined;
   unattributedRestored: number;
   uncapturedMembers: number;
   restoredNotReconstructed: number;
@@ -1128,7 +1136,7 @@ type HistoryCompletenessFacts = Readonly<{
 /**
  * The ONE owner of a page's completeness, so `transitionsOf` and `replay`
  * cannot report the same facts differently. Reasons are listed in a fixed
- * order: pagination, retention, then what discovery, capture and
+ * order: pagination, retention, erasure, then what discovery, capture and
  * reconstruction could not account for, then the enclosing transaction.
  */
 function historyCompleteness(
@@ -1147,6 +1155,8 @@ function historyCompleteness(
       reason: "restored-retention-truncated",
       before: facts.restoredTruncatedBefore,
     });
+  if (facts.erasureFloor !== undefined)
+    reasons.push({ reason: "erased", floor: facts.erasureFloor });
   if (facts.unattributedRestored > 0)
     reasons.push({
       reason: "unattributed-restored",
@@ -1188,9 +1198,9 @@ function cutReachesRange(
   );
 }
 
-/** This graph's own prune cut as the instant it was made at, bound to this graph. */
-function prunedBeforeInstant(
-  cut: IdentityTransitionCut,
+/** A cut on this graph's own axis as the instant it was made at, bound to this graph. */
+function nativeCutInstant(
+  cut: Readonly<{ revision: number; recordedAt: string }>,
   owner: GraphAllocationOwner | undefined,
 ): RecordedInstant {
   return createRecordedInstant(cut.revision, cut.recordedAt, owner);
@@ -1302,6 +1312,8 @@ async function walkedTransitionsFor<G extends GraphDef>(
     limit,
     owner,
   );
+  // Last: a prune or an erasure that removed rows one of the statements above
+  // did not see has committed its cut by now.
   const retention = await readIdentityTransitionRetention(
     ctx.backend,
     ctx.schema,
@@ -1316,7 +1328,7 @@ async function walkedTransitionsFor<G extends GraphDef>(
       nextCursor: page.nextCursor,
       truncatedBefore:
         cutReachesRange(retention.pruned, fromRevision) ?
-          prunedBeforeInstant(retention.pruned, owner)
+          nativeCutInstant(retention.pruned, owner)
         : undefined,
       restoredTruncatedBefore:
         cutReachesRange(retention.restoredPruned, fromRevision) ?
@@ -1324,6 +1336,13 @@ async function walkedTransitionsFor<G extends GraphDef>(
             retention.restoredPruned.revision,
             retention.restoredPruned.recordedAt,
           )
+        : undefined,
+      erasureFloor:
+        (
+          retention.erased !== undefined &&
+          cutReachesRange(erasedTransitionCut(retention), fromRevision)
+        ) ?
+          nativeCutInstant(retention.erased, owner)
         : undefined,
       unattributedRestored,
       uncapturedMembers: start.uncapturedMembers,
@@ -1414,7 +1433,7 @@ export async function identityReplay<G extends GraphDef>(
     throw identityReplayHistoryTruncatedError(
       options?.fromRecorded,
       requireDefined(options?.toRecorded),
-      prunedBeforeInstant(pruned, owner),
+      nativeCutInstant(pruned, owner),
     );
   }
 

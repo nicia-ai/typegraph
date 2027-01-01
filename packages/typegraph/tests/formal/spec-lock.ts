@@ -54,7 +54,11 @@ export const SPEC_SOURCES = {
   // The merge's own checks are a few lines of `merge.ts`, which the conformance
   // runs drive.
   HistoryErasure: [
+    "src/identity/erasure.ts",
+    "src/identity/replay.ts",
+    "src/identity/transition-log.ts",
     "src/store/erase.ts",
+    "src/store/erase-statements.ts",
     "src/store/recorded-capture/erasure-floor.ts",
     "src/store/recorded-capture/lineage.ts",
   ],

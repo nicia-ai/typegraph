@@ -381,7 +381,7 @@ neither does `pruneIdentityTransitions`, which removes transition log entries. A
 an entity's last recorded interval and keeps every earlier version, so `asOfRecorded(T)` at an
 instant before a `hardDelete()` still returns the deleted node, its properties and its edges.
 [`store.erase(references)`](/schemas-stores#storeerasereferences) removes the recorded versions of the nodes you
-name and of their edges; see [Deleting is not erasure](/limitations#deleting-is-not-erasure).
+name, of their edges and of their identity assertions; see [Deleting is not erasure](/limitations#deleting-is-not-erasure).
 
 Among recorded-time APIs, only `pruneRecordedInstants` requires base-schema version 9.
 As with every base-schema bump, verified-schema loading, graph-template entry points,
