@@ -475,6 +475,9 @@ describe("Postgres iterative scan — hnsw.iterative_scan on filtered searches",
         return result.rows[0]?.v;
       };
 
+      // pgvector 1.0 made strict_order the default, which is also the value a
+      // search applies. Start from another one, so that a leak shows.
+      await pinned.query("SET hnsw.iterative_scan = 'off'");
       const baseline = await readIterativeScan();
       await requireDefined(backend.vectorSearch)({
         graphId: "iter_scan_leak",
@@ -488,9 +491,8 @@ describe("Postgres iterative scan — hnsw.iterative_scan on filtered searches",
       });
       const afterSearch = await readIterativeScan();
 
-      expect(baseline).toBeDefined();
-      expect(afterSearch).toBe(baseline);
-      expect(afterSearch).not.toBe("strict_order");
+      expect(baseline).toBe("off");
+      expect(afterSearch).toBe("off");
     } finally {
       await pinned.end();
     }
@@ -513,7 +515,13 @@ describe("Postgres iterative scan — hnsw.iterative_scan on filtered searches",
         );
         return rows[0]?.v;
       };
-      const baseline = await readIterativeScan();
+      // Not the value a search applies, whatever the server's default is.
+      await tx.execute(
+        asCompiledRowsSql(
+          sql`SELECT set_config('hnsw.iterative_scan', 'off', true)`,
+        ),
+      );
+      expect(await readIterativeScan()).toBe("off");
       await requireDefined(tx.vectorSearch)({
         graphId: "iter_scan_tx",
         nodeKind: "Doc",
@@ -524,8 +532,7 @@ describe("Postgres iterative scan — hnsw.iterative_scan on filtered searches",
         indexType: "hnsw",
         limit: 3,
       });
-      expect(await readIterativeScan()).toBe(baseline);
-      expect(await readIterativeScan()).not.toBe("strict_order");
+      expect(await readIterativeScan()).toBe("off");
     });
   });
 });
@@ -589,7 +596,6 @@ describe("Postgres search parameters — a session that has not loaded pgvector"
             iterativeScan ? settings?.["iterative_scan_default"] : undefined,
         });
         expect(observed.efSearch).not.toBe("256");
-        expect(observed.iterativeScan).not.toBe("strict_order");
       });
     } finally {
       await cold.end();
