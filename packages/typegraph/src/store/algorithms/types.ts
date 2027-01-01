@@ -307,8 +307,9 @@ export type InternalNeighborsOptions<G extends GraphDef> =
 /**
  * Options for `degree`.
  *
- * Counts active edges incident to a node. With `direction: "both"`, an edge
- * that happens to be a self-loop (from === to) is counted once, not twice.
+ * Counts the edges incident to a node that are visible together with both of
+ * their endpoint nodes. With `direction: "both"`, an edge that happens to be a
+ * self-loop (from === to) is counted once, not twice.
  */
 export type DegreeOptions<G extends GraphDef> = TemporalAlgorithmOptions &
   Readonly<{
