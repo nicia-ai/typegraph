@@ -8,8 +8,6 @@ import { createStoreWithSchema, defineGraph, defineNode } from "../../../src";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import { defineNodeIndex, generateIndexDDL } from "../../../src/indexes";
-import { compileQuery } from "../../../src/query/compiler";
-import { requireDefined } from "../../../src/utils/presence";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 
 const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
@@ -66,7 +64,7 @@ describe("PostgreSQL directed node index keys", () => {
     );
     const indexDdl = generateIndexDDL(ordered, "postgres");
     expect(indexDdl).toMatch(
-      /numeric\) DESC, "id" ASC, \("props" #>> ARRAY\['name'\]\)\)/,
+      /numeric END\) DESC, "id" ASC, \("props" #>> ARRAY\['name'\]\)\)/,
     );
     await pool.query(indexDdl);
     await pool.query("ANALYZE typegraph_nodes");
@@ -90,9 +88,8 @@ describe("PostgreSQL directed node index keys", () => {
       .paginate({ first: 20 });
     expect(page.data).toHaveLength(20);
     expect(page.nextCursor).toBeDefined();
-    const compiled = requireDefined(backend.compileSql)(
-      compileQuery(query.toAst(), graph.id, "postgres"),
-    );
+    // The Store's own statement: it reads an indexed property as the index does.
+    const compiled = query.toSQL();
     const client = await pool.connect();
     let transactionStarted = false;
     let plan: string;
