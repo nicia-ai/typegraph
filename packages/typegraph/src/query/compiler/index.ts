@@ -63,12 +63,14 @@ import {
 import { getDialect } from "../dialect";
 import { type FulltextStrategy } from "../dialect/fulltext-strategy";
 import {
+  type BuiltinDialectAdapter,
   type DialectAdapter,
   type DialectStandardQueryStrategy,
   type SqlDialect,
 } from "../dialect/types";
 import { type VectorStrategy } from "../dialect/vector-strategy";
 import type { DatabaseExpression } from "../expressions";
+import { type JsonPointer } from "../json-pointer";
 import { sql, type SqlFragment } from "../sql-fragment";
 import {
   annIndexScanTypes,
@@ -132,6 +134,7 @@ import {
 import {
   compileKindFilter,
   compilePredicateClauses,
+  compileScannedKindFilter,
   getHybridTargetAlias,
   getNodeKindsForAlias,
   getPredicatesForAlias,
@@ -258,6 +261,12 @@ export type CompileQueryOptions = Readonly<{
    * for direct compiler callers, mirroring `windowFunctions`.
    */
   recursiveTraversal?: RecursiveTraversalVerdict | undefined;
+  /**
+   * JSON pointers of the date properties a declared index reads. A query
+   * reads these through the expression the index is built from, so that the
+   * database can use it.
+   */
+  indexedDatePointers?: ReadonlySet<JsonPointer> | undefined;
 }>;
 
 /**
@@ -279,6 +288,7 @@ export const COMPILE_QUERY_OPTION_KEYS = [
   "identitySameIdAcrossKinds",
   "identityRegisteredKinds",
   "recursiveTraversal",
+  "indexedDatePointers",
 ] as const;
 
 /**
@@ -423,7 +433,7 @@ function compileQueryInExpressionContext(
     "recorded-query",
   );
 
-  const adapter = resolveDialectAdapter(dialect, options_.fulltextStrategy);
+  const adapter = resolveDialectAdapter(dialect, options_);
   const expressionCompileDepth = expressionContext.depth;
   const expressionAliasScopes = new Map(expressionContext.aliasScopes);
   const recursiveResultAliases = new Map(
@@ -468,6 +478,9 @@ function compileQueryInExpressionContext(
     schema,
     annIndexTypes,
     readInstant: options_.readInstant ?? "literal",
+    spellScannedKind:
+      options_.indexedDatePointers !== undefined &&
+      getDialect(dialect).indexableDateCanFail,
     callerAlias: (alias) =>
       expressionContext.callerAliases?.get(alias) ?? alias,
     ...(options_.recordedReadBinding === undefined ?
@@ -723,7 +736,7 @@ export function compileSetOperation(
     typeof options === "string" ? { dialect: options } : options;
   const dialect = options_.dialect ?? "sqlite";
 
-  const adapter = resolveDialectAdapter(dialect, options_.fulltextStrategy);
+  const adapter = resolveDialectAdapter(dialect, options_);
   // Operand statements carry their own ANN brand, but the set-operation
   // wrapper is a fresh `SqlFragment` object and the backend only inspects the
   // object it executes — so operand brands are merged onto the final
@@ -781,9 +794,16 @@ export function compileSetOperation(
  */
 function resolveDialectAdapter(
   dialect: SqlDialect,
-  fulltextStrategy: FulltextStrategy | false | undefined,
+  options: Pick<
+    CompileQueryOptions,
+    "fulltextStrategy" | "indexedDatePointers"
+  >,
 ): DialectAdapter {
-  const baseAdapter = getDialect(dialect);
+  const { fulltextStrategy, indexedDatePointers } = options;
+  const baseAdapter =
+    indexedDatePointers === undefined ?
+      getDialect(dialect)
+    : readingIndexedDates(getDialect(dialect), indexedDatePointers);
   if (fulltextStrategy === false) {
     return {
       ...baseAdapter,
@@ -796,6 +816,23 @@ function resolveDialectAdapter(
   return resolved === baseAdapter.fulltext ?
       baseAdapter
     : { ...baseAdapter, fulltext: resolved };
+}
+
+/**
+ * `adapter` with every extraction of a date property in `indexedDatePointers`
+ * written as the expression its declared index is built from.
+ */
+function readingIndexedDates(
+  adapter: BuiltinDialectAdapter,
+  indexedDatePointers: ReadonlySet<JsonPointer>,
+): DialectAdapter {
+  return {
+    ...adapter,
+    jsonExtractDate: (column, pointer) =>
+      indexedDatePointers.has(pointer) ?
+        adapter.jsonExtractIndexableDate(column, pointer)
+      : adapter.jsonExtractDate(column, pointer),
+  };
 }
 
 /**
@@ -894,6 +931,9 @@ export function propagateOptions(
     ...(options_.identityRegisteredKinds === undefined ?
       {}
     : { identityRegisteredKinds: options_.identityRegisteredKinds }),
+    ...(options_.indexedDatePointers === undefined ?
+      {}
+    : { indexedDatePointers: options_.indexedDatePointers }),
   };
 }
 
@@ -1148,7 +1188,7 @@ function compileCountAggregateFastPath(
 
   const whereClauses = [
     sql`e.graph_id = ${graphId}`,
-    compileKindFilter(sql.raw("e.kind"), edgeKinds),
+    compileScannedKindFilter(ctx, sql.raw("e.kind"), edgeKinds),
     compileKindFilter(sql.raw(`e.${joinKindField}`), previousNodeKinds),
     compileKindFilter(sql.raw(`e.${targetKindField}`), nodeKinds),
     edgeRowFilter,
@@ -1156,7 +1196,7 @@ function compileCountAggregateFastPath(
     // INNER JOIN mode: node-side filters in WHERE constrain every aggregate.
     ...(requiresNodeJoin && useInnerJoin ?
       [
-        compileKindFilter(sql.raw("n.kind"), nodeKinds),
+        compileScannedKindFilter(ctx, sql.raw("n.kind"), nodeKinds),
         nodeTemporalFilter,
         ...nodePredicateClauses,
       ]
@@ -1179,7 +1219,7 @@ function compileCountAggregateFastPath(
           sql`n.graph_id = e.graph_id`,
           sql`n.id = e.${sql.raw(targetField)}`,
           sql`n.kind = e.${sql.raw(targetKindField)}`,
-          compileKindFilter(sql.raw("n.kind"), nodeKinds),
+          compileScannedKindFilter(ctx, sql.raw("n.kind"), nodeKinds),
           nodeTemporalFilter,
         ]
     : [];

@@ -244,17 +244,6 @@ export function registerBulkFindByIndexIntegrationTests(
       ).rejects.toBeInstanceOf(ValidationError);
     });
 
-    it("rejects a date-typed index key with ConfigurationError", async () => {
-      const store = context.getStore();
-      // Date keys can't satisfy cross-backend parity (byte-text vs instant),
-      // so the lookup declares the gap instead of returning divergent results.
-      await expect(
-        store.nodes.Document.bulkFindByIndex("document_published_at", [
-          { props: { publishedAt: new Date("2024-01-01T00:00:00.000Z") } },
-        ]),
-      ).rejects.toBeInstanceOf(ConfigurationError);
-    });
-
     it("rejects a fields-less (keySystemColumns-only) index with ConfigurationError", async () => {
       const store = context.getStore();
       // A keySystemColumns/coveringFields-only index carries no prop `fields`,

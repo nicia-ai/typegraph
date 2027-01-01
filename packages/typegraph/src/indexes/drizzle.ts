@@ -12,14 +12,13 @@ import {
   uniqueIndex as sqliteUniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
-import { assertBundledDialectDateIndexExpressionsSupported } from "../backend/capabilities/date-index-expressions";
 import { toDrizzleSql } from "../backend/drizzle/execution/types";
 import { type SqlDialect } from "../query/dialect";
 import { sql as portableSql, type SqlFragment } from "../query/sql-fragment";
 import { requireDefined } from "../utils/presence";
 import {
   compileEdgeIndexKeys,
-  compileIndexWhere,
+  compileIndexPredicate,
   compileNodeIndexKeys,
   type IndexCompilationContext,
 } from "./compiler";
@@ -53,11 +52,6 @@ export function buildPostgresNodeIndexBuilders(
     (index): index is NodeIndexDeclaration =>
       index.entity === "node" && index.method === undefined,
   );
-  assertBundledDialectDateIndexExpressionsSupported(
-    "postgres",
-    nodeIndexes,
-    "buildPostgresNodeIndexBuilders()",
-  );
 
   return nodeIndexes.map((index) => {
     const propsColumn = portableSql.identifier(table.props.name);
@@ -80,15 +74,14 @@ export function buildPostgresNodeIndexBuilders(
     const [firstKey, ...remainingKeys] = drizzleKeys;
     const builder = base.on(firstKey, ...remainingKeys);
 
-    if (index.where) {
-      const ctx: IndexCompilationContext = {
-        dialect: "postgres",
-        propsColumn,
-        systemColumn,
-      };
-      builder.where(
-        toDrizzleSql(compileIndexWhere(ctx, index.where), "postgres"),
-      );
+    const ctx: IndexCompilationContext = {
+      dialect: "postgres",
+      propsColumn,
+      systemColumn,
+    };
+    const predicate = compileIndexPredicate(ctx, index);
+    if (predicate !== undefined) {
+      builder.where(toDrizzleSql(predicate, "postgres"));
     }
 
     return builder;
@@ -103,11 +96,6 @@ export function buildPostgresEdgeIndexBuilders(
   const edgeIndexes = indexes.filter(
     (index): index is EdgeIndexDeclaration =>
       index.entity === "edge" && index.method === undefined,
-  );
-  assertBundledDialectDateIndexExpressionsSupported(
-    "postgres",
-    edgeIndexes,
-    "buildPostgresEdgeIndexBuilders()",
   );
 
   return edgeIndexes.map((index) => {
@@ -131,15 +119,14 @@ export function buildPostgresEdgeIndexBuilders(
     const [firstKey, ...remainingKeys] = drizzleKeys;
     const builder = base.on(firstKey, ...remainingKeys);
 
-    if (index.where) {
-      const ctx: IndexCompilationContext = {
-        dialect: "postgres",
-        propsColumn,
-        systemColumn,
-      };
-      builder.where(
-        toDrizzleSql(compileIndexWhere(ctx, index.where), "postgres"),
-      );
+    const ctx: IndexCompilationContext = {
+      dialect: "postgres",
+      propsColumn,
+      systemColumn,
+    };
+    const predicate = compileIndexPredicate(ctx, index);
+    if (predicate !== undefined) {
+      builder.where(toDrizzleSql(predicate, "postgres"));
     }
 
     return builder;
@@ -271,15 +258,14 @@ export function buildSqliteNodeIndexBuilders(
     const [firstKey, ...remainingKeys] = drizzleKeys;
     const builder = base.on(firstKey, ...remainingKeys);
 
-    if (index.where) {
-      const ctx: IndexCompilationContext = {
-        dialect: "sqlite",
-        propsColumn,
-        systemColumn,
-      };
-      builder.where(
-        toDrizzleSql(compileIndexWhere(ctx, index.where), "sqlite"),
-      );
+    const ctx: IndexCompilationContext = {
+      dialect: "sqlite",
+      propsColumn,
+      systemColumn,
+    };
+    const predicate = compileIndexPredicate(ctx, index);
+    if (predicate !== undefined) {
+      builder.where(toDrizzleSql(predicate, "sqlite"));
     }
 
     return builder;
@@ -316,15 +302,14 @@ export function buildSqliteEdgeIndexBuilders(
     const [firstKey, ...remainingKeys] = drizzleKeys;
     const builder = base.on(firstKey, ...remainingKeys);
 
-    if (index.where) {
-      const ctx: IndexCompilationContext = {
-        dialect: "sqlite",
-        propsColumn,
-        systemColumn,
-      };
-      builder.where(
-        toDrizzleSql(compileIndexWhere(ctx, index.where), "sqlite"),
-      );
+    const ctx: IndexCompilationContext = {
+      dialect: "sqlite",
+      propsColumn,
+      systemColumn,
+    };
+    const predicate = compileIndexPredicate(ctx, index);
+    if (predicate !== undefined) {
+      builder.where(toDrizzleSql(predicate, "sqlite"));
     }
 
     return builder;

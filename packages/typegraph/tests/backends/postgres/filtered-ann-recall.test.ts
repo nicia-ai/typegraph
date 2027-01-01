@@ -194,6 +194,10 @@ describe("Postgres filtered ANN recall — iterative-scan recovers a full page",
       // technique exact-vector-scan.test.ts uses to make its plan pin meaningful.
       await activePool.query("SET enable_seqscan = off");
       await activePool.query("SET enable_sort = off");
+      // pgvector 1.0 scans iteratively by default. Turn that off, so the
+      // bounded pass below is bounded and only the store's own setting can
+      // recover the page.
+      await activePool.query("SET hnsw.iterative_scan = 'off'");
 
       // Non-vacuity guard — the pre-recovery (pgvector < 0.8 / libSQL) shape.
       // indexType "none" tells the backend NOT to apply the iterative_scan GUC;
