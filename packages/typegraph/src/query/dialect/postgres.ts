@@ -490,7 +490,7 @@ export const postgresDialect: BuiltinDialectAdapter = {
     return immutableInstant(sql`(${column} #>> ${toPostgresPath(pointer)})`);
   },
 
-  indexableDateCanFail: true,
+  fallibleIndexTypes: new Set(["number", "boolean", "date"]),
 
   // ============================================================
   // JSON Array Operations

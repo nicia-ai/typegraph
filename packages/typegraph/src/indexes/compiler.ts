@@ -214,49 +214,54 @@ export function compileNodeIndexFieldKeys(
 }
 
 /**
- * Where a relational index declaration reads a date-typed property: a lookup
- * or ordered key, a covering column (also an index key column), or an operand
- * of its partial-index `where` clause.
+ * One place a relational index declaration reads a property: a lookup or
+ * ordered key, a covering column (also an index key column), or an operand of
+ * its partial-index `where` clause.
  */
-export type DateIndexExpression = Readonly<{
+export type IndexPropertyRead = Readonly<{
   field: JsonPointer;
+  valueType: ValueType | undefined;
   position: "key" | "coveringField" | "where";
 }>;
 
 /**
- * Every place a relational index declaration reads a date-typed property.
+ * Every place a relational index declaration reads a property, with the value
+ * type it is extracted as.
  *
- * The one classifier behind the `dateIndexExpressions` capability, the query
- * compiler's choice of extraction ({@link indexedDatePointers}) and
- * {@link compileIndexPredicate}. It walks exactly the `(pointer, valueType)`
- * pairs the DDL compilation above hands to {@link compileIndexKeyValue}
- * (through {@link pairIndexFieldValueTypes}, so it refuses the same mismatched
- * declarations) and {@link compileIndexWhereOperand}, the two places a
- * `"date"` value type becomes `jsonExtractIndexableDate`. A GIN-family
- * declaration indexes one array or string field and has no partial clause
- * (both enforced at declaration), so it never reaches a date extraction.
+ * The one enumeration behind {@link findDateIndexExpression},
+ * {@link indexedDatePointers} and {@link indexNeedsOwnKind}. It walks exactly
+ * the `(pointer, valueType)` pairs the DDL compilation above hands to
+ * {@link compileIndexKeyValue} (through {@link pairIndexFieldValueTypes}, so it
+ * refuses the same mismatched declarations) and
+ * {@link compileIndexWhereOperand}. A GIN-family declaration indexes one array
+ * or string field and has no partial clause (both enforced at declaration), so
+ * it never reaches a typed extraction.
  */
-function dateIndexExpressions(
+function indexPropertyReads(
   index: RelationalIndexDeclaration,
-): readonly DateIndexExpression[] {
+): readonly IndexPropertyRead[] {
   if (index.method !== undefined) return [];
   const orderedKeys = index.entity === "node" ? (index.keys ?? []) : [];
   return [
     ...orderedKeys.flatMap((key) =>
-      key.type === "field" && key.valueType === "date" ?
-        [{ field: key.pointer, position: "key" as const }]
+      key.type === "field" ?
+        [
+          {
+            field: key.pointer,
+            valueType: key.valueType,
+            position: "key" as const,
+          },
+        ]
       : [],
     ),
-    ...pairIndexFieldValueTypes(index).flatMap(
-      ({ pointer, valueType, position }) =>
-        valueType === "date" ? [{ field: pointer, position }] : [],
+    ...pairIndexFieldValueTypes(index).map(
+      ({ pointer, valueType, position }) => ({
+        field: pointer,
+        valueType,
+        position,
+      }),
     ),
-    ...(index.where === undefined ?
-      []
-    : dateWhereOperands(index.where).map((field) => ({
-        field,
-        position: "where" as const,
-      }))),
+    ...(index.where === undefined ? [] : whereOperandReads(index.where)),
   ];
 }
 
@@ -266,8 +271,54 @@ function dateIndexExpressions(
  */
 export function findDateIndexExpression(
   index: RelationalIndexDeclaration,
-): DateIndexExpression | undefined {
-  return dateIndexExpressions(index)[0];
+): IndexPropertyRead | undefined {
+  return indexPropertyReads(index).find(
+    ({ valueType }) => valueType === "date",
+  );
+}
+
+/**
+ * Whether `index` must be limited to the rows of its own kind: it reads a
+ * property through an extraction that can fail on another kind's rows
+ * (`fallibleIndexTypes`).
+ *
+ * The one decision both sides take: {@link compileIndexPredicate} writes the
+ * kind into the index, and a scan that should use such an index writes its
+ * kind in the statement ({@link declaredIndexNeedsOwnKind}).
+ */
+export function indexNeedsOwnKind(
+  index: RelationalIndexDeclaration,
+  dialect: SqlDialect,
+): boolean {
+  const { fallibleIndexTypes } = getDialect(dialect);
+  return indexPropertyReads(index).some(
+    ({ valueType }) =>
+      valueType !== undefined && fallibleIndexTypes.has(valueType),
+  );
+}
+
+const needsOwnKindByIndexes = {
+  sqlite: new WeakMap<readonly IndexDeclaration[], boolean>(),
+  postgres: new WeakMap<readonly IndexDeclaration[], boolean>(),
+} as const satisfies Record<SqlDialect, unknown>;
+
+/**
+ * Whether any of a graph's declared indexes is limited to its own kind
+ * ({@link indexNeedsOwnKind}). Derived once per `indexes` array, because every
+ * query asks.
+ */
+export function declaredIndexNeedsOwnKind(
+  indexes: readonly IndexDeclaration[] | undefined,
+  dialect: SqlDialect,
+): boolean {
+  if (indexes === undefined) return false;
+  const known = needsOwnKindByIndexes[dialect].get(indexes);
+  if (known !== undefined) return known;
+  const needed = indexes.some(
+    (index) => index.entity !== "vector" && indexNeedsOwnKind(index, dialect),
+  );
+  needsOwnKindByIndexes[dialect].set(indexes, needed);
+  return needed;
 }
 
 const datePointersByIndexes = new WeakMap<
@@ -291,42 +342,48 @@ export function indexedDatePointers(
       indexes.flatMap((index) =>
         index.entity === "vector" ?
           []
-        : dateIndexExpressions(index).map(({ field }) => field),
+        : indexPropertyReads(index).flatMap(({ field, valueType }) =>
+            valueType === "date" ? [field] : [],
+          ),
       ),
     );
   if (known === undefined) datePointersByIndexes.set(indexes, pointers);
   return pointers.size === 0 ? undefined : pointers;
 }
 
-function dateWhereOperands(
+function whereOperandReads(
   expression: IndexWhereExpression,
-): readonly JsonPointer[] {
+): readonly IndexPropertyRead[] {
   switch (expression.__type) {
     case "index_where_and":
     case "index_where_or": {
       return expression.predicates.flatMap((predicate) =>
-        dateWhereOperands(predicate),
+        whereOperandReads(predicate),
       );
     }
     case "index_where_not": {
-      return dateWhereOperands(expression.predicate);
+      return whereOperandReads(expression.predicate);
     }
     case "index_where_null_check": {
-      return dateWhereOperandField(expression.operand);
+      return whereOperandRead(expression.operand);
     }
     case "index_where_comparison": {
-      return dateWhereOperandField(expression.left);
+      return whereOperandRead(expression.left);
     }
   }
 }
 
-function dateWhereOperandField(
+function whereOperandRead(
   operand: IndexWhereOperand,
-): readonly JsonPointer[] {
-  return (
-      operand.__type === "index_operand_prop" && operand.valueType === "date"
-    ) ?
-      [jsonPointer([operand.field])]
+): readonly IndexPropertyRead[] {
+  return operand.__type === "index_operand_prop" ?
+      [
+        {
+          field: jsonPointer([operand.field]),
+          valueType: operand.valueType,
+          position: "where",
+        },
+      ]
     : [];
 }
 
@@ -391,8 +448,10 @@ function isIndexWhereLiteralList(
 
 /**
  * The complete predicate of an index: its declared `where`, and the kind it is
- * declared on when a date expression it evaluates can fail on another kind's
- * rows (`indexableDateCanFail`). `undefined` for an index over every row.
+ * declared on when an expression it evaluates can fail on another kind's rows
+ * ({@link indexNeedsOwnKind}). The kind comes first: the database evaluates the
+ * conditions in order, and stops before the declared `where` reads a row of
+ * another kind. `undefined` for an index over every row.
  */
 export function compileIndexPredicate(
   ctx: IndexCompilationContext,
@@ -400,12 +459,7 @@ export function compileIndexPredicate(
 ): SqlFragment | undefined {
   const declared =
     index.where === undefined ? undefined : compileIndexWhere(ctx, index.where);
-  if (
-    !getDialect(ctx.dialect).indexableDateCanFail ||
-    findDateIndexExpression(index) === undefined
-  ) {
-    return declared;
-  }
+  if (!indexNeedsOwnKind(index, ctx.dialect)) return declared;
   const ownKind = sql`${ctx.systemColumn("kind")} = ${sql.raw(escapeStringLiteral(index.kind))}`;
   return declared === undefined ? ownKind : sql`${ownKind} AND ${declared}`;
 }

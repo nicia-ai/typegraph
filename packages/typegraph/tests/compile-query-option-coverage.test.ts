@@ -54,6 +54,7 @@ function fullyPopulatedOptions(): Required<CompileQueryOptions> {
       "compile-query-option-coverage test",
     ),
     indexedDatePointers: new Set([jsonPointer(["at"])]),
+    spellScannedKind: true,
   };
 }
 

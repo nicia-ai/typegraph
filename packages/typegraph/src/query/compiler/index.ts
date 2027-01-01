@@ -267,6 +267,12 @@ export type CompileQueryOptions = Readonly<{
    * database can use it.
    */
   indexedDatePointers?: ReadonlySet<JsonPointer> | undefined;
+  /**
+   * Whether a scan of one kind writes the kind in its text instead of binding
+   * it, because a declared index is limited to its own kind and the database
+   * cannot match a bound kind to it in a generic plan.
+   */
+  spellScannedKind?: boolean | undefined;
 }>;
 
 /**
@@ -289,6 +295,7 @@ export const COMPILE_QUERY_OPTION_KEYS = [
   "identityRegisteredKinds",
   "recursiveTraversal",
   "indexedDatePointers",
+  "spellScannedKind",
 ] as const;
 
 /**
@@ -478,9 +485,7 @@ function compileQueryInExpressionContext(
     schema,
     annIndexTypes,
     readInstant: options_.readInstant ?? "literal",
-    spellScannedKind:
-      options_.indexedDatePointers !== undefined &&
-      getDialect(dialect).indexableDateCanFail,
+    spellScannedKind: options_.spellScannedKind ?? false,
     callerAlias: (alias) =>
       expressionContext.callerAliases?.get(alias) ?? alias,
     ...(options_.recordedReadBinding === undefined ?
@@ -934,6 +939,9 @@ export function propagateOptions(
     ...(options_.indexedDatePointers === undefined ?
       {}
     : { indexedDatePointers: options_.indexedDatePointers }),
+    ...(options_.spellScannedKind === undefined ?
+      {}
+    : { spellScannedKind: options_.spellScannedKind }),
   };
 }
 

@@ -20,6 +20,8 @@ export type QueryBuilderInternalContext = Readonly<{
   expectedSchemaVersion?: Readonly<{ value: number | undefined }>;
   /** `CompileQueryOptions.indexedDatePointers` of the Store's graph. */
   indexedDatePointers?: ReadonlySet<JsonPointer> | undefined;
+  /** `CompileQueryOptions.spellScannedKind` for the Store's graph. */
+  spellScannedKind?: true | undefined;
 }>;
 
 const contexts = new WeakMap<QueryBuilderConfig, QueryBuilderInternalContext>();
@@ -33,7 +35,8 @@ export function registerQueryBuilderInternalContext(
     context.sealedCoordinate === undefined &&
     context.runtimeKindTokenResolver === undefined &&
     context.expectedSchemaVersion === undefined &&
-    context.indexedDatePointers === undefined
+    context.indexedDatePointers === undefined &&
+    context.spellScannedKind === undefined
   ) {
     return;
   }

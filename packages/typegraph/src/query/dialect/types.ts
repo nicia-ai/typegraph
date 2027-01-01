@@ -989,12 +989,16 @@ type BuiltinDialectMembers = Readonly<{
   ) => SqlFragment;
 
   /**
-   * Whether an index built from {@link jsonExtractIndexableDate} must be
-   * limited to the rows of its own kind. Every kind shares one table, so an
-   * expression that can fail would otherwise be evaluated on another kind's
-   * property of the same name and refuse that kind's writes.
+   * The value types whose extraction fails with a database error on a stored
+   * value of another type. An index that reads one must be limited to the rows
+   * of its own kind: every kind shares one table, so the expression would
+   * otherwise be evaluated on another kind's property of the same name and
+   * refuse that kind's writes.
+   *
+   * SQLite: none, because `json_extract` returns whatever is stored.
+   * PostgreSQL: every type extracted by casting the stored text.
    */
-  indexableDateCanFail: boolean;
+  fallibleIndexTypes: ReadonlySet<ValueType>;
 }>;
 
 /** Bundled dialects must support every operation consumed by the batch compiler. */

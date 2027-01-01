@@ -276,6 +276,7 @@ function createQueryBuilderWithContext<
     ...(options?.indexedDatePointers !== undefined && {
       indexedDatePointers: options.indexedDatePointers,
     }),
+    ...(options?.spellScannedKind === true && { spellScannedKind: true }),
   });
 
   // A sealed coordinate (StoreView pin) seeds the temporal axis; `.temporal()`

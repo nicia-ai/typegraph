@@ -119,6 +119,7 @@ export { registerOntologyTighteningIntegrationTests } from "./ontology-tightenin
 export { registerOntologyTypedSubsumptionIntegrationTests } from "./ontology-typed-subsumption";
 export { registerOptionalTraversalRelevanceIntegrationTests } from "./optional-traversal-relevance";
 export { registerOrderingIntegrationTests } from "./ordering";
+export { registerOwnKindIndexIntegrationTests } from "./own-kind-indexes";
 export { registerOwnerClaimReleaseIntegrationTests } from "./owner-claim-release";
 export { registerPaginationIntegrationTests } from "./pagination";
 export { registerKeysetPaginationPropertyTests } from "./pagination-keyset-property";

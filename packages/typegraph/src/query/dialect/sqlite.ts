@@ -378,7 +378,7 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     return sqliteDialect.jsonExtractDate(column, pointer);
   },
 
-  indexableDateCanFail: false,
+  fallibleIndexTypes: new Set(),
 
   // ============================================================
   // JSON Array Operations

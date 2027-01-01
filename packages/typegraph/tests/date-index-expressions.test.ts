@@ -28,7 +28,12 @@ import {
 import { parseSerializedSchema, serializeSchema } from "../src/schema";
 
 const Event = defineNode("Event", {
-  schema: z.object({ at: z.date(), label: z.string() }),
+  schema: z.object({
+    at: z.date(),
+    label: z.string(),
+    attendees: z.number(),
+    open: z.boolean(),
+  }),
 });
 
 const scheduled = defineEdge("scheduled", {
@@ -59,10 +64,20 @@ describe("dateIndexExpressions outside the store", () => {
     }).toThrow(UnsupportedBackendCapabilityError);
   });
 
-  it("every PostgreSQL DDL path limits a date index to its own kind, and only a date index", () => {
+  it("every PostgreSQL DDL path limits an index over a date, number or boolean to its own kind, and no other", () => {
     const labelIndex = defineNodeIndex(Event, {
       name: "event_label",
       fields: ["label"],
+    });
+    const attendeesIndex = defineNodeIndex(Event, {
+      name: "event_attendees",
+      fields: ["label"],
+      coveringFields: ["attendees"],
+    });
+    const openIndex = defineNodeIndex(Event, {
+      name: "event_open",
+      fields: ["label"],
+      where: (where) => where.open.eq(true),
     });
     const recent = defineNodeIndex(Event, {
       name: "event_recent",
@@ -87,6 +102,14 @@ describe("dateIndexExpressions outside the store", () => {
     );
     expect(generateIndexDDL(labelIndex, "postgres")).not.toContain("WHERE");
     expect(generateIndexDDL(atIndex, "sqlite")).not.toContain("WHERE");
+    expect(generateIndexDDL(attendeesIndex, "postgres")).toMatch(
+      / WHERE "kind" = 'Event';$/,
+    );
+    expect(generateIndexDDL(openIndex, "postgres")).toMatch(
+      / WHERE "kind" = 'Event' AND .*::boolean = TRUE;$/i,
+    );
+    expect(generateIndexDDL(attendeesIndex, "sqlite")).not.toContain("WHERE");
+    expect(generateIndexDDL(openIndex, "sqlite")).not.toContain("'Event'");
     expect(schemaDdl.find((text) => text.includes(`"event_at"`))).toMatch(
       /"kind" = 'Event'/,
     );
