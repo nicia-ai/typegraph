@@ -1328,6 +1328,7 @@ an instant before the delete, the recorded identity assertions and transition lo
 the revision journal keeps the node's kind and ID, and a branch forked earlier keeps its own copy.
 See [Soft Delete vs Hard Delete](/core-concepts#soft-delete-vs-hard-delete) for the table per
 store configuration, and [Deleting is not erasure](/limitations#deleting-is-not-erasure).
+[`store.erase(references)`](#storeerasereferences) also removes the recorded versions and journal entries.
 The operation requires interactive transactions to remove the row and its dependent data together.
 
 ```typescript
@@ -3281,6 +3282,92 @@ locks are not limited to the graph being cleared:
 
 Keep the work after `tx.clear()` short on a database shared by busy graphs,
 or schedule clears when writers on other graphs are quiet.
+
+### Erase
+
+#### `store.erase(references)`
+
+Hard-deletes nodes and removes what this graph's tables still hold about them: every recorded
+version of each node and of every edge it was an endpoint of, and their revision journal entries.
+
+```typescript
+const report = await store.erase([
+  { kind: "Person", id: "p1" },
+  { kind: "Address", id: "a7" },
+]);
+
+report.subjects; // { requested: 2, found: 2, cascadedParts: 0 }
+report.removed.recordedNodes; // rows removed, by relation
+report.notReached; // places in this database that can hold copies
+```
+
+It erases this store's graph and nothing else. Read
+[what an erasure does not reach](#what-an-erasure-does-not-reach) before you rely on it. TypeGraph
+does not decide what a regulation requires.
+
+:::caution[Upgrade every process first]
+An erasure is recorded in the graph's
+[erasure floor](/backend-setup/#base-schema-version-10-the-erasure-floor), which an earlier release
+does not read: it can report too few changes since an older anchor, and merge an erased node back.
+Before the first call, every process that shares the database must run a release that has
+`store.erase()`, and the database must be at base-schema version 10.
+:::
+
+**What you name.** Pass the nodes, not their edges: edges go with either endpoint. A node that was
+deleted or hard-deleted earlier can be named, and only its history is removed then. A reference the
+graph holds nothing about is not an error; it is missing from `subjects.found`. Composition parts
+that the call deletes with a named whole are erased with it and counted in `cascadedParts`. A part
+that was detached or deleted earlier is not found this way: name it yourself.
+
+**What it does.** One transaction holds the graph's write lock, so writers of the graph wait until
+it commits. It applies the same `onDelete` rules as `hardDelete()` and reaches every refusal before
+its first write. At the end it reads every relation again; if a row is left, it throws and rolls
+back, so `remaining` is always `0`. Running the same call again is safe. It does not run operation
+hooks, and it is not available on a transaction's `tx`.
+
+**What it invalidates.** The call raises the graph's erasure floor to its own instant, for the whole
+graph. Recorded anchors from before it still read, but without the erased entities and without an
+error. `changesSince()` answers `unbounded` for them, and `tx.assertUnchangedSince()` and a merge
+from an earlier recorded fork point refuse them. Fork branches again, and take new anchors. A call
+that finds nothing takes no revision and leaves the floor as it is.
+
+**What it costs.** The revision journal has no index by entity, so an erasure reads all of the
+graph's journal entries three times while it holds the lock. With one million entries, erasing a small
+node took about 0.3 seconds on PostgreSQL and 0.4 seconds on SQLite, nearly all of it in those
+reads; a node with 10,000 edges took 1.9 and 0.9 seconds. The time grows with the journal. Name many
+nodes in one call instead of calling once per node.
+
+It refuses, before it writes anything:
+
+| Error | When |
+|-------|------|
+| `ConfigurationError`, `details.code` `"ERASURE_REQUIRES_HISTORY"` | The store was opened without `history: true`. |
+| `ConfigurationError`, `details.code` `"ERASURE_IDENTITY_UNSUPPORTED"` | The graph enables Operational Identity. Its assertions and transition log would keep the ids. |
+| `UnsupportedBackendCapabilityError` | The engine keeps recorded time itself. |
+| `RestrictedDeleteError` | A node with `onDelete: "restrict"` still has edges. Edges between two nodes of the same call count too; delete them first. |
+| `KindNotFoundError` | The graph no longer declares the kind but still holds live rows of the node. Run `store.materializeRemovals()` first. |
+
+##### What an erasure does not reach
+
+`report.notReached` lists the places TypeGraph can see in the same database. It gives counts for the
+whole graph, and does not say whether an erased node is in them:
+
+| `place` | What it is |
+|---------|------------|
+| `"workingCopy"` | A durable PostgreSQL working copy of this graph, by `allocationId`. |
+| `"unattributedWorkingCopies"` | Working copies whose record does not say which graph they came from. |
+| `"storeOperations"` | Stored requests and results of durable operations. |
+| `"provenanceSidecar"` | Stored contributions of earlier merges. |
+| `"unattributedJournalEntries"` | Revision journal entries of deleted edges that have no recorded version, as in a graph that tracked revisions before it kept history. An entry holds the edge's kind and id, no properties, and nothing says which nodes the edge joined. |
+
+An empty list does not mean that no copy exists. These are never listed:
+
+- branches, working copies and replicas in other databases, and working copies recorded in a schema
+  that is not on the connection's `search_path`;
+- exports, archives, backups, logs, and anything the application read or sent elsewhere;
+- property values of other nodes and edges that quote the erased node, such as a name in a note;
+- embedding rows of a field the graph no longer declares: run `store.materializeRemovals()`;
+- the engine's own files: free pages, the write-ahead log, and dead rows until `VACUUM`.
 
 ### Batch Query Execution
 

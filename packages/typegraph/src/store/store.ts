@@ -366,6 +366,7 @@ import {
 import { resolveTemporalReadParams } from "./collections/temporal-read-params";
 import { EdgeOperationPort } from "./edge-operation-port";
 import { schemaHasEmbeddingFields } from "./embedding-sync";
+import { eraseNodes, type ErasureReport } from "./erase";
 import {
   assertEvolutionOptions,
   assertEvolutionPlanBaseline,
@@ -402,7 +403,6 @@ import {
   type MaterializeRemovalsResult,
 } from "./materialize-removals";
 import { ensureFocusedStatusTable } from "./materialize-shared";
-import { eraseNodes, type ErasureReport } from "./erase";
 import {
   assertNativeTransactionLive,
   callerTransactionHandle,
@@ -1217,7 +1217,7 @@ export type StoreCore<
   materializeRemovals: (
     options?: MaterializeRemovalsOptions,
   ) => Promise<MaterializeRemovalsResult>;
-  erase?: (refs: readonly NodeRef[]) => Promise<ErasureReport>;
+  erase?: (references: readonly NodeRef[]) => Promise<ErasureReport>;
   close: () => Promise<void>;
 }> &
   StoreIdentityAccess<G>;
@@ -3752,13 +3752,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *   `{ history: true }`, `ERASURE_IDENTITY_UNSUPPORTED` on a graph with
    *   identity enabled.
    * @throws UnsupportedBackendCapabilityError under engine-native recorded
-   *   time, without interactive transactions, or when the session cannot show
-   *   that it reads past the graph lock.
+   *   time.
    * @throws RestrictedDeleteError when a named node's `onDelete: "restrict"`
    *   refuses its hard delete.
    */
-  async erase(refs: readonly NodeRef[]): Promise<ErasureReport> {
-    return eraseNodes(this, this.#schemaMetadata.schemaVersion, refs);
+  async erase(references: readonly NodeRef[]): Promise<ErasureReport> {
+    return eraseNodes(this, this.#schemaMetadata.schemaVersion, references);
   }
 
   /** Retire allocation coverage and delete at most one bounded batch per call. */

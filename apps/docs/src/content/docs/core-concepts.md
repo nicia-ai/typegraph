@@ -275,10 +275,10 @@ depends on how the store was opened.
 
 `bulkHardDelete()` leaves the same state as calling `hardDelete()` once per ID. On PostgreSQL the
 revision journal is kept by database triggers once it is installed, so it can hold the ID
-for a store that does not track revisions. No operation removes recorded versions of a single node;
-[#922](https://github.com/nicia-ai/typegraph/issues/922) tracks an erasure operation that reaches
-recorded history and every derived copy. See [Limitations](/limitations#deleting-is-not-erasure) for
-what a caller can do today.
+for a store that does not track revisions. On a `history: true` store,
+[`store.erase(references)`](/schemas-stores#storeerasereferences) hard-deletes nodes and also removes their
+recorded versions and journal entries. See [Limitations](/limitations#deleting-is-not-erasure) for
+the copies it does not reach.
 
 ## Edges
 

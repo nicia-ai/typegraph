@@ -354,7 +354,9 @@ async function seedFixture(
     {},
     { id: PREMISE_EDGE_ID },
   );
-  if (graph.identity !== undefined)
+  // The identity-free variant shares this graph's static type.
+  const { identity }: Readonly<{ identity?: unknown }> = graph;
+  if (identity !== undefined)
     await store.identity.assertSame(subjectRef, witnessRef);
   await store.nodes.ErasureSubject.update(SUBJECT_ID as never, {
     note: SECOND_NOTE,
@@ -789,10 +791,9 @@ export function registerErasureAuditIntegrationTests(
       it(`erase()${earlier === undefined ? "" : ` after ${earlier}()`} leaves no row of a history store's graph mentioning the subject`, async () => {
         // A store that tracks revisions without history installs the journal,
         // which then has an entry for every graph's writes.
-        await context.createStore(
-          defineGraph(graphDefinition(nextGraphId())),
-          { revisionTracking: true },
-        );
+        await context.createStore(defineGraph(graphDefinition(nextGraphId())), {
+          revisionTracking: true,
+        });
         const withoutIdentity: GraphDef = defineGraph(
           graphDefinition(nextGraphId()),
         );

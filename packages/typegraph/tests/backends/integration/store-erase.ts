@@ -5,6 +5,8 @@
  * touches all of them; `tests/formal/history-erasure.test.ts` interleaves the
  * call with readers of history.
  */
+import { isDeepStrictEqual } from "node:util";
+
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -42,8 +44,12 @@ import { requireDefined } from "../../../src/utils/presence";
 import { prefixedTableNames } from "../../helpers/traced-connection";
 import { type IntegrationTestContext } from "./test-context";
 
-const Album = defineNode("SeAlbum", { schema: z.object({ title: z.string() }) });
-const Track = defineNode("SeTrack", { schema: z.object({ title: z.string() }) });
+const Album = defineNode("SeAlbum", {
+  schema: z.object({ title: z.string() }),
+});
+const Track = defineNode("SeTrack", {
+  schema: z.object({ title: z.string() }),
+});
 const Person = defineNode("SePerson", {
   schema: z.object({ name: z.string(), email: z.string() }),
 });
@@ -98,7 +104,8 @@ function nextGraphId(): string {
 }
 
 const personId = (id: string) => asNodeId<typeof Person>(id);
-const person = (id: string) => ({ kind: "SePerson", id: personId(id) }) as const;
+const person = (id: string) =>
+  ({ kind: "SePerson", id: personId(id) }) as const;
 
 /** Every row of every relation of the store's graph, as text. */
 async function dumpGraph(
@@ -188,8 +195,13 @@ export function registerStoreEraseIntegrationTests(
       buildGraph(nextGraphId()),
     )) as unknown as EraseStore;
 
+  /** A journal keeps entries for every graph of its database. */
+  const installJournal = () =>
+    context.createStore(buildGraph(nextGraphId()), { revisionTracking: true });
+
   describe("store.erase()", () => {
     it("removes a live node, its edges and their history, and reports it", async () => {
+      await installJournal();
       const store = await createHistory();
       await seedPeople(store);
       const before = requireDefined(await store.recordedNow());
@@ -212,8 +224,9 @@ export function registerStoreEraseIntegrationTests(
         remaining: 0,
         notReached: [],
       });
-      // Two versions of the node. The journal is installed for a whole
-      // database, so its count depends on what else ran there.
+      // Every write of the node and of its two edges left a journal entry.
+      expect(removed.revisionChanges).toBeGreaterThanOrEqual(7);
+      // Two versions of the node, and one of each edge.
       expect({ ...removed, revisionChanges: 0 }).toEqual({
         nodes: 1,
         edges: 2,
@@ -226,19 +239,26 @@ export function registerStoreEraseIntegrationTests(
       expect(JSON.stringify(report)).not.toContain("ann");
 
       const past = store.asOfRecorded(before);
-      expect(await past.nodes.SePerson.getById(personId("ann"))).toBeUndefined();
-      expect(await past.edges.seKnows.getById("ann-bob" as never)).toBeUndefined();
+      expect(
+        await past.nodes.SePerson.getById(personId("ann")),
+      ).toBeUndefined();
+      expect(
+        await past.edges.seKnows.getById("ann-bob" as never),
+      ).toBeUndefined();
       // Everyone else's history is whole.
       expect(await past.nodes.SePerson.getById(personId("bob"))).toMatchObject({
         name: "Bob",
       });
-      expect(await past.edges.seKnows.getById("bob-cid" as never)).toMatchObject({
+      expect(
+        await past.edges.seKnows.getById("bob-cid" as never),
+      ).toMatchObject({
         since: "2002",
       });
       expect(JSON.stringify(await dumpGraph(store))).not.toMatch(/ann/i);
     });
 
     it("erases a node that was hard-deleted earlier, and then finds nothing", async () => {
+      await installJournal();
       const store = await createHistory();
       await seedPeople(store);
       await store.nodes.SePerson.hardDelete(personId("ann"));
@@ -258,6 +278,8 @@ export function registerStoreEraseIntegrationTests(
       });
       // The revision advances although only history was removed.
       expect(await revisionOf(store)).toBe(deleted + 1);
+      // Nor any entry of an edge that was deleted with the node before.
+      expect(report.removed.revisionChanges).toBeGreaterThanOrEqual(7);
       const erased = await dumpGraph(store);
       expect(JSON.stringify(erased)).not.toMatch(/ann/i);
 
@@ -305,7 +327,9 @@ export function registerStoreEraseIntegrationTests(
 
       expect(report.removed).toMatchObject({ edges: 1, recordedEdges: 2 });
       expect(
-        await store.asOfRecorded(before).edges.seKnows.getById("ann-bob" as never),
+        await store
+          .asOfRecorded(before)
+          .edges.seKnows.getById("ann-bob" as never),
       ).toMatchObject({ since: "2003" });
       expect(
         await store.edges.seKnows.getById("ann-bob" as never),
@@ -367,9 +391,9 @@ export function registerStoreEraseIntegrationTests(
         kind: "keys",
         nodes: [{ kind: "SePerson", id: "ann" }],
       });
-      expect(
-        await store.nodes.SePerson.getById(personId("ann")),
-      ).toMatchObject({ name: "Another Ann" });
+      expect(await store.nodes.SePerson.getById(personId("ann"))).toMatchObject(
+        { name: "Another Ann" },
+      );
     });
 
     it("erases the history of a kind the graph no longer declares, and refuses its live rows", async () => {
@@ -383,7 +407,9 @@ export function registerStoreEraseIntegrationTests(
         nodes: { SePerson: { type: Person } },
         edges: {},
       });
-      const store = createStore(narrow, context.getBackend(), { history: true });
+      const store = createStore(narrow, context.getBackend(), {
+        history: true,
+      });
 
       await expect(
         store.erase([{ kind: "SeVault", id: "kept" }]),
@@ -393,6 +419,36 @@ export function registerStoreEraseIntegrationTests(
         subjects: { found: 1 },
         removed: { recordedNodes: 1 },
       });
+    });
+
+    it("counts journal entries of deleted edges that history never recorded", async () => {
+      const graph = buildGraph(nextGraphId());
+      const tracked = (await context.createStore(graph, {
+        revisionTracking: true,
+      })) as unknown as EraseStore;
+      await seedPeople(tracked);
+      // One edge is gone when history starts. The other is deleted after, as it
+      // was, so no version of it is recorded either.
+      await tracked.edges.seKnows.hardDelete("ann-bob" as never);
+      const store = (await context.createHistoryStore(
+        graph,
+      )) as unknown as EraseStore;
+      await store.nodes.SePerson.hardDelete(personId("ann"));
+
+      const report = await store.erase([person("ann")]);
+
+      const { revisionChanges: entries = [], ...others } =
+        await dumpGraph(store);
+      expect(JSON.stringify(others)).not.toMatch(/ann/i);
+      const left = entries.filter((entry) => /ann/i.test(entry));
+      expect(left.length).toBeGreaterThan(0);
+      expect(left.every((entry) => entry.includes("seKnows"))).toBe(true);
+      expect(report.notReached).toEqual([
+        { place: "unattributedJournalEntries", count: left.length },
+      ]);
+      // Known on every later call too, whatever that finds.
+      const next = await store.erase([person("nobody")]);
+      expect(next.notReached).toEqual(report.notReached);
     });
 
     it("counts stored operations and merge provenance it does not reach", async () => {
@@ -448,8 +504,10 @@ export function registerStoreEraseIntegrationTests(
       const failing = createStore(
         graph,
         intercepting(context.getBackend(), (text) => {
-          removedHistory ||= /DELETE FROM "typegraph_recorded_nodes"/.test(text);
-          return /SET "erasure_floor"/.test(text) ? "fail" : "run";
+          removedHistory ||= text.includes(
+            'DELETE FROM "typegraph_recorded_nodes"',
+          );
+          return text.includes('SET "erasure_floor"') ? "fail" : "run";
         }),
         { history: true },
       );
@@ -473,7 +531,9 @@ export function registerStoreEraseIntegrationTests(
       const skipping = createStore(
         graph,
         intercepting(context.getBackend(), (text) =>
-          /DELETE FROM "typegraph_recorded_edges"/.test(text) ? "skip" : "run",
+          text.includes('DELETE FROM "typegraph_recorded_edges"') ? "skip" : (
+            "run"
+          ),
         ),
         { history: true },
       );
@@ -516,7 +576,9 @@ export function registerStoreEraseIntegrationTests(
           connection
             .statements()
             .map(({ text }) => text)
-            .filter((text) => /^\s*(?:WITH[\s\S]*)?\b(?:DELETE|UPDATE)\b(?! OF)/i.test(text)),
+            .filter((text) =>
+              /^\s*(?:WITH[\s\S]*)?\b(?:DELETE|UPDATE)\b(?! OF)/i.test(text),
+            ),
         ).toEqual([]);
         expect(await store.recordedNow()).toBe(before);
         // With the edge's other end named first, the edge is gone by then.
@@ -570,17 +632,17 @@ export function registerStoreEraseIntegrationTests(
         { history: true },
       );
 
-      const erasing = snapshot.erase([person("ann")]);
-      if (store.backend.dialect === "sqlite") {
-        // One writer at a time: the transaction reads what the last one left.
-        expect((await erasing).subjects.found).toBe(1);
-        return;
-      }
-      // Capture's own refusal comes first: it has the same rule.
-      await expect(erasing).rejects.toThrow(
-        "requires read_committed isolation",
+      const outcome = await snapshot
+        .erase([person("ann")])
+        .then((report) => report.subjects.found, String);
+      // SQLite has one writer at a time: the transaction reads what the last
+      // one left. Elsewhere capture, which has the same rule, refuses first.
+      const erases = store.backend.dialect === "sqlite";
+      expect(String(outcome)).toContain(
+        erases ? "1" : "requires read_committed isolation",
       );
-      expect(await dumpGraph(store)).toEqual(before);
+      const after = await dumpGraph(store);
+      expect(isDeepStrictEqual(after, before)).toBe(!erases);
     });
   });
 }

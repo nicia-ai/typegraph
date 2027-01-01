@@ -16,6 +16,7 @@
  *     journal goes last of all: its triggers add entries for the live deletes.
  *  5. The floor is raised to that revision, and every relation is read again.
  */
+import { resolveCatalog } from "../backend/capabilities/catalog";
 import {
   MERGE_PROVENANCE_KIND,
   provenanceGraphId,
@@ -42,7 +43,10 @@ import {
 } from "../query/compiler/schema";
 import { getDialect } from "../query/dialect";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledReadRowsSql, asCompiledWriteRowsSql } from "../query/sql-intent";
+import {
+  asCompiledReadRowsSql,
+  asCompiledWriteRowsSql,
+} from "../query/sql-intent";
 import { chunk } from "../utils/array";
 import { compareCodePoints } from "../utils/compare";
 import { requireDefined } from "../utils/presence";
@@ -62,7 +66,6 @@ import {
   withTransactionPreCommitHook,
 } from "./recorded-capture";
 import {
-  storeBackend,
   storeCaptureEnabled,
   transactionHardDeleteNodes,
 } from "./runtime-port";
@@ -83,22 +86,18 @@ const EDGE_ENDS = [
   { kind: "to_kind", id: "to_id" },
 ] as const;
 
-/** The relations an erasure counts and reads again before it commits. */
-const ERASED_RELATIONS = [
-  "nodes",
-  "edges",
-  "uniques",
-  "fulltext",
-  "recordedNodes",
-  "recordedEdges",
-  "revisionChanges",
-] as const;
-
 /**
  * A relation of the graph that {@link ErasureReport.removed} counts, under the
  * name `inspectGraphStorage()` gives it.
  */
-export type ErasedRelation = (typeof ERASED_RELATIONS)[number];
+export type ErasedRelation =
+  | "nodes"
+  | "edges"
+  | "uniques"
+  | "fulltext"
+  | "recordedNodes"
+  | "recordedEdges"
+  | "revisionChanges";
 
 /**
  * A place in the same database that can hold a copy of the graph's data and
@@ -109,6 +108,9 @@ export type ErasedRelation = (typeof ERASED_RELATIONS)[number];
  *   graph they were made from.
  * - `storeOperations`: stored requests and results of durable operations.
  * - `provenanceSidecar`: stored contributions of earlier merges.
+ * - `unattributedJournalEntries`: revision journal entries of deleted edges
+ *   that have no recorded version, as of a time without history. An
+ *   entry holds the edge's kind and id, and nothing says which nodes it joined.
  *
  * The counts are of the whole graph. They do not say that an erased node is in
  * any of them.
@@ -116,7 +118,11 @@ export type ErasedRelation = (typeof ERASED_RELATIONS)[number];
 export type ErasureNotReached =
   | Readonly<{ place: "workingCopy"; allocationId: string }>
   | Readonly<{
-      place: "unattributedWorkingCopies" | "storeOperations" | "provenanceSidecar";
+      place:
+        | "unattributedWorkingCopies"
+        | "storeOperations"
+        | "provenanceSidecar"
+        | "unattributedJournalEntries";
       count: number;
     }>;
 
@@ -158,10 +164,10 @@ const NOTHING_REMOVED: Readonly<Record<ErasedRelation, number>> = {
   revisionChanges: 0,
 };
 
-/** The distinct nodes of `refs` by kind, kinds and ids in code-point order. */
-function groupByKind(refs: readonly NodeKey[]): readonly NodeGroup[] {
+/** The distinct nodes of `references` by kind, kinds and ids in code-point order. */
+function groupByKind(references: readonly NodeKey[]): readonly NodeGroup[] {
   const idsByKind = new Map<string, Set<string>>();
-  for (const { kind, id } of refs) {
+  for (const { kind, id } of references) {
     const ids = idsByKind.get(kind) ?? new Set<string>();
     ids.add(id);
     idsByKind.set(kind, ids);
@@ -175,10 +181,21 @@ function groupByKind(refs: readonly NodeKey[]): readonly NodeGroup[] {
 }
 
 /** {@link groupByKind} in groups one statement can name. */
-function statementGroups(refs: readonly NodeKey[]): readonly NodeGroup[] {
-  return groupByKind(refs).flatMap(({ kind, ids }) =>
+function statementGroups(references: readonly NodeKey[]): readonly NodeGroup[] {
+  return groupByKind(references).flatMap(({ kind, ids }) =>
     chunk(ids, ERASE_NODE_CHUNK).map((chunkIds) => ({ kind, ids: chunkIds })),
   );
+}
+
+/** The sum of what `countGroup` counts for each group of `references`. */
+async function sumOver(
+  references: readonly NodeKey[],
+  countGroup: (group: NodeGroup) => Promise<number>,
+): Promise<number> {
+  let total = 0;
+  for (const group of statementGroups(references))
+    total += await countGroup(group);
+  return total;
 }
 
 /** The statements of one erasure, over one graph's tables. */
@@ -188,8 +205,9 @@ function createErasureStatements(
   graphId: string,
 ) {
   const dialect = getDialect(target.dialect);
-  const table = (name: string): SqlFragment => sql.identifier(name);
-  const journal = table(resolveRevisionChangesTableName(schema.tables));
+  const journal = sql.identifier(
+    resolveRevisionChangesTableName(schema.tables),
+  );
   const isAmong = (
     kindColumn: string,
     idColumn: string,
@@ -208,11 +226,11 @@ function createErasureStatements(
     });
   // The journal has no index on its keys, so one statement reads it for all.
   const isEntry = (
-    refs: readonly NodeKey[],
+    references: readonly NodeKey[],
     edgeIds: ReadonlySet<string>,
   ): SqlFragment => {
     const entries = [
-      ...groupByKind(refs).map(
+      ...groupByKind(references).map(
         ({ kind, ids }) =>
           sql`(entity = ${REVISION_JOURNAL_ENTITY.node} AND kind = ${kind} AND ${isPacked(ids)})`,
       ),
@@ -263,35 +281,27 @@ function createErasureStatements(
     return rows.map((row) => row.id);
   }
 
-  async function sumOver(
-    refs: readonly NodeKey[],
-    countGroup: (group: NodeGroup) => Promise<number>,
-  ): Promise<number> {
-    let total = 0;
-    for (const group of statementGroups(refs)) total += await countGroup(group);
-    return total;
-  }
-
   return {
     /**
-     * The nodes of `refs` that the graph holds anything about. The journal has
+     * The nodes of `references` that the graph holds anything about. The journal has
      * no index on its keys, so it is read only for nodes found nowhere else.
      */
-    async findHeld(refs: readonly NodeKey[]): Promise<readonly NodeKey[]> {
+    async findHeld(
+      references: readonly NodeKey[],
+    ): Promise<readonly NodeKey[]> {
       const held = new Set<string>();
       const sources = [
         [schema.nodesTable, "id", isNode],
         [schema.recordedNodesTable, "id", isNode],
-        ...[schema.edgesTable, schema.recordedEdgesTable].flatMap(
-          (relation) =>
-            EDGE_ENDS.map(
-              ({ kind, id }) =>
-                [
-                  relation,
-                  id,
-                  (group: NodeGroup) => isAmong(kind, id, group),
-                ] as const,
-            ),
+        ...[schema.edgesTable, schema.recordedEdgesTable].flatMap((relation) =>
+          EDGE_ENDS.map(
+            ({ kind, id }) =>
+              [
+                relation,
+                id,
+                (group: NodeGroup) => isAmong(kind, id, group),
+              ] as const,
+          ),
         ),
         [
           journal,
@@ -301,27 +311,31 @@ function createErasureStatements(
         ],
       ] as const;
       for (const [relation, column, where] of sources) {
-        const missing = refs.filter((ref) => !held.has(nodeRefKey(ref)));
+        const missing = references.filter((ref) => !held.has(nodeRefKey(ref)));
         for (const group of statementGroups(missing)) {
           for (const id of await ids(relation, column, where(group)))
             held.add(nodeRefKey({ kind: group.kind, id }));
         }
       }
-      return refs.filter((ref) => held.has(nodeRefKey(ref)));
+      return references.filter((ref) => held.has(nodeRefKey(ref)));
     },
 
-    async liveNodes(refs: readonly NodeKey[]): Promise<readonly NodeKey[]> {
+    async liveNodes(
+      references: readonly NodeKey[],
+    ): Promise<readonly NodeKey[]> {
       const live: NodeKey[] = [];
-      for (const group of statementGroups(refs)) {
+      for (const group of statementGroups(references)) {
         for (const id of await ids(schema.nodesTable, "id", isNode(group)))
           live.push({ kind: group.kind, id });
       }
       return live;
     },
 
-    async liveEdgeIds(refs: readonly NodeKey[]): Promise<ReadonlySet<string>> {
+    async liveEdgeIds(
+      references: readonly NodeKey[],
+    ): Promise<ReadonlySet<string>> {
       const edgeIds = new Set<string>();
-      for (const group of statementGroups(refs)) {
+      for (const group of statementGroups(references)) {
         for (const atEnd of atEnds(group)) {
           for (const id of await ids(schema.edgesTable, "id", atEnd))
             edgeIds.add(id);
@@ -330,31 +344,32 @@ function createErasureStatements(
       return edgeIds;
     },
 
-    /** Rows the current-state relations hold about `refs`. */
+    /** Rows the current-state relations hold about `references`. */
     async countLive(
-      refs: readonly NodeKey[],
+      references: readonly NodeKey[],
     ): Promise<
       Pick<
         Record<ErasedRelation, number>,
         "nodes" | "edges" | "uniques" | "fulltext"
       >
     > {
-      const edgeIds = await this.liveEdgeIds(refs);
+      const nodes = await this.liveNodes(references);
+      const edgeIds = await this.liveEdgeIds(references);
       return {
-        nodes: (await this.liveNodes(refs)).length,
+        nodes: nodes.length,
         edges: edgeIds.size,
-        uniques: await sumOver(refs, (group) =>
+        uniques: await sumOver(references, (group) =>
           count(
-            table(schema.tables.uniques),
+            sql.identifier(schema.tables.uniques),
             isAmong("concrete_kind", "node_id", group),
           ),
         ),
         // Present exactly when a hard delete writes to it.
         fulltext:
           target.capabilities.fulltext?.supported === true ?
-            await sumOver(refs, (group) =>
+            await sumOver(references, (group) =>
               count(
-                table(schema.tables.fulltext),
+                sql.identifier(schema.tables.fulltext),
                 isAmong("node_kind", "node_id", group),
               ),
             )
@@ -362,9 +377,9 @@ function createErasureStatements(
       };
     },
 
-    /** Removes the recorded rows and journal entries of `refs`. */
+    /** Removes the recorded rows and journal entries of `references`. */
     async removeHistory(
-      refs: readonly NodeKey[],
+      references: readonly NodeKey[],
       removedEdgeIds: ReadonlySet<string>,
     ): Promise<
       Readonly<{
@@ -375,13 +390,13 @@ function createErasureStatements(
         >;
       }>
     > {
-      const groups = statementGroups(refs);
+      const groups = statementGroups(references);
       const edgeIds = new Set(removedEdgeIds);
       let recordedNodes = 0;
       let recordedEdges = 0;
       for (const group of groups) {
-        recordedNodes += (await remove(schema.recordedNodesTable, isNode(group)))
-          .length;
+        const versions = await remove(schema.recordedNodesTable, isNode(group));
+        recordedNodes += versions.length;
         // By endpoint: an edge id used again keeps its versions between others.
         for (const atEnd of atEnds(group)) {
           const edges = await remove(schema.recordedEdgesTable, atEnd);
@@ -389,7 +404,7 @@ function createErasureStatements(
           for (const id of edges) edgeIds.add(id);
         }
       }
-      const entries = await remove(journal, isEntry(refs, edgeIds));
+      const entries = await remove(journal, isEntry(references, edgeIds));
       return {
         edgeIds,
         removed: {
@@ -401,16 +416,16 @@ function createErasureStatements(
     },
 
     async countHistory(
-      refs: readonly NodeKey[],
+      references: readonly NodeKey[],
       edgeIds: ReadonlySet<string>,
     ): Promise<number> {
-      const rows = await sumOver(refs, async (group) => {
+      const rows = await sumOver(references, async (group) => {
         let held = await count(schema.recordedNodesTable, isNode(group));
         for (const atEnd of atEnds(group))
           held += await count(schema.recordedEdgesTable, atEnd);
         return held;
       });
-      return rows + (await count(journal, isEntry(refs, edgeIds)));
+      return rows + (await count(journal, isEntry(references, edgeIds)));
     },
 
     /**
@@ -433,8 +448,17 @@ function createErasureStatements(
       );
     },
 
+    /** See {@link ErasureNotReached}, `unattributedJournalEntries`. */
+    countUnattributedEntries: () => {
+      const hasNoRow = (relation: SqlFragment): SqlFragment =>
+        sql`NOT EXISTS (SELECT 1 FROM ${relation} AS known WHERE known.graph_id = ${graphId} AND known.id = ${journal}.id)`;
+      return count(
+        journal,
+        sql`entity = ${REVISION_JOURNAL_ENTITY.edge} AND ${hasNoRow(schema.recordedEdgesTable)} AND ${hasNoRow(schema.edgesTable)}`,
+      );
+    },
     countStoreOperations: () =>
-      count(table(storeOperationsTableName(schema)), sql`TRUE`),
+      count(sql.identifier(storeOperationsTableName(schema)), sql`TRUE`),
     countProvenance: () =>
       count(
         schema.nodesTable,
@@ -442,6 +466,14 @@ function createErasureStatements(
         provenanceGraphId(graphId),
       ),
   };
+}
+
+/** `place` with its count, when there is something in it. */
+function counted(
+  place: Exclude<ErasureNotReached["place"], "workingCopy">,
+  count: number,
+): readonly ErasureNotReached[] {
+  return count === 0 ? [] : [{ place, count }];
 }
 
 type LedgerRow = Readonly<{ allocation_id: string; origin: unknown }>;
@@ -452,7 +484,8 @@ async function readWorkingCopies(
   graphId: string,
 ): Promise<readonly ErasureNotReached[]> {
   const [ledger] =
-    (await target.catalog?.tablesExist([WORKING_COPY_LEDGER_TABLE])) ?? [];
+    (await resolveCatalog(target)?.tablesExist([WORKING_COPY_LEDGER_TABLE])) ??
+    [];
   if (ledger?.exists !== true) return [];
   const rows = await target.execute<LedgerRow>(
     asCompiledReadRowsSql(
@@ -471,13 +504,14 @@ async function readWorkingCopies(
         place: "workingCopy" as const,
         allocationId: row.allocation_id,
       })),
-    ...(unattributed === 0 ?
-      []
-    : [{ place: "unattributedWorkingCopies" as const, count: unattributed }]),
+    ...counted("unattributedWorkingCopies", unattributed),
   ];
 }
 
-/** Refuses a store that cannot erase, before any statement. */
+/**
+ * Refuses a store that cannot erase, before any statement. A store that
+ * records history has interactive transactions: its construction requires them.
+ */
 function assertErasable<G extends GraphDef>(store: Store<G>): void {
   const { graphId } = store;
   if (store.recordedTimeOwnership === "engine-native") {
@@ -504,15 +538,6 @@ function assertErasable<G extends GraphDef>(store: Store<G>): void {
       { code: "ERASURE_IDENTITY_UNSUPPORTED", graphId },
     );
   }
-  const { execution } = storeBackend(store).capabilities;
-  if (!execution.interactiveTransactions) {
-    throw new UnsupportedBackendCapabilityError(
-      ERASE_OPERATION,
-      "execution.interactiveTransactions",
-      { graphId },
-      "Use a backend with transaction support.",
-    );
-  }
 }
 
 /** What the transaction's callback leaves for the work after the flush. */
@@ -533,11 +558,11 @@ type PendingErasure = Readonly<{
 export async function eraseNodes<G extends GraphDef>(
   store: Store<G>,
   schemaVersion: number | undefined,
-  refs: readonly NodeRef[],
+  references: readonly NodeRef[],
 ): Promise<ErasureReport> {
   assertErasable(store);
   const { graphId, revisionSchema: schema } = store;
-  const subjects = groupByKind(refs).flatMap(({ kind, ids }) =>
+  const subjects = groupByKind(references).flatMap(({ kind, ids }) =>
     ids.map((id) => ({ kind, id })),
   );
   let pending: PendingErasure | undefined;
@@ -585,7 +610,13 @@ export async function eraseNodes<G extends GraphDef>(
         },
         removed: { ...live, ...history.removed },
         remaining: 0,
-        notReached,
+        notReached: [
+          ...notReached,
+          ...counted(
+            "unattributedJournalEntries",
+            await statements.countUnattributedEntries(),
+          ),
+        ],
       };
     },
   );
@@ -611,16 +642,10 @@ export async function eraseNodes<G extends GraphDef>(
     const statements = createErasureStatements(backend, schema, graphId);
     await statements.assertFloorColumn();
     const held = await statements.findHeld(subjects);
-    const storeOperations = await statements.countStoreOperations();
-    const provenance = await statements.countProvenance();
     const notReached: readonly ErasureNotReached[] = [
       ...(await readWorkingCopies(backend, graphId)),
-      ...(storeOperations === 0 ?
-        []
-      : [{ place: "storeOperations" as const, count: storeOperations }]),
-      ...(provenance === 0 ?
-        []
-      : [{ place: "provenanceSidecar" as const, count: provenance }]),
+      ...counted("storeOperations", await statements.countStoreOperations()),
+      ...counted("provenanceSidecar", await statements.countProvenance()),
     ];
     if (held.length === 0) {
       report = {
@@ -633,7 +658,13 @@ export async function eraseNodes<G extends GraphDef>(
         },
         removed: NOTHING_REMOVED,
         remaining: 0,
-        notReached,
+        notReached: [
+          ...notReached,
+          ...counted(
+            "unattributedJournalEntries",
+            await statements.countUnattributedEntries(),
+          ),
+        ],
       };
       return;
     }

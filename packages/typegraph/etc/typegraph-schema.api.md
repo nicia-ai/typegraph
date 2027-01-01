@@ -2344,6 +2344,32 @@ type EntityKey = Readonly<{
 type EqualityOperand<T> = T | FieldRef<T> | ParameterRef;
 
 // @public
+type ErasedRelation = "nodes" | "edges" | "uniques" | "fulltext" | "recordedNodes" | "recordedEdges" | "revisionChanges";
+
+// @public
+type ErasureNotReached = Readonly<{
+    place: "workingCopy";
+    allocationId: string;
+}> | Readonly<{
+    place: "unattributedWorkingCopies" | "storeOperations" | "provenanceSidecar";
+    count: number;
+}>;
+
+// @public
+type ErasureReport = Readonly<{
+    graphId: string;
+    floor: RecordedInstant | undefined;
+    subjects: Readonly<{
+        requested: number;
+        found: number;
+        cascadedParts: number;
+    }>;
+    removed: Readonly<Record<ErasedRelation, number>>;
+    remaining: 0;
+    notReached: readonly ErasureNotReached[];
+}>;
+
+// @public
 type ErrorCategory = "user" | "constraint" | "system";
 
 // @public
@@ -6627,7 +6653,7 @@ type ResolvedSqlTableNames = Readonly<{
 }>;
 
 // @public
-type ResolvedStoreCore<G extends GraphDef> = StoreCore<G, ResolvedGraphAlgorithms<G>> & AddedStoreReads<G> & Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants">> & Readonly<{
+type ResolvedStoreCore<G extends GraphDef> = StoreCore<G, ResolvedGraphAlgorithms<G>> & AddedStoreReads<G> & Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants" | "erase">> & Readonly<{
     rotateAllocationOwner: (expectedOwner: GraphAllocationOwner) => Promise<GraphAllocationOwner>;
 }>;
 
@@ -7323,6 +7349,7 @@ type StoreCore<G extends GraphDef, Algorithms extends GraphAlgorithms<G> = Graph
     probeContributions: () => Promise<ContributionProbeResult>;
     rebuildContribution: (scope: ContributionRebuildScope, options?: RebuildContributionOptions) => Promise<ContributionRebuildResult>;
     materializeRemovals: (options?: MaterializeRemovalsOptions) => Promise<MaterializeRemovalsResult>;
+    erase?: (references: readonly NodeRef[]) => Promise<ErasureReport>;
     close: () => Promise<void>;
 }> & StoreIdentityAccess<G>;
 

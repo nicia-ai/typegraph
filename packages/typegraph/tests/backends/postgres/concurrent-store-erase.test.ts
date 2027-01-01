@@ -58,11 +58,15 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
     beforeAll(async () => {
       const opened = new Pool({ connectionString: TEST_DATABASE_URL, max: 6 });
-      await runServerSuiteSetup("concurrent-store-erase", [opened], async () => {
-        await opened.query(generatePostgresMigrationSQL());
-        backend = createPostgresBackend(drizzle(opened));
-        pool = opened;
-      });
+      await runServerSuiteSetup(
+        "concurrent-store-erase",
+        [opened],
+        async () => {
+          await opened.query(generatePostgresMigrationSQL());
+          backend = createPostgresBackend(drizzle(opened));
+          pool = opened;
+        },
+      );
     });
     afterAll(() => pool.end());
 
@@ -147,8 +151,7 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       async (kind) => {
         const worked = createGate();
         const commit = createGate();
-        const writer =
-          kind === "history" ? store : createStore(graph, backend);
+        const writer = kind === "history" ? store : createStore(graph, backend);
         const writing = writer.transaction(async (tx) => {
           await tx.nodes.Person.update(SUBJECT.id, { name: "second" });
           await tx.edges.knows.create(SUBJECT, OTHER, { note: "new" });
@@ -184,7 +187,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       commit.open();
       await writing;
 
-      expect((await erasing).subjects.found).toBe(1);
+      const report = await erasing;
+      expect(report.subjects.found).toBe(1);
       expect(await store.nodes.Person.getById(late.id)).toBeUndefined();
     });
 

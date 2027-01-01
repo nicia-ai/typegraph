@@ -1119,7 +1119,11 @@ async function inspectSidecarContents(
   }
 
   let rowCount = 0;
-  for await (const row of readRowsOfKind(port, graphId, MERGE_PROVENANCE_KIND)) {
+  for await (const row of readRowsOfKind(
+    port,
+    graphId,
+    MERGE_PROVENANCE_KIND,
+  )) {
     if (!(await isOwnedProvenanceRow(row, targetGraphId))) {
       return "unrecognized-provenance";
     }

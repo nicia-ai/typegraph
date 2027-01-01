@@ -2,8 +2,8 @@
  * An erasure of recorded history as test SQL, for what `store.erase()` does not
  * do and its consumers must still honour: a graph without recorded relations,
  * whose journal it erases, a commit that also keeps a row of another subject at
- * the erasing revision, and a control that raises no floor. It follows `EraseLock`, `EraseFind` and
- * `EraseCommit` of `specs/HistoryErasure.tla`.
+ * the erasing revision, and a control that raises no floor. It follows
+ * `EraseLock`, `EraseFind` and `EraseCommit` of `specs/HistoryErasure.tla`.
  */
 import type { GraphBackend } from "../src";
 import { RECORDED_ERASURE_FLOOR_COLUMN } from "../src/backend/recorded-storage";

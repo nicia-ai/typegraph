@@ -9293,7 +9293,8 @@ async function hardDeleteNodeGroups<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   groups: readonly NodeHardDeleteGroup[],
   entry: OperationEntry,
-  beforeWrites: ((nodes: readonly NodeDeleteReference[]) => Promise<void>) | undefined,
+  beforeWrites:
+    ((nodes: readonly NodeDeleteReference[]) => Promise<void>) | undefined,
 ): Promise<void> {
   const backend = operationEntryBackend(entry);
   // Gate outside the frame, as single hardDelete gates each id: a batch that

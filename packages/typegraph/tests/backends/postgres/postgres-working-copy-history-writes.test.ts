@@ -218,6 +218,36 @@ describe.runIf(process.env["POSTGRES_URL"])(
           );
         }, 60_000);
 
+        it("keeps what its source erases, and the erasure reports the copy", async () => {
+          await withHistorySource(
+            revisionTracking,
+            async ({ source, manager }) => {
+              const allocationId = `history-erase-${revisionTracking}`;
+              const { branch } = unwrap(
+                await branchDurable(source, manager.durable, {
+                  id: asBranchId(allocationId),
+                  allocationId,
+                }),
+              );
+              try {
+                const report = await source.erase(
+                  await source.nodes.Person.find(),
+                );
+
+                expect(report.removed.nodes).toBe(1);
+                expect(report.notReached).toContainEqual({
+                  place: "workingCopy",
+                  allocationId,
+                });
+                expect(await names(source)).toEqual([]);
+                expect(await names(branch.store)).toEqual(["Source"]);
+              } finally {
+                await branch.close();
+              }
+            },
+          );
+        }, 60_000);
+
         it("accepts and records writes from a history-enabled store over a makeBackend backend", async () => {
           await withHistorySource(
             revisionTracking,
