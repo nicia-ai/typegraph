@@ -32,6 +32,7 @@ import type {
   CompiledRowsSql,
   CompiledTemporaryStatementSql,
 } from "../../../src/query/sql-intent";
+import type { DegreeOptions } from "../../../src/store-entry";
 import { compareCodePoints } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
 import { TEMPORAL_ANCHORS } from "../../test-utils";
@@ -74,6 +75,66 @@ const nodeKindInitializationKinds = Object.keys(
 ).toSorted();
 const nodeKindInitializationKindSet = new Set(nodeKindInitializationKinds);
 type NodeKindInitializationStore = Store<typeof nodeKindInitializationGraph>;
+
+const IdentityPerson = defineNode("IdentityPerson", {
+  schema: z.object({ name: z.string() }),
+});
+const IdentityCompany = defineNode("IdentityCompany", {
+  schema: z.object({ name: z.string() }),
+});
+const linked = defineEdge("linked", {
+  schema: z.object({ weight: z.number() }),
+});
+const endpointIdentityGraph = defineGraph({
+  id: "algorithm_endpoint_identity",
+  nodes: {
+    IdentityPerson: { type: IdentityPerson },
+    IdentityCompany: { type: IdentityCompany },
+  },
+  edges: {
+    linked: {
+      type: linked,
+      from: [IdentityPerson, IdentityCompany],
+      to: [IdentityPerson, IdentityCompany],
+    },
+  },
+});
+const person1 = { kind: "IdentityPerson", id: "1" } as const;
+const company1 = { kind: "IdentityCompany", id: "1" } as const;
+const company9 = { kind: "IdentityCompany", id: "9" } as const;
+const LINKED = { edges: ["linked"] } as const;
+const LINKED_WEIGHT = { ...LINKED, weightProperty: "weight" } as const;
+
+/** Person 1 -> Company 1 -> Company 9: two nodes that share the id "1". */
+async function seedEndpointIdentityGraph(
+  store: Store<typeof endpointIdentityGraph>,
+): Promise<void> {
+  await store.nodes.IdentityPerson.create({ name: "P1" }, { id: "1" });
+  await store.nodes.IdentityCompany.create({ name: "C1" }, { id: "1" });
+  await store.nodes.IdentityCompany.create({ name: "C9" }, { id: "9" });
+  await store.edges.linked.create(person1, company1, { weight: 2 });
+  await store.edges.linked.create(company1, company9, { weight: 3 });
+}
+
+type DegreeReader = Readonly<{
+  degree: Store<typeof endpointIdentityGraph>["algorithms"]["degree"];
+}>;
+
+/** Outgoing, incoming and undirected degree of one node. */
+async function countDegrees(
+  algorithms: DegreeReader,
+  node: Parameters<DegreeReader["degree"]>[0],
+  options: Pick<
+    DegreeOptions<typeof endpointIdentityGraph>,
+    "temporalMode" | "asOf"
+  > = {},
+): Promise<readonly number[]> {
+  return [
+    await algorithms.degree(node, { ...options, direction: "out" }),
+    await algorithms.degree(node, { ...options, direction: "in" }),
+    await algorithms.degree(node, options),
+  ];
+}
 
 /**
  * Edge property names that are ordinary object keys but carry characters
@@ -2561,6 +2622,180 @@ export function registerAlgorithmIntegrationTests(
       });
     });
 
+    for (const execution of ["working table", "inline"] as const) {
+      describe(`endpoints sharing an ID (${execution})`, () => {
+        let algorithms: Store<typeof endpointIdentityGraph>["algorithms"];
+
+        beforeEach(async () => {
+          const store = await context.createStore(endpointIdentityGraph);
+          await seedEndpointIdentityGraph(store);
+          algorithms =
+            execution === "working table" ?
+              store.algorithms
+            : createStore(
+                endpointIdentityGraph,
+                projectBackendWithout(context.getBackend(), [
+                  "executeTemporaryStatement",
+                ]),
+              ).algorithms;
+        });
+
+        it("shortestPath follows the edge between same-ID nodes", async () => {
+          await expect(
+            algorithms.shortestPath(person1, company1, LINKED),
+          ).resolves.toEqual({ nodes: [person1, company1], depth: 1 });
+          await expect(
+            algorithms.shortestPath(person1, company9, LINKED),
+          ).resolves.toEqual({
+            nodes: [person1, company1, company9],
+            depth: 2,
+          });
+          await expect(
+            algorithms.shortestPath(company1, person1, LINKED),
+          ).resolves.toBeUndefined();
+          await expect(
+            algorithms.shortestPath(person1, person1, LINKED),
+          ).resolves.toEqual({ nodes: [person1], depth: 0 });
+        });
+
+        it("shortestPath lets a bare ID stand for every kind", async () => {
+          // Both nodes are seeds on both sides; the smaller identity wins.
+          await expect(
+            algorithms.shortestPath("1", { id: "1" }, LINKED),
+          ).resolves.toEqual({ nodes: [company1], depth: 0 });
+          // The typed side decides which shared node the path holds.
+          await expect(
+            algorithms.shortestPath(person1, "1", LINKED),
+          ).resolves.toEqual({ nodes: [person1], depth: 0 });
+          await expect(
+            algorithms.shortestPath("1", "9", LINKED),
+          ).resolves.toEqual({ nodes: [company1, company9], depth: 1 });
+        });
+
+        it("weightedShortestPath weighs the edge between same-ID nodes", async () => {
+          await expect(
+            algorithms.weightedShortestPath(person1, company1, LINKED_WEIGHT),
+          ).resolves.toEqual({
+            nodes: [person1, company1],
+            depth: 1,
+            totalWeight: 2,
+          });
+          await expect(
+            algorithms.weightedShortestPath(person1, company9, LINKED_WEIGHT),
+          ).resolves.toEqual({
+            nodes: [person1, company1, company9],
+            depth: 2,
+            totalWeight: 5,
+          });
+          await expect(
+            algorithms.weightedShortestPath(company1, person1, LINKED_WEIGHT),
+          ).resolves.toBeUndefined();
+        });
+
+        it("weightedShortestPath lets a bare ID stand for every kind", async () => {
+          await expect(
+            algorithms.weightedShortestPath("1", "1", LINKED_WEIGHT),
+          ).resolves.toEqual({ nodes: [company1], depth: 0, totalWeight: 0 });
+          await expect(
+            algorithms.weightedShortestPath("1", person1, LINKED_WEIGHT),
+          ).resolves.toEqual({ nodes: [person1], depth: 0, totalWeight: 0 });
+          await expect(
+            algorithms.weightedShortestPath("1", "9", LINKED_WEIGHT),
+          ).resolves.toEqual({
+            nodes: [company1, company9],
+            depth: 1,
+            totalWeight: 3,
+          });
+        });
+
+        it("reachable and neighbors exclude the source node, not its ID", async () => {
+          await expect(algorithms.reachable(person1, LINKED)).resolves.toEqual([
+            { ...person1, depth: 0 },
+            { ...company1, depth: 1 },
+            { ...company9, depth: 2 },
+          ]);
+          await expect(
+            algorithms.reachable(person1, { ...LINKED, excludeSource: true }),
+          ).resolves.toEqual([
+            { ...company1, depth: 1 },
+            { ...company9, depth: 2 },
+          ]);
+          await expect(algorithms.neighbors(person1, LINKED)).resolves.toEqual([
+            { ...company1, depth: 1 },
+          ]);
+          await expect(algorithms.reachable("1", LINKED)).resolves.toEqual([
+            { ...company1, depth: 0 },
+            { ...person1, depth: 0 },
+            { ...company9, depth: 1 },
+          ]);
+          await expect(algorithms.neighbors("1", LINKED)).resolves.toEqual([
+            { ...company9, depth: 1 },
+          ]);
+        });
+
+        it("canReach tells same-ID nodes apart", async () => {
+          await expect(
+            algorithms.canReach(person1, company1, LINKED),
+          ).resolves.toBe(true);
+          await expect(
+            algorithms.canReach(company1, person1, LINKED),
+          ).resolves.toBe(false);
+          await expect(algorithms.canReach("1", "1", LINKED)).resolves.toBe(
+            true,
+          );
+        });
+
+        it("degree counts one node for a typed reference and every kind for a bare ID", async () => {
+          await expect(countDegrees(algorithms, person1)).resolves.toEqual([
+            1, 0, 1,
+          ]);
+          await expect(countDegrees(algorithms, company1)).resolves.toEqual([
+            1, 1, 2,
+          ]);
+          // Person 1 -> Company 1 has both ends at the ID and counts once.
+          await expect(countDegrees(algorithms, "1")).resolves.toEqual([
+            2, 1, 2,
+          ]);
+        });
+
+        it("refuses an endpoint of an unregistered kind", async () => {
+          const unknown = { kind: "Persn", id: "1" };
+          const reads = [
+            () => algorithms.shortestPath(unknown, company1, LINKED),
+            () => algorithms.shortestPath(company1, unknown, LINKED),
+            () =>
+              algorithms.weightedShortestPath(unknown, unknown, LINKED_WEIGHT),
+            () => algorithms.reachable(unknown, LINKED),
+            () => algorithms.canReach(unknown, company1, LINKED),
+            () => algorithms.neighbors(unknown, LINKED),
+            () => algorithms.degree(unknown),
+          ];
+          for (const read of reads) {
+            await expect(read()).rejects.toThrow(KindNotFoundError);
+          }
+        });
+      });
+    }
+
+    it("counts the degree of same-ID nodes once per edge at a recorded instant", async () => {
+      const store = await context.createHistoryStore(endpointIdentityGraph);
+      await seedEndpointIdentityGraph(store);
+      // Each update records another version of a node holding the ID.
+      await store.nodes.IdentityPerson.update("1" as never, { name: "P1b" });
+      await store.nodes.IdentityCompany.update("1" as never, { name: "C1b" });
+      const pin = requireDefined(await store.recordedNow());
+      const recorded = store.asOfRecorded(pin);
+
+      await expect(recorded.degree("1")).resolves.toBe(2);
+      await expect(recorded.degree("1", { direction: "out" })).resolves.toBe(2);
+      await expect(recorded.degree("1", { direction: "in" })).resolves.toBe(1);
+      await expect(recorded.degree(person1)).resolves.toBe(1);
+      await expect(recorded.degree(company1)).resolves.toBe(2);
+      await expect(
+        recorded.shortestPath(person1, company1, LINKED),
+      ).resolves.toEqual({ nodes: [person1, company1], depth: 1 });
+    });
+
     describe("temporal behavior", () => {
       const { BEFORE } = TEMPORAL_ANCHORS;
       let ids: TemporalFixture;
@@ -2731,14 +2966,13 @@ export function registerAlgorithmIntegrationTests(
 
       it("degree honors temporalMode for the edge count", async () => {
         const store = context.getStore();
-        // Current mode excludes only the expired root→ended edge. The
-        // root→future edge (no explicit validFrom) defaults to "now" at
-        // creation, so it's already valid.
+        // Current mode excludes the expired root→ended edge, and the
+        // root→future edge because its target node is not valid yet.
         const current = await store.algorithms.degree(ids.rootId, {
           edges: ["knows"],
           direction: "out",
         });
-        expect(current).toBe(2);
+        expect(current).toBe(1);
 
         // includeEnded lifts the validity filter and counts all three edges.
         const ended = await store.algorithms.degree(ids.rootId, {
@@ -2757,6 +2991,121 @@ export function registerAlgorithmIntegrationTests(
             temporalMode: "asOf",
           }),
         ).rejects.toThrow(/asOf/);
+      });
+    });
+
+    describe("degree endpoint visibility", () => {
+      const { PAST, BEFORE, EDGE_ENDED } = TEMPORAL_ANCHORS;
+      const ended = { kind: "IdentityCompany", id: "ended" } as const;
+      const open = { validFrom: PAST } as const;
+
+      /**
+       * Every edge stays valid; only the company "ended" has expired.
+       * Person 1 -> Company 9, Person 1 -> ended (twice), ended -> Person 1,
+       * and a self-loop on each of Person 1 and ended.
+       */
+      async function seedEndedEndpoint(
+        store: Store<typeof endpointIdentityGraph>,
+      ): Promise<void> {
+        const { nodes, edges } = store;
+        await nodes.IdentityPerson.create({ name: "P1" }, { id: "1", ...open });
+        await nodes.IdentityCompany.create(
+          { name: "C9" },
+          { id: "9", ...open },
+        );
+        await nodes.IdentityCompany.create(
+          { name: "Ended" },
+          { id: ended.id, ...open },
+        );
+        const weight = { weight: 1 };
+        await edges.linked.create(person1, company9, weight, open);
+        await edges.linked.create(person1, ended, weight, open);
+        await edges.linked.create(person1, ended, weight, open);
+        await edges.linked.create(ended, person1, weight, open);
+        await edges.linked.create(person1, person1, weight, open);
+        await edges.linked.create(ended, ended, weight, open);
+        await nodes.IdentityCompany.update(
+          ended.id as never,
+          { name: "Ended" },
+          { validTo: EDGE_ENDED },
+        );
+      }
+
+      const ALL_EDGES = [4, 2, 5] as const;
+      const VISIBLE_EDGES = [2, 1, 2] as const;
+
+      it("counts an edge only when both of its nodes are visible, in every temporal mode", async () => {
+        const store = await context.createStore(endpointIdentityGraph);
+        await seedEndedEndpoint(store);
+
+        for (const node of [person1, person1.id]) {
+          // Parallel edges each count while their node is visible.
+          for (const temporalMode of [
+            "includeEnded",
+            "includeTombstones",
+          ] as const) {
+            await expect(
+              countDegrees(store.algorithms, node, { temporalMode }),
+            ).resolves.toEqual(ALL_EDGES);
+          }
+          await expect(
+            countDegrees(store.algorithms, node, {
+              temporalMode: "asOf",
+              asOf: BEFORE,
+            }),
+          ).resolves.toEqual(ALL_EDGES);
+          await expect(countDegrees(store.algorithms, node)).resolves.toEqual(
+            VISIBLE_EDGES,
+          );
+        }
+      });
+
+      it("counts nothing for a node that is not itself visible", async () => {
+        const store = await context.createStore(endpointIdentityGraph);
+        await seedEndedEndpoint(store);
+
+        for (const node of [ended, ended.id]) {
+          await expect(countDegrees(store.algorithms, node)).resolves.toEqual([
+            0, 0, 0,
+          ]);
+          await expect(
+            countDegrees(store.algorithms, node, {
+              temporalMode: "includeEnded",
+            }),
+          ).resolves.toEqual([2, 3, 4]);
+        }
+      });
+
+      it("reads endpoint visibility at a recorded instant without multiplying edges", async () => {
+        const store = await context.createHistoryStore(endpointIdentityGraph);
+        await store.nodes.IdentityPerson.create(
+          { name: "P1" },
+          { id: "1", ...open },
+        );
+        await store.nodes.IdentityCompany.create(
+          { name: "C9" },
+          { id: "9", ...open },
+        );
+        await store.edges.linked.create(person1, company9, { weight: 1 }, open);
+        // Several recorded versions of both endpoint nodes.
+        await store.nodes.IdentityPerson.update("1" as never, { name: "P1b" });
+        await store.nodes.IdentityCompany.update("9" as never, { name: "C9b" });
+        const beforeEnd = requireDefined(await store.recordedNow());
+        await store.nodes.IdentityCompany.update(
+          "9" as never,
+          { name: "C9c" },
+          { validTo: EDGE_ENDED },
+        );
+        const afterEnd = requireDefined(await store.recordedNow());
+
+        for (const node of [person1, person1.id]) {
+          await expect(
+            countDegrees(store.asOfRecorded(beforeEnd), node),
+          ).resolves.toEqual([1, 0, 1]);
+          await expect(
+            countDegrees(store.asOfRecorded(afterEnd), node),
+          ).resolves.toEqual([0, 0, 0]);
+        }
       });
     });
 

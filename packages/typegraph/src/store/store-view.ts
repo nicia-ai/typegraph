@@ -1190,7 +1190,7 @@ export abstract class CoordinatePinnedView<G extends GraphDef> {
     );
   }
 
-  /** Counts active edges incident to `node` at this view's pinned coordinate. */
+  /** Counts visible edges between visible nodes at `node`, at this view's pinned coordinate. */
   async degree(
     node: NodeIdentifier,
     options?: StoreViewDegreeOptions<G>,
