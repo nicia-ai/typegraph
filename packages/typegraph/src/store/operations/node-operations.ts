@@ -10021,10 +10021,9 @@ export async function executeNodeBulkFindByIndex<G extends GraphDef>(
           if (value === undefined || value === null) {
             return sql`${fieldKey} IS NULL`;
           }
-          return adapter.nullSafeEquals(
-            fieldKey,
-            sql`${coerceIndexProbeBind(value, adapter)}`,
-          );
+          // The value is present, so `=` matches the same rows as a null-safe
+          // comparison, and PostgreSQL can seek an index only with `=`.
+          return sql`${fieldKey} = ${coerceIndexProbeBind(value, adapter)}`;
         }),
         sql` AND `,
       )})`,
