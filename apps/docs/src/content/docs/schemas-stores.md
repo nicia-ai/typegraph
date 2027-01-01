@@ -3304,8 +3304,9 @@ report.notReached; // places in this database that can hold copies
 ```
 
 It erases this store's graph and nothing else. Read
-[what an erasure does not reach](#what-an-erasure-does-not-reach) before you rely on it. TypeGraph
-does not decide what a regulation requires.
+[what an erasure does not reach](#what-an-erasure-does-not-reach) before you rely on it, and follow
+[Erasing Data](/erasing-data) to remove the other copies. TypeGraph does not decide what a regulation
+requires.
 
 :::caution[Upgrade every process first]
 An erasure is recorded in the graph's
@@ -3363,16 +3364,22 @@ It refuses, before it writes anything:
 
 ##### What an erasure does not reach
 
-`report.notReached` lists the places TypeGraph can see in the same database. It gives counts for the
-whole graph, and does not say whether an erased node is in them:
+`report.notReached` lists the places TypeGraph can see in the same database. Each `count` is for the
+whole graph, and does not say whether an erased node is in it:
 
 | `place` | What it is |
 |---------|------------|
 | `"workingCopy"` | A durable PostgreSQL working copy of this graph, by `allocationId`. |
 | `"unattributedWorkingCopies"` | Working copies whose record does not say which graph they came from. |
 | `"storeOperations"` | Stored requests and results of durable operations. |
-| `"provenanceSidecar"` | Stored contributions of earlier merges. |
+| `"provenanceSidecar"` | Stored contributions of earlier merges. `naming` is how many of them name an erased node or edge, and is `0` when none does. |
 | `"unattributedJournalEntries"` | Revision journal entries of deleted edges that have no recorded version, as in a graph that tracked revisions before it kept history. An entry holds the edge's kind and id, no properties, and nothing says which nodes the edge joined. |
+
+`naming` also counts a named node that the graph itself no longer holds. It counts a contribution that
+names an edge only in the call that removed the edge, and it cannot tell apart two source nodes of
+different kinds with the same ID. A merge stores its contributions after it commits, so one that was
+running can add rows that name an erased node after the call. [Remove merge
+provenance](/erasing-data#3-remove-merge-provenance) shows how to delete them.
 
 An empty list does not mean that no copy exists. These are never listed:
 
@@ -3381,7 +3388,8 @@ An empty list does not mean that no copy exists. These are never listed:
 - exports, archives, backups, logs, and anything the application read or sent elsewhere;
 - property values of other nodes and edges that quote the erased node, such as a name in a note;
 - embedding rows of a field the graph no longer declares: run `store.materializeRemovals()`;
-- the engine's own files: free pages, the write-ahead log, and dead rows until `VACUUM`.
+- the engine's own files: free pages, the write-ahead log, planner statistics, and dead rows until
+  `VACUUM`. See [the database engine](/erasing-data#6-the-database-engine).
 
 ### Batch Query Execution
 

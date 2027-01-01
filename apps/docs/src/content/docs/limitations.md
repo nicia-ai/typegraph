@@ -1164,6 +1164,7 @@ operation leaves:
   identity, recorded and journal tables that holds a named node, an edge it was an endpoint of or an
   identity assertion it took part in, apart from the exceptions in
   [what an erasure does not reach](/schemas-stores#what-an-erasure-does-not-reach).
+  [Erasing Data](/erasing-data) is a runbook for the copies it leaves.
   It refuses a store without `history: true` and an engine that keeps recorded time itself.
 - **Soft delete.** `delete()` keeps the node's row, its properties and its unique-key row, and ends
   its identity assertions without removing them; `store.view({ mode: "includeTombstones" })` still

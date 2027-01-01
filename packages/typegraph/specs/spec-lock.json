@@ -34,7 +34,7 @@
         "src/identity/replay.ts": "b6a0bd8dfd7f05779942247b24b258b0d495fdfc76c505cde3babc8fef67d841",
         "src/identity/transition-log.ts": "24334a4fc04c231b4ee2ce1e62e1f360c2f565e7fecf830777fffbecbcd61a63",
         "src/store/erase-statements.ts": "58dade9b555a132c0b77342daaf7fdb4052d7c61b6ec674ccb6da1aba1d2f7fe",
-        "src/store/erase.ts": "e5dd15be9c2e52fe65c2c57b9b3a5aad39d90e652ac52bd483997597b267323f",
+        "src/store/erase.ts": "264290b383446e94c8dd816b385d921e2a24ab7da85ac5249ed90eaf088dadef",
         "src/store/recorded-capture/erasure-floor.ts": "76216ef0d29282a0832ae236ccc1a5f0ee2c0d0d9e794b63012f8c951350e9b0",
         "src/store/recorded-capture/lineage.ts": "b85aaf700cd343b0e1f5f70a755f22f771aa84616db276833ab625667792aec9"
       }
@@ -53,9 +53,9 @@
         "src/backend/drizzle/postgres-fence-sql.ts": "3514e51d4898f533b69e5e9f644ec4fe52c2c5bc28e72fd5815a799cc0db37e0",
         "src/backend/drizzle/postgres-schema-write-fence.ts": "5c6c79162b88e99f7a9c603a65d95ee0e7651267a4a117f2b6be13e891a14aa7",
         "src/backend/schema-clear-fence.ts": "d55cc0deff6c5c43334955e73343d68fce9de742141af50457b765b44753aa05",
-        "src/graph-merge/provenance-store.ts": "cfef475e1a78ca3421469628c8d6115cb54c5fadfc3225f5edab81b723318c49",
+        "src/graph-merge/provenance-store.ts": "25b19851a17c5613dba9cf1e333ffb08adb8b9d8eca03ca433e07af32dcd05ae",
         "src/identity/service-read.ts": "9ee630d8e193a26856f627fbb14cfc9f373ac41f75eb2329f0226728c1cfef53",
-        "src/store/erase.ts": "e5dd15be9c2e52fe65c2c57b9b3a5aad39d90e652ac52bd483997597b267323f",
+        "src/store/erase.ts": "264290b383446e94c8dd816b385d921e2a24ab7da85ac5249ed90eaf088dadef",
         "src/store/materialize-removals.ts": "3b4191166f86be066802a61429ba2be40116ee8f4246eab27bce68c31dd38c69",
         "src/store/operations/autocommit-single-statement.ts": "d54f688626434e843c3b17ee0462f11f7f05f05e3405255e2c552fbcb95b91af",
         "src/store/recorded-capture/clock.ts": "5f92e1b9e3b2f3a7404ebc293b8b2050804c93df3ecc0d249397692b05e0fca2",
