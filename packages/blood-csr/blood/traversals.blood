@@ -42,53 +42,53 @@ pub fn csr_degree_impl(
         let src = active_sources[i]
         let member = if resolve_identity { g.class_head[src.to_u64()] } else { src }
         while member != INVALID_U32 {
-            // Note: for plain (non-identity) degree, TypeGraph counts edges incident to the node
-            // without filtering on opposite endpoint visibility; for resolve_identity we count
-            // all visible edges whose canonical endpoint matches the target class.
+            // Count only edges where both endpoints are alive (matching TypeGraph #1117).
             let m_idx = member.to_u64()
-            if fwd_mask != 0u64 {
-                let fs = g.fwd_offsets[m_idx].to_u64()
-                let fe = g.fwd_offsets[m_idx + 1u64].to_u64()
-                for p in fs..fe {
-                    if !kind_matches_mask(g.fwd_kinds[p], fwd_mask) {
-                        continue
+            if is_node_alive(g, member) {
+                if fwd_mask != 0u64 {
+                    let fs = g.fwd_offsets[m_idx].to_u64()
+                    let fe = g.fwd_offsets[m_idx + 1u64].to_u64()
+                    for p in fs..fe {
+                        if !kind_matches_mask(g.fwd_kinds[p], fwd_mask) {
+                            continue
+                        }
+                        let eid = g.fwd_edge_ids[p]
+                        if !is_edge_tombstoned(g, eid) && is_node_alive(g, g.fwd_targets[p]) {
+                            seen_edges.push(eid)
+                        }
                     }
-                    let eid = g.fwd_edge_ids[p]
-                    if !is_edge_tombstoned(g, eid) {
-                        seen_edges.push(eid)
-                    }
-                }
-                let df_len = g.delta_fwd[m_idx].len()
-                for di in 0u64..df_len {
-                    let de = g.delta_fwd[m_idx][di]
-                    if !kind_matches_mask(de.kind, fwd_mask) {
-                        continue
-                    }
-                    if !is_edge_tombstoned(g, de.edge_id) {
-                        seen_edges.push(de.edge_id)
-                    }
-                }
-            }
-            if inv_mask != 0u64 {
-                let rs = g.rev_offsets[m_idx].to_u64()
-                let re = g.rev_offsets[m_idx + 1u64].to_u64()
-                for p in rs..re {
-                    if !kind_matches_mask(g.rev_kinds[p], inv_mask) {
-                        continue
-                    }
-                    let eid = g.rev_edge_ids[p]
-                    if !is_edge_tombstoned(g, eid) {
-                        seen_edges.push(eid)
+                    let df_len = g.delta_fwd[m_idx].len()
+                    for di in 0u64..df_len {
+                        let de = g.delta_fwd[m_idx][di]
+                        if !kind_matches_mask(de.kind, fwd_mask) {
+                            continue
+                        }
+                        if !is_edge_tombstoned(g, de.edge_id) && is_node_alive(g, de.target) {
+                            seen_edges.push(de.edge_id)
+                        }
                     }
                 }
-                let dr_len = g.delta_rev[m_idx].len()
-                for di in 0u64..dr_len {
-                    let de = g.delta_rev[m_idx][di]
-                    if !kind_matches_mask(de.kind, inv_mask) {
-                        continue
+                if inv_mask != 0u64 {
+                    let rs = g.rev_offsets[m_idx].to_u64()
+                    let re = g.rev_offsets[m_idx + 1u64].to_u64()
+                    for p in rs..re {
+                        if !kind_matches_mask(g.rev_kinds[p], inv_mask) {
+                            continue
+                        }
+                        let eid = g.rev_edge_ids[p]
+                        if !is_edge_tombstoned(g, eid) && is_node_alive(g, g.rev_targets[p]) {
+                            seen_edges.push(eid)
+                        }
                     }
-                    if !is_edge_tombstoned(g, de.edge_id) {
-                        seen_edges.push(de.edge_id)
+                    let dr_len = g.delta_rev[m_idx].len()
+                    for di in 0u64..dr_len {
+                        let de = g.delta_rev[m_idx][di]
+                        if !kind_matches_mask(de.kind, inv_mask) {
+                            continue
+                        }
+                        if !is_edge_tombstoned(g, de.edge_id) && is_node_alive(g, de.target) {
+                            seen_edges.push(de.edge_id)
+                        }
                     }
                 }
             }

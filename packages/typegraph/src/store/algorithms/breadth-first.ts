@@ -265,42 +265,44 @@ async function seedWorkingSide(
   side: WorkingSide,
 ): Promise<readonly PathNode[]> {
   const { operation, workingTable, graphId, runId } = context;
+  if (operation.resolveIdentity) {
+    const rows = await context.backend.execute<SeededRow>(
+      asCompiledControlRowsSql(sql`
+        INSERT INTO ${workingTable}
+          (graph_id, run_id, side, node_id, node_kind, depth,
+           predecessor_id, predecessor_kind)
+        SELECT DISTINCT
+          ${graphId}, ${runId}, ${side},
+          COALESCE(c.class_id, n.id),
+          COALESCE(c.class_kind, n.kind),
+          0, NULL, NULL
+        FROM ${operation.schema.nodesTable} n
+        LEFT JOIN ${operation.schema.identityClosureTable} c
+          ON c.graph_id = ${graphId}
+          AND c.member_kind = n.kind
+          AND c.member_id = n.id
+        WHERE n.graph_id = ${graphId}
+          AND ${compileEndpointFilter(endpoint, sql`n.id`, sql`n.kind`)}
+          AND ${operation.nodeTemporalFilter}
+        ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
+        RETURNING node_id, node_kind
+      `),
+    );
+    return rows.map((row) => ({ id: row.node_id, kind: row.node_kind }));
+  }
   const rows = await context.backend.execute<SeededRow>(
-    asCompiledControlRowsSql(
-      operation.resolveIdentity ?
-        sql`
-          INSERT INTO ${workingTable}
-            (graph_id, run_id, side, node_id, node_kind, depth,
-             predecessor_id, predecessor_kind)
-          SELECT DISTINCT
-            ${graphId}, ${runId}, ${side},
-            COALESCE(c.class_id, n.id),
-            COALESCE(c.class_kind, n.kind),
-            0, NULL, NULL
-          FROM ${operation.schema.nodesTable} n
-          LEFT JOIN ${operation.schema.identityClosureTable} c
-            ON c.graph_id = ${graphId}
-            AND c.member_kind = n.kind
-            AND c.member_id = n.id
-          WHERE n.graph_id = ${graphId}
-            AND ${compileEndpointFilter(endpoint, sql`n.id`, sql`n.kind`)}
-            AND ${operation.nodeTemporalFilter}
-          ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
-          RETURNING node_id, node_kind
-        `
-      : sql`
-          INSERT INTO ${workingTable}
-            (graph_id, run_id, side, node_id, node_kind, depth,
-             predecessor_id, predecessor_kind)
-          SELECT ${graphId}, ${runId}, ${side}, n.id, n.kind, 0, NULL, NULL
-          FROM ${operation.schema.nodesTable} n
-          WHERE n.graph_id = ${graphId}
-            AND ${compileEndpointFilter(endpoint, sql`n.id`, sql`n.kind`)}
-            AND ${operation.nodeTemporalFilter}
-          ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
-          RETURNING node_id, node_kind
-        `,
-    ),
+    asCompiledControlRowsSql(sql`
+      INSERT INTO ${workingTable}
+        (graph_id, run_id, side, node_id, node_kind, depth,
+         predecessor_id, predecessor_kind)
+      SELECT ${graphId}, ${runId}, ${side}, n.id, n.kind, 0, NULL, NULL
+      FROM ${operation.schema.nodesTable} n
+      WHERE n.graph_id = ${graphId}
+        AND ${compileEndpointFilter(endpoint, sql`n.id`, sql`n.kind`)}
+        AND ${operation.nodeTemporalFilter}
+      ON CONFLICT (graph_id, run_id, side, node_kind, node_id) DO NOTHING
+      RETURNING node_id, node_kind
+    `),
   );
   return rows.map((row) => ({ id: row.node_id, kind: row.node_kind }));
 }

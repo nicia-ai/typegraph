@@ -20,6 +20,7 @@ import {
   type FindCyclesResult,
   type GraphAlgorithmAccelerator,
   type LabelPropagationMembership,
+  type NodeIdentifier,
   type PageRankScore,
   type PathNode,
   type PersonalizedPageRankSeed,
@@ -298,6 +299,31 @@ function assertValidOptionalEdgeKinds(
       throw new KindNotFoundError(edgeKind, "edge");
     }
   }
+}
+
+function assertValidEndpointKind(
+  ctx: AlgorithmContext,
+  identifier: NodeIdentifier,
+): void {
+  if (typeof identifier === "string") return;
+  if (identifier.kind === undefined) return;
+  if (!ctx.registry.hasNodeType(identifier.kind)) {
+    throw new KindNotFoundError(identifier.kind, "node");
+  }
+}
+
+function resolveEndpointIndices(
+  sync: SemanticCsrSyncManager,
+  identifier: NodeIdentifier,
+): Uint32Array {
+  if (typeof identifier === "string") {
+    return sync.lookupNodeIndicesById(identifier);
+  }
+  if (identifier.kind === undefined) {
+    return sync.lookupNodeIndicesById(identifier.id);
+  }
+  const index = sync.lookupNodeIndex(identifier.kind, identifier.id);
+  return index === undefined ? new Uint32Array(0) : Uint32Array.of(index);
 }
 
 function assertValidNodeKinds(
@@ -771,6 +797,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
   return {
     async degree(ctx, node, options_) {
       assertSemanticOptionsSupported(ctx, options_, "degree");
+      assertValidEndpointKind(ctx, node);
       assertValidOptionalEdgeKinds(ctx, options_.edges);
       if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
       const requested = options_.edges ?? Object.keys(ctx.graph.edges);
@@ -786,13 +813,11 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
       );
       return runWithCircuitBreaker(ctx, true, () => {
         const { engine, handle } = requireEngineAndHandle();
-        const sources = sync.lookupNodeIndicesById(node);
+        const sources = resolveEndpointIndices(sync, node);
         if (sources.length === 0) return 0;
-        const effectiveSources =
-          options_.resolveIdentity === true ? sources : sources.subarray(0, 1);
         return engine.degree(
           handle,
-          effectiveSources,
+          sources,
           fwdMask,
           invMask,
           options_.resolveIdentity === true,
@@ -802,6 +827,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
 
     async reachable(ctx, from, options_) {
       assertSemanticOptionsSupported(ctx, options_, "reachable");
+      assertValidEndpointKind(ctx, from);
       assertValidEdgeKinds(ctx, options_.edges);
       const maxHops = resolveHops(
         options_.maxHops,
@@ -820,7 +846,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
       );
       return runWithCircuitBreaker(ctx, true, () => {
         const { engine, handle } = requireEngineAndHandle();
-        const sources = sync.lookupNodeIndicesById(from);
+        const sources = resolveEndpointIndices(sync, from);
         if (sources.length === 0) return [];
         const raw = engine.bfsReachable(
           handle,
@@ -842,6 +868,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
 
     async neighbors(ctx, node, options_) {
       assertSemanticOptionsSupported(ctx, options_, "neighbors");
+      assertValidEndpointKind(ctx, node);
       assertValidEdgeKinds(ctx, options_.edges);
       const depth = resolveHops(
         options_.depth,
@@ -860,7 +887,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
       );
       return runWithCircuitBreaker(ctx, true, () => {
         const { engine, handle } = requireEngineAndHandle();
-        const sources = sync.lookupNodeIndicesById(node);
+        const sources = resolveEndpointIndices(sync, node);
         if (sources.length === 0) return [];
         const raw = engine.bfsReachable(
           handle,
@@ -882,6 +909,8 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
 
     async canReach(ctx, from, to, options_) {
       assertSemanticOptionsSupported(ctx, options_, "canReach");
+      assertValidEndpointKind(ctx, from);
+      assertValidEndpointKind(ctx, to);
       assertValidEdgeKinds(ctx, options_.edges);
       const maxHops = resolveHops(
         options_.maxHops,
@@ -900,8 +929,8 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
       );
       return runWithCircuitBreaker(ctx, true, () => {
         const { engine, handle } = requireEngineAndHandle();
-        const sources = sync.lookupNodeIndicesById(from);
-        const targets = sync.lookupNodeIndicesById(to);
+        const sources = resolveEndpointIndices(sync, from);
+        const targets = resolveEndpointIndices(sync, to);
         if (sources.length === 0 || targets.length === 0) return false;
         const path = engine.shortestPath(
           handle,
@@ -918,6 +947,8 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
 
     async shortestPath(ctx, from, to, options_) {
       assertSemanticOptionsSupported(ctx, options_, "shortestPath");
+      assertValidEndpointKind(ctx, from);
+      assertValidEndpointKind(ctx, to);
       assertValidEdgeKinds(ctx, options_.edges);
       const maxHops = resolveHops(
         options_.maxHops,
@@ -936,8 +967,8 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
       );
       return runWithCircuitBreaker(ctx, true, () => {
         const { engine, handle } = requireEngineAndHandle();
-        const sources = sync.lookupNodeIndicesById(from);
-        const targets = sync.lookupNodeIndicesById(to);
+        const sources = resolveEndpointIndices(sync, from);
+        const targets = resolveEndpointIndices(sync, to);
         if (sources.length === 0 || targets.length === 0) return;
         const rawNodes = engine.shortestPath(
           handle,
@@ -957,6 +988,8 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
 
     async weightedShortestPath(ctx, from, to, options_) {
       assertSemanticOptionsSupported(ctx, options_, "weightedShortestPath");
+      assertValidEndpointKind(ctx, from);
+      assertValidEndpointKind(ctx, to);
       assertValidEdgeKinds(ctx, options_.edges);
       assertWeightPropertyName(
         "weightedShortestPath",
@@ -989,8 +1022,8 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
           options_.weightProperty,
           options_.defaultWeight,
         );
-        const sources = sync.lookupNodeIndicesById(from);
-        const targets = sync.lookupNodeIndicesById(to);
+        const sources = resolveEndpointIndices(sync, from);
+        const targets = resolveEndpointIndices(sync, to);
         if (sources.length === 0 || targets.length === 0) return;
         const raw = engine.dijkstraShortestPath(
           handle,
