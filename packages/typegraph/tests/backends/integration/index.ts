@@ -194,6 +194,7 @@ export { registerTraversalIntegrationTests } from "./traversals";
 export { registerTrustedImportIntegrationTests } from "./trusted-import";
 export { registerUniquenessClaimGateIntegrationTests } from "./uniqueness-claim-gate";
 export { registerUniquenessScopeConflictIntegrationTests } from "./uniqueness-scope-conflict";
+export { registerUpdatePreservesUnstatedIntegrationTests } from "./update-preserves-unstated";
 export { registerUpdateRowVersionIntegrationTests } from "./update-row-version";
 export { registerValidityEndClearingIntegrationTests } from "./validity-end-clearing";
 export { registerValidityLowerBoundIntegrationTests } from "./validity-lower-bound";

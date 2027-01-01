@@ -1466,6 +1466,9 @@ export type StoreAnalysisCursorStaleErrorDetails = Readonly<{
 }>;
 
 // @public
+export const STORED_PROPERTY_NOT_PRESERVED_CODE = "STORED_PROPERTY_NOT_PRESERVED";
+
+// @public
 export class StoreNotInitializedError extends TypeGraphError {
     constructor(graphId: string, reason: StoreNotInitializedReason, options?: {
         cause?: unknown;
