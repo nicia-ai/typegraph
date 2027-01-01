@@ -27,6 +27,7 @@ import { z } from "zod";
 import {
   asEdgeId,
   asNodeId,
+  createStore,
   createStoreWithSchema,
   defineEdge,
   defineGraph,
@@ -36,6 +37,7 @@ import {
   type Store,
   type TransactionContext,
 } from "../../src";
+import { deriveBackend } from "../../src/backend/derive-backend";
 import { generatePostgresMigrationSQL } from "../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../src/backend/postgres";
 import type { GraphBackend } from "../../src/backend/types";
@@ -85,6 +87,9 @@ const MUTANTS = [
   ["advances-without-its-row", "node", "RevisionsHaveRows"],
   ["transaction-ignores-the-condition", "node", "OneClaimWins"],
   ["takes-a-decline-for-no", "node", "RefusalsAreTrue"],
+  ["erase-skips-the-locks", "node", "AnchorsAreUnique"],
+  ["erase-leaves-the-open-interval", "edge", "HistoryFollowsTheRow"],
+  ["erase-drops-the-clock", "node", "AnchorsAreUnique"],
 ] as const;
 
 describe("RecordedUpdate", () => {
@@ -134,7 +139,10 @@ const Anchor = defineNode("Anchor", { schema: z.object({}) });
 const link = defineEdge("link", { schema });
 const graph = defineGraph({
   id: "recorded_update_spec",
-  nodes: { Item: { type: Item }, Anchor: { type: Anchor } },
+  nodes: {
+    Item: { type: Item },
+    Anchor: { type: Anchor, onDelete: "cascade" },
+  },
   edges: { link: { type: link, from: [Anchor], to: [Anchor] } },
 });
 const ID = "x";
@@ -182,6 +190,7 @@ const HOLDER_COMMITS = {
   foreign: ["Foreign", undefined],
   replace: ["Replace", undefined],
   removal: ["RemovalCommits", undefined],
+  erase: ["Erase", undefined],
 } as const;
 type HolderName = keyof typeof HOLDER_COMMITS;
 
@@ -213,6 +222,7 @@ const HELD_LOCK_WAIT_MS = 25;
 let pools: readonly Pool[] = [];
 let probe: Pool | undefined;
 let removalBackend: GraphBackend | undefined;
+let erasingBackend: GraphBackend | undefined;
 let clearPool: Pool | undefined;
 /** The history stores of the updates, and one that captures nothing. */
 const stores = new Map<Writer, Store<typeof graph>>();
@@ -542,7 +552,13 @@ async function exercise(
 
   /** The steps of a sent statement up to where `name` makes it wait. */
   function stepsBefore(name: HolderName, attempts: boolean): readonly string[] {
-    if (name === "transaction" || name === "rewrite" || name === "recreate")
+    // These take the graph's lock first, which the update waits for.
+    if (
+      name === "transaction" ||
+      name === "rewrite" ||
+      name === "recreate" ||
+      name === "erase"
+    )
       return [];
     if (!attempts) return ["OneLocksGraph", "TransactionLocksGraph"];
     return name === "removal" ?
@@ -693,6 +709,25 @@ async function exercise(
           },
         );
       }
+      case "erase": {
+        const backend = live(erasingBackend);
+        const erasing = createStore(
+          graph,
+          deriveBackend(backend, {
+            transaction: (run, options) =>
+              backend.transaction(async (transaction) => {
+                const result = await run(transaction);
+                await finish();
+                return result;
+              }, options),
+          }),
+          { history: true },
+        );
+        // An edge goes with its endpoint.
+        return erasing.erase([
+          entity === "node" ? { kind: "Item", id: ID } : ANCHOR,
+        ]);
+      }
       case "removal": {
         const backend = live(removalBackend);
         return backend.transaction(async (transaction) => {
@@ -769,7 +804,8 @@ async function exercise(
       case "recreate":
       case "foreign":
       case "replace":
-      case "removal": {
+      case "removal":
+      case "erase": {
         return startWriter(move);
       }
     }
@@ -914,6 +950,13 @@ const NAMED: readonly Readonly<{
     declined: ["a", "b"],
     declinedOfEdge: ["a"],
   },
+  {
+    name: "reports the row missing after an erasure it waited for",
+    schedule: schedule(["readA", "erase", "writeA", "readB"], {
+      kept: ["erase"],
+    }),
+    declined: ["a", "b"],
+  },
 ];
 
 /** What only an edge can meet: a rewrite of a node changes its version. */
@@ -1040,6 +1083,7 @@ const OTHER_WRITERS: readonly Move[] = [
   "replace",
   "clear",
   "removal",
+  "erase",
 ];
 const WRITER_MOVES: Readonly<Record<Entity, readonly Move[]>> = {
   node: OTHER_WRITERS,
@@ -1055,9 +1099,11 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       const opened = WRITERS.map((name) => [name, openPool(2)] as const);
       const clears = openPool(1);
       const removals = openPool(1);
+      const erasures = openPool(1);
       const all = [
         openedProbe,
         removals,
+        erasures,
         clears,
         ...opened.map(([, pool]) => pool),
       ];
@@ -1083,6 +1129,7 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
           stores.set(name, await openStore(pool, name !== "foreign"));
         clearPool = clears;
         removalBackend = createPostgresBackend(drizzle(removals));
+        erasingBackend = createPostgresBackend(drizzle(erasures));
         probe = openedProbe;
         // A failed setup has closed them itself.
         pools = all;

@@ -169,6 +169,7 @@ export { registerSetUpdateRefusalIntegrationTests } from "./set-update-refusal";
 export { registerSharedNativeTransactionTests } from "./shared-native-transaction";
 export { registerSqlIdentifierIdentityIntegrationTests } from "./sql-identifier-identity";
 export { registerStoreAnalysisIntegrationTests } from "./store-analysis";
+export { registerStoreEraseIntegrationTests } from "./store-erase";
 export { registerStoreOperationIntegrationTests } from "./store-operation";
 export { registerStoreViewIntegrationTests } from "./store-view";
 export { registerStoredDateOverwriteMatrixIntegrationTests } from "./stored-date-overwrite-matrix";

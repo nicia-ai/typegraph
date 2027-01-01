@@ -1,7 +1,8 @@
 /**
- * The transaction an erasure of recorded history runs, as test SQL: TypeGraph
- * has no operation that erases yet, and every consumer of recorded history must
- * already honour the floor one leaves. It follows `EraseLock`, `EraseFind` and
+ * An erasure of recorded history as test SQL, for what `store.erase()` does not
+ * do and its consumers must still honour: a graph without recorded relations,
+ * whose journal it erases, a commit that also keeps a row of another subject at
+ * the erasing revision, and a control that raises no floor. It follows `EraseLock`, `EraseFind` and
  * `EraseCommit` of `specs/HistoryErasure.tla`.
  */
 import type { GraphBackend } from "../src";

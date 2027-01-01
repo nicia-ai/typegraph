@@ -19,8 +19,8 @@
    The create then runs again as a transaction, which reads what is current: it
    can start a clock, close an interval, and refuse an id that is taken.
 
-   The other writers are a transaction that creates a row, a clear, and a kind
-   removal, which advances the clock under the clock's lock alone and writes the
+   The other writers are a transaction that creates a row, an erasure, a clear,
+   and a kind removal, which advances the clock under the clock's lock alone and writes the
    value it computed from an earlier read. The schema's write lock keeps a clear
    and a removal apart. Settled rows are created here and never updated.
 
@@ -77,7 +77,8 @@ VARIABLES
   saw,       \* each one-statement create's snapshot and its stamp
   row,       \* each create's live row, by the anchor of its history row
   clear,     \* the clear's progress
-  doomed,    \* the live rows the clear's delete saw
+  doomed,    \* the live rows that the clear's delete saw, or an erasure removed
+  erase,     \* the erasure's progress
   removal,   \* the kind removal's progress
   read,      \* the revision the removal read
   batch,     \* create "a" inserts row "p" too
@@ -85,8 +86,8 @@ VARIABLES
   endpoint   \* the node that edge needs is live
 vars == <<clock, origin, minted, now, issued, reissued, backward, id, key,
           stray, empty, graphLock, clockLock, stage, saw, row, clear, doomed,
-          removal, read, batch, edge, endpoint>>
-ends == <<batch, edge, endpoint>>
+          removal, read, batch, edge, endpoint, erase>>
+ends == <<batch, edge, endpoint, erase>>
 IsEdge(w) == edge /\ w = "a"
 
 Ones == {"a", "b"}
@@ -98,9 +99,9 @@ NoClock == [incarnation |-> 0, revision |-> 0, time |-> 0]
 NoRow == <<0, 0>>
 Unrecorded == <<0, 1>>
 
-TypeOK == /\ clock \in [incarnation: 0..3, revision: 0..6, time: 0..1]
+TypeOK == /\ clock \in [incarnation: 0..3, revision: 0..7, time: 0..1]
           /\ origin \in 0..3 /\ minted \in 0..3 /\ now \in 0..1
-          /\ issued \subseteq ((0..3) \X (1..6))
+          /\ issued \subseteq ((0..3) \X (1..7))
           /\ reissued \in BOOLEAN /\ backward \in BOOLEAN
           /\ graphLock \in Creates \union {"free", "clear"}
           /\ clockLock \in Creates \union {"free", "removal"}
@@ -112,11 +113,12 @@ TypeOK == /\ clock \in [incarnation: 0..3, revision: 0..6, time: 0..1]
           /\ saw \in [Ones -> [incarnation: 0..3, origin: 0..3, time: 0..1,
                               stray: BOOLEAN, held: BOOLEAN,
                               taken: BOOLEAN, endpoint: BOOLEAN]]
-          /\ row \in [Rows -> (0..3) \X (0..6)]
+          /\ row \in [Rows -> (0..3) \X (0..7)]
           /\ clear \in {"new", "locked", "deleted", "done"}
           /\ doomed \subseteq Rows
-          /\ removal \in {"new", "read", "done"} /\ read \in 0..6
+          /\ removal \in {"new", "read", "done"} /\ read \in 0..7
           /\ batch \in BOOLEAN /\ edge \in BOOLEAN /\ endpoint \in BOOLEAN
+          /\ erase \in {"new", "done"}
 
 \* A graph that has recorded nothing, and one that has.
 Init == /\ \/ /\ clock = NoClock /\ origin = 0 /\ minted = 0 /\ issued = {}
@@ -151,6 +153,7 @@ Init == /\ \/ /\ clock = NoClock /\ origin = 0 /\ minted = 0 /\ issued = {}
                                taken |-> FALSE, endpoint |-> TRUE]]
         /\ row = [r \in Rows |-> NoRow]
         /\ clear = "new" /\ doomed = {} /\ removal = "new" /\ read = 0
+        /\ erase = "new"
 
 Tick == /\ now = 0 /\ now' = 1
         /\ UNCHANGED <<ends, clock, origin, minted, issued, reissued, backward,
@@ -296,7 +299,36 @@ EndpointIsDeleted ==
   /\ endpoint' = FALSE
   /\ Commit(CurrentOrigin, clock.revision + 1, Later(now)) /\ Mint
   /\ UNCHANGED <<now, graphLock, clockLock, stage, saw, row, clear, doomed,
-                 removal, read, id, key, stray, empty, batch, edge>>
+                 removal, read, id, key, stray, empty, batch, edge, erase>>
+
+\* An erasure removes a live row and its history, or the history that a row
+\* deleted earlier left, or the endpoint and the edge with it. It holds both
+\* locks from its first read to its commit, and that commit takes a revision
+\* under the graph's origin, so it is one step. It keeps the clock's row.
+EraseRow(r) ==
+  /\ erase = "new" /\ row[r] # NoRow
+  /\ row' = [row EXCEPT ![r] = NoRow] /\ doomed' = doomed \union {r}
+  /\ UNCHANGED <<stray, endpoint>>
+EraseHistory ==
+  /\ erase = "new" /\ stray
+  /\ stray' = FALSE /\ UNCHANGED <<row, doomed, endpoint>>
+EraseEndpoint ==
+  /\ erase = "new" /\ edge /\ endpoint
+  /\ endpoint' = FALSE
+  /\ row' = [row EXCEPT !["a"] = NoRow]
+  /\ doomed' = IF row["a"] = NoRow THEN doomed ELSE doomed \union {"a"}
+  /\ UNCHANGED stray
+EraseCommits ==
+  /\ graphLock = "free"
+  /\ clockLock = "free" \/ Mutant = "erase-skips-the-clock-lock"
+  /\ erase' = "done"
+  /\ EraseHistory \/ EraseEndpoint \/ \E r \in Rows : EraseRow(r)
+  /\ IF Mutant = "erase-drops-the-clock"
+     THEN /\ clock' = [NoClock EXCEPT !.incarnation = clock.incarnation]
+          /\ UNCHANGED <<origin, minted, issued, reissued, backward>>
+     ELSE Commit(CurrentOrigin, clock.revision + 1, Later(now)) /\ Mint
+  /\ UNCHANGED <<now, graphLock, clockLock, stage, saw, clear, removal, read, id,
+                 key, empty, batch, edge>>
 
 ----------------------------------------------------------------------------
 \* A clear deletes the rows, then the clock and the origin.
@@ -310,7 +342,7 @@ ClearLocks ==
 
 ClearDeletesRows ==
   /\ clear = "locked"
-  /\ clear' = "deleted" /\ doomed' = {r \in Rows : row[r] # NoRow}
+  /\ clear' = "deleted" /\ doomed' = doomed \union {r \in Rows : row[r] # NoRow}
   /\ UNCHANGED <<ends, clock, origin, minted, now, issued, reissued, backward,
                  graphLock, clockLock, stage, saw, row, removal, read, id, key,
                  stray, empty>>
@@ -321,7 +353,7 @@ ClearCommits ==
   /\ row' = [r \in Rows |-> IF r \in doomed THEN NoRow ELSE row[r]]
   /\ clock' = [NoClock EXCEPT !.incarnation = clock.incarnation]
   /\ origin' = 0 /\ stray' = FALSE /\ endpoint' = FALSE
-  /\ UNCHANGED <<batch, edge, minted, now, issued, reissued, backward, clockLock,
+  /\ UNCHANGED <<batch, edge, erase, minted, now, issued, reissued, backward, clockLock,
                  stage, saw, doomed, removal, read, id, key, empty>>
 
 ----------------------------------------------------------------------------
@@ -348,7 +380,7 @@ Done == /\ \A w \in Creates : stage[w] \in {"done", "refused"}
 Next == \/ Tick
         \/ \E w \in Ones : OneStart(w) \/ OneLocksGraph(w) \/ OneFinishes(w)
         \/ \E w \in Creates : TransactionLocksGraph(w) \/ TransactionCommits(w)
-        \/ EndpointIsDeleted
+        \/ EndpointIsDeleted \/ EraseCommits
         \/ ClearLocks \/ ClearDeletesRows \/ ClearCommits
         \/ RemovalReads \/ RemovalCommits \/ Done
 Spec == Init /\ [][Next]_vars
@@ -361,12 +393,13 @@ TimeKeepsOrder == ~backward
 RowsAreRecorded ==
   \A r \in Rows : row[r] # NoRow =>
     row[r][1] = origin /\ row[r] \in issued /\ row[r][2] <= clock.revision
-\* A create that returned has a row, unless a clear removed it.
+\* A create that returned has a row, unless a clear or an erasure removed it.
 NoCreateIsLost ==
   \A w \in Creates : stage[w] = "done" =>
     \A r \in RowsOf(w) : row[r] # NoRow \/ r \in doomed
-\* The rows of a batch are there together, under one revision, or not at all.
-BatchIsWhole == batch => row["a"] = row["p"]
+\* The rows of a batch are there together, under one revision, or not at all,
+\* until one of them is erased.
+BatchIsWhole == batch /\ doomed = {} => row["a"] = row["p"]
 \* An id has one live row, and one open interval, which is that row's.
 IdsAreUnique ==
   \A w, other \in Rows :

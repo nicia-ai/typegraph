@@ -175,6 +175,11 @@ export type {
   MaterializeSystemIndexesOptions,
 } from "./materialize-indexes";
 export type {
+  ErasedRelation,
+  ErasureNotReached,
+  ErasureReport,
+} from "./erase";
+export type {
   MaterializeRemovalsEntry,
   MaterializeRemovalsOptions,
   MaterializeRemovalsResult,

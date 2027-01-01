@@ -402,6 +402,7 @@ import {
   type MaterializeRemovalsResult,
 } from "./materialize-removals";
 import { ensureFocusedStatusTable } from "./materialize-shared";
+import { eraseNodes, type ErasureReport } from "./erase";
 import {
   assertNativeTransactionLive,
   callerTransactionHandle,
@@ -459,6 +460,7 @@ import {
   applyIdentityWindowEnd,
   type EdgeOperationContext,
   executeNodeDelete,
+  executeNodeHardDeleteGroups,
   executeNodeRevive,
   type IdentityWindowEndContext,
   lockSchemaVersionForStoreWrite,
@@ -645,6 +647,7 @@ import {
   type MeasurableHistoryTransactionContext,
   type MeasurableTransactionContext,
   type Node,
+  type NodeRef,
   type NodeReferenceLookup,
   type OperationHookContext,
   type OperationOutcomeFacts,
@@ -1214,6 +1217,7 @@ export type StoreCore<
   materializeRemovals: (
     options?: MaterializeRemovalsOptions,
   ) => Promise<MaterializeRemovalsResult>;
+  erase?: (refs: readonly NodeRef[]) => Promise<ErasureReport>;
   close: () => Promise<void>;
 }> &
   StoreIdentityAccess<G>;
@@ -1347,7 +1351,7 @@ export type ResolvedStoreCore<G extends GraphDef> = StoreCore<
   ResolvedGraphAlgorithms<G>
 > &
   AddedStoreReads<G> &
-  Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants">> &
+  Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants" | "erase">> &
   Readonly<{
     rotateAllocationOwner: (
       expectedOwner: GraphAllocationOwner,
@@ -3723,6 +3727,38 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       this.#sqlSchema(),
       this.graphId,
     );
+  }
+
+  /**
+   * Hard-deletes nodes and removes everything this graph's tables still hold
+   * about them: every recorded version of each node and of every edge that had
+   * it as an endpoint, and their revision-journal entries. A node that was hard-deleted
+   * earlier can be named too. Composition parts deleted with a named node are
+   * erased with it; a part that was detached or deleted before must be named.
+   *
+   * One transaction, which holds the graph's write lock until it commits. It
+   * takes a recorded revision and raises the graph's erasure floor to it
+   * ({@link recordedErasureFloor}), which every older recorded anchor and fork
+   * point of the graph is then below, whatever it was about. A call that finds
+   * nothing changes nothing.
+   *
+   * It reaches the rows of this graph only. The report's `notReached` names
+   * places in the same database that can hold copies; branches in other
+   * databases, exports, backups and the engine's own files are outside it.
+   * Every process that uses the database must run a release that honours the
+   * floor before the first call.
+   *
+   * @throws ConfigurationError `ERASURE_REQUIRES_HISTORY` without
+   *   `{ history: true }`, `ERASURE_IDENTITY_UNSUPPORTED` on a graph with
+   *   identity enabled.
+   * @throws UnsupportedBackendCapabilityError under engine-native recorded
+   *   time, without interactive transactions, or when the session cannot show
+   *   that it reads past the graph lock.
+   * @throws RestrictedDeleteError when a named node's `onDelete: "restrict"`
+   *   refuses its hard delete.
+   */
+  async erase(refs: readonly NodeRef[]): Promise<ErasureReport> {
+    return eraseNodes(this, this.#schemaMetadata.schemaVersion, refs);
   }
 
   /** Retire allocation coverage and delete at most one bounded batch per call. */
@@ -6519,6 +6555,21 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               executeNodeRevive(nodeContext(), work.kind, work.id, call),
             );
             recordPortNodeWrite(receiptRecorders, work.kind);
+          });
+        },
+        hardDeleteNodes: async (groups, beforeWrites) => {
+          assertWritable("tx.hardDeleteNodes()");
+          await runCall(session, parent, async (call) => {
+            await runBeforeWrite(transactionWriteHook, call, () =>
+              executeNodeHardDeleteGroups(
+                nodeContext(),
+                groups,
+                call,
+                beforeWrites,
+              ),
+            );
+            for (const { kind } of groups)
+              recordPortNodeWrite(receiptRecorders, kind);
           });
         },
         refuseReadOnlyWriteFences,

@@ -178,6 +178,8 @@ import {
   defineInternalGraph,
   defineNode,
   GRAPH_RELATIONS,
+  MERGE_PROVENANCE_KIND,
+  provenanceGraphId,
   requireFenceLockTables,
   requireWriteFence,
   resolveGraphRelationNames,
@@ -190,14 +192,13 @@ import {
 } from "./typegraph-internal";
 import { asBranchId, type BranchId, type ProvenanceRecord } from "./types";
 
-/** The node kind holding one persisted contribution. */
-const PROVENANCE_KIND = "Provenance";
+export { provenanceGraphId } from "./typegraph-internal";
 
 /** The node kind holding the durable ownership marker. */
 const PROVENANCE_OWNER_KIND = "ProvenanceOwner";
 
 /** The Provenance node: one row per `{branch, sourceId}` → canonical contribution. */
-const Provenance = defineNode(PROVENANCE_KIND, {
+const Provenance = defineNode(MERGE_PROVENANCE_KIND, {
   schema: z.object({
     targetGraphId: z.string(),
     role: z.enum(["node", "edge"]),
@@ -227,15 +228,6 @@ const ProvenanceOwner = defineNode(PROVENANCE_OWNER_KIND, {
     targetGraphId: z.string(),
   }),
 });
-
-/**
- * Derives the sidecar graph id for a target graph. Suffixing the target's own id
- * keeps each target graph's provenance in its own `graphId`-namespaced tables on a
- * shared backend, while a single `Provenance` schema serves all of them.
- */
-export function provenanceGraphId(targetGraphId: string): string {
-  return `${targetGraphId}::merge-provenance`;
-}
 
 /** Builds the sidecar provenance graph definition for a target graph. */
 function buildOwnedProvenanceGraph(targetGraphId: string) {
@@ -980,7 +972,7 @@ async function hasRowsUnderGraphId(
 ): Promise<boolean> {
   const schema = createSqlSchema(port.tableNames);
   const kindFilter =
-    scope === "any" ? sql.empty() : sql` AND kind <> ${PROVENANCE_KIND}`;
+    scope === "any" ? sql.empty() : sql` AND kind <> ${MERGE_PROVENANCE_KIND}`;
   // The entity tables first: every backend has them, so a failure here is a real
   // failure and propagates, and they are where an occupant is likeliest to be.
   if (await hasRowsInTable(port, schema.tables.nodes, graphId, kindFilter)) {
@@ -1127,7 +1119,7 @@ async function inspectSidecarContents(
   }
 
   let rowCount = 0;
-  for await (const row of readRowsOfKind(port, graphId, PROVENANCE_KIND)) {
+  for await (const row of readRowsOfKind(port, graphId, MERGE_PROVENANCE_KIND)) {
     if (!(await isOwnedProvenanceRow(row, targetGraphId))) {
       return "unrecognized-provenance";
     }

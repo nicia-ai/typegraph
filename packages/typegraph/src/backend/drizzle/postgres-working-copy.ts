@@ -65,6 +65,7 @@ import type { StoreOptions, WorkingCopyOptions } from "../../store/types";
 import { sha256Hex } from "../../utils/hash";
 import { err, ok, type Result } from "../../utils/result";
 import { settleAll } from "../../utils/settle-all";
+import { WORKING_COPY_LEDGER_TABLE } from "../copies-outside-graph";
 import { deriveBackend } from "../derive-backend";
 import type { TransactionLocalSetting } from "../transaction-local-settings";
 import type { VectorIndexType, VectorMetric } from "../types";
@@ -121,7 +122,6 @@ import {
   type PostgresTables,
 } from "./schema/postgres";
 
-const LEDGER = "typegraph_working_copy_allocations";
 /** Version 2 locators name the ledger schema; see {@link PostgresWorkingCopyLocator}. */
 const FORMAT_VERSION = 2;
 /** The released locator format, which names no ledger schema. */
@@ -228,8 +228,8 @@ type LedgerRelation = Readonly<{
 function ledgerIn(schema: string): LedgerRelation {
   return {
     schema,
-    name: sql`${sqlName(schema)}.${sqlName(LEDGER)}`,
-    ddlName: `${quoteDdlIdentifier(schema)}.${quoteDdlIdentifier(LEDGER)}`,
+    name: sql`${sqlName(schema)}.${sqlName(WORKING_COPY_LEDGER_TABLE)}`,
+    ddlName: `${quoteDdlIdentifier(schema)}.${quoteDdlIdentifier(WORKING_COPY_LEDGER_TABLE)}`,
   };
 }
 
@@ -1322,7 +1322,7 @@ async function observeControlLedger(
     Readonly<{ schema: string | null; ledger_schema: string | null }>
   >(
     control,
-    sql`SELECT current_schema() AS schema, (SELECT n.nspname::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass(${quoteDdlIdentifier(LEDGER)})) AS ledger_schema`,
+    sql`SELECT current_schema() AS schema, (SELECT n.nspname::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass(${quoteDdlIdentifier(WORKING_COPY_LEDGER_TABLE)})) AS ledger_schema`,
   );
   const currentSchema = observed[0]?.schema ?? "";
   const ledgerSchema = observed[0]?.ledger_schema ?? currentSchema;
