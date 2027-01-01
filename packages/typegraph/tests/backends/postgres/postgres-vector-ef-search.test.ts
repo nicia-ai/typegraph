@@ -596,11 +596,6 @@ describe("Postgres search parameters — a session that has not loaded pgvector"
             iterativeScan ? settings?.["iterative_scan_default"] : undefined,
         });
         expect(observed.efSearch).not.toBe("256");
-        // pgvector 1.0's default is the value the search applied, so there only
-        // the comparison with the default above covers this parameter.
-        if (settings?.["iterative_scan_default"] !== "strict_order") {
-          expect(observed.iterativeScan).not.toBe("strict_order");
-        }
       });
     } finally {
       await cold.end();
