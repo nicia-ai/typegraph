@@ -18,6 +18,7 @@ import type {
   SqlDialect,
 } from "../../types";
 import {
+  checkedOnRow,
   existingColumn as existingColumnFor,
   quotedColumn,
   rowsOf,
@@ -547,6 +548,11 @@ export function buildAtomicNodeClaimCleanupWithSchemaFence(
  * preimages. The timestamp predicate binds the side effect to rows changed by
  * this program; a stale fence or an already-deleted input therefore removes no
  * claim.
+ *
+ * The id list finds the claims, and each claim's node is then checked on its
+ * row. PostgreSQL must not turn that check into a join: it expects few claims
+ * or few nodes with this deletion time, and repeats the whole list, or every
+ * claim of the kind, for each row of the other side.
  */
 export function buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
   tables: Tables,
@@ -575,14 +581,16 @@ export function buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
         input.ids.map((id) => sql`${id}`),
         sql`, `,
       )})
-      AND EXISTS (
-        SELECT 1
-        FROM ${nodes}
-        WHERE ${nodes.graphId} = ${ownerColumn(uniques.graphId)}
-          AND ${nodes.kind} = ${ownerColumn(uniques.concreteKind)}
-          AND ${nodes.id} = ${ownerColumn(uniques.nodeId)}
-          AND ${nodes.deletedAt} = ${input.timestamp}
-      )
+      AND ${checkedOnRow(sql`
+        EXISTS (
+                SELECT 1
+                FROM ${nodes}
+                WHERE ${nodes.graphId} = ${ownerColumn(uniques.graphId)}
+                  AND ${nodes.kind} = ${ownerColumn(uniques.concreteKind)}
+                  AND ${nodes.id} = ${ownerColumn(uniques.nodeId)}
+                  AND ${checkedOnRow(sql`${nodes.deletedAt} = ${input.timestamp}`)}
+              )
+      `)}
   `;
 }
 
