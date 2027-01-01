@@ -19,9 +19,9 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
-  type BloodCsrTestMutationHook,
-  createBloodCsrAccelerator,
-  withBloodCsr,
+  createCsrAccelerator,
+  type CsrTestMutationHook,
+  withCsr,
 } from "../src";
 
 // Ontology-rich test graph exercising subClassOf, implies, inverseOf, and sameAs identity
@@ -181,12 +181,12 @@ const graphSpecArbitrary: fc.Arbitrary<GeneratedGraphSpec> = fc
 
 async function populateGeneratedGraph(
   spec: GeneratedGraphSpec,
-  mutationHook?: BloodCsrTestMutationHook,
+  mutationHook?: CsrTestMutationHook,
 ) {
   const { backend } = createLocalSqliteBackend();
   await backend.bootstrapTables?.();
   const baseStore = createStore(SemanticGraph, backend);
-  const { store: fastStore, accelerator } = withBloodCsr(baseStore, {
+  const { store: fastStore, accelerator } = withCsr(baseStore, {
     __testMutationHook: mutationHook,
   });
 
@@ -700,7 +700,7 @@ describe("Blood WASM Semantic CSR Differential Oracle", () => {
     const baseStore = createStore(SemanticGraph, backend, {
       revisionTracking: true,
     });
-    const { store: fastStore, accelerator } = withBloodCsr(baseStore);
+    const { store: fastStore, accelerator } = withCsr(baseStore);
 
     try {
       const a = await baseStore.nodes.Person.create(
@@ -769,8 +769,7 @@ describe("Blood WASM Semantic CSR Differential Oracle", () => {
     const { backend } = createLocalSqliteBackend();
     await backend.bootstrapTables?.();
     const baseStore = createStore(SemanticGraph, backend);
-    const { store: warmStore, accelerator: warmAccel } =
-      withBloodCsr(baseStore);
+    const { store: warmStore, accelerator: warmAccel } = withCsr(baseStore);
 
     try {
       const a = await baseStore.nodes.Person.create(
@@ -820,12 +819,12 @@ describe("Blood WASM Semantic CSR Differential Oracle", () => {
       expect(new TextDecoder().decode(snapshotBytes.subarray(0, 8))).toBe(
         "TGCSR002",
       );
-      const coldAccel = createBloodCsrAccelerator(baseStore, {
+      const coldAccel = createCsrAccelerator(baseStore, {
         syncMode: "manual",
       });
       await coldAccel.loadSnapshot(snapshotBytes);
 
-      const coldStore = withBloodCsr(baseStore, {
+      const coldStore = withCsr(baseStore, {
         syncMode: "manual",
       });
       await coldStore.accelerator.loadSnapshot(snapshotBytes);
@@ -852,7 +851,7 @@ describe("Blood WASM Semantic CSR Differential Oracle", () => {
     const { backend } = createLocalSqliteBackend();
     await backend.bootstrapTables?.();
     const baseStore = createStore(SemanticGraph, backend);
-    const { store: fastStore, accelerator } = withBloodCsr(baseStore);
+    const { store: fastStore, accelerator } = withCsr(baseStore);
 
     try {
       const a = await baseStore.nodes.Person.create(
@@ -895,7 +894,7 @@ describe("Blood WASM Semantic CSR Differential Oracle", () => {
     const { backend } = createLocalSqliteBackend();
     await backend.bootstrapTables?.();
     const baseStore = createStore(SemanticGraph, backend);
-    const { store: fastStore } = withBloodCsr(baseStore);
+    const { store: fastStore } = withCsr(baseStore);
 
     try {
       const a = await baseStore.nodes.Person.create(
@@ -968,7 +967,7 @@ describe("Blood WASM Semantic CSR Differential Oracle", () => {
     const { backend } = createLocalSqliteBackend();
     await backend.bootstrapTables?.();
     const baseStore = createStore(SemanticGraph, backend);
-    const { store: fastStore, accelerator } = withBloodCsr(baseStore);
+    const { store: fastStore, accelerator } = withCsr(baseStore);
 
     try {
       const a = await baseStore.nodes.Person.create(

@@ -1,8 +1,8 @@
 export {
-  type BloodCsrAccelerator,
-  type BloodCsrTestMutationHook,
-  createBloodCsrAccelerator,
-  type CreateBloodCsrAcceleratorOptions,
+  createCsrAccelerator,
+  type CreateCsrAcceleratorOptions,
+  type CsrAccelerator,
+  type CsrTestMutationHook,
   type HybridGraphRagFusionMode,
   type HybridGraphRagNodeResult,
   type HybridGraphRagOptions,
@@ -13,7 +13,7 @@ export {
   type VectorPrefilterMode,
   type VectorSearchOptions,
   type VectorSearchResult,
-  withBloodCsr,
+  withCsr,
 } from "./accelerator";
 export {
   loadSnapshotFromCacheOrR2,
@@ -26,35 +26,35 @@ export {
   type WorkersCacheLike,
 } from "./cloudflare-snapshot";
 export {
-  createDurableObjectBloodCsr,
-  type CreateDurableObjectBloodCsrOptions,
+  createDurableObjectCsr,
+  type CreateDurableObjectCsrOptions,
   type DurableObjectAlarmResult,
-  type DurableObjectBloodCsrHandle,
+  type DurableObjectCsrHandle,
   type DurableObjectPersistResult,
   type DurableObjectReadyResult,
   type DurableObjectSqlStorageLike,
 } from "./platforms/durable-object";
 export {
-  createNeonBloodCsr,
-  type CreateNeonBloodCsrOptions,
-  createPostgresBloodCsr,
-  type CreatePostgresBloodCsrOptions,
-  type NeonBloodCsrHandle,
-  type PostgresBloodCsrHandle,
+  createNeonCsr,
+  type CreateNeonCsrOptions,
+  createPostgresCsr,
+  type CreatePostgresCsrOptions,
+  type NeonCsrHandle,
+  type PostgresCsrHandle,
   type PostgresSnapshotLoadResult,
   type PostgresSnapshotSaveResult,
 } from "./platforms/postgres";
 export { type VectorMetricName } from "./schema-discovery";
 export {
-  type BloodCsrSyncMode,
-  type BloodCsrSyncStats,
+  type CsrSyncMode,
+  type CsrSyncStats,
   SemanticCsrSyncManager,
   type SemanticCsrSyncManagerOptions,
 } from "./sync-manager";
 export {
   type BatchTraverseQuerySpec,
-  BloodCsrStatusError,
-  BloodCsrWasmEngine,
+  CsrStatusError,
+  CsrWasmEngine,
   PREFILTER_AUTO,
   PREFILTER_BINARY,
   PREFILTER_NONE,

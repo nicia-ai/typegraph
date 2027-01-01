@@ -1,8 +1,8 @@
 {
-  "name": "@nicia-ai/typegraph-blood-csr",
+  "name": "@nicia-ai/typegraph-csr",
   "version": "0.0.1-experimental.0",
   "private": true,
-  "description": "Experimental Blood WASM SIMD128 Semantic CSR graph algorithm accelerator for TypeGraph.",
+  "description": "Experimental WebAssembly SIMD128 Semantic CSR graph, vector, and GraphRAG accelerator for TypeGraph.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -11,16 +11,16 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./wasm": "./wasm/blood_csr.wasm"
+    "./wasm": "./wasm/semantic_csr.wasm"
   },
   "files": [
     "dist",
-    "wasm/blood_csr.wasm",
+    "wasm/semantic_csr.wasm",
     "README.md"
   ],
   "scripts": {
     "build": "tsup src/index.ts --format esm --dts --clean --external @nicia-ai/typegraph --external node:fs/promises",
-    "build:wasm": "cd blood && blood build --target wasm32-unknown-unknown --emit cdylib -o ../wasm/blood_csr.wasm",
+    "build:wasm": "cd blood && blood build --target wasm32-unknown-unknown --emit cdylib -o ../wasm/semantic_csr.wasm",
     "typecheck": "tsc --noEmit --skipLibCheck",
     "lint": "eslint .",
     "test": "vitest run",

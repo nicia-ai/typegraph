@@ -5,9 +5,9 @@ import {
 } from "@nicia-ai/typegraph/store";
 
 import {
-  type BloodCsrAccelerator,
-  type CreateBloodCsrAcceleratorOptions,
-  withBloodCsr,
+  type CreateCsrAcceleratorOptions,
+  type CsrAccelerator,
+  withCsr,
 } from "../accelerator";
 import {
   loadSnapshotFromCacheOrR2,
@@ -17,7 +17,7 @@ import {
   type WorkersCacheLike,
 } from "../cloudflare-snapshot";
 
-const DEFAULT_POSTGRES_SNAPSHOT_TABLE = "_typegraph_blood_csr_snapshots";
+const DEFAULT_POSTGRES_SNAPSHOT_TABLE = "_typegraph_csr_snapshots";
 const SQL_IDENTIFIER_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const HEX_CHARS = "0123456789abcdef";
@@ -80,9 +80,9 @@ function isUndefinedTableError(error: unknown): boolean {
   return false;
 }
 
-export type CreatePostgresBloodCsrOptions = CreateBloodCsrAcceleratorOptions &
+export type CreatePostgresCsrOptions = CreateCsrAcceleratorOptions &
   Readonly<{
-    /** PostgreSQL `BYTEA` snapshot table name (default: `"_typegraph_blood_csr_snapshots"`). */
+    /** PostgreSQL `BYTEA` snapshot table name (default: `"_typegraph_csr_snapshots"`). */
     persistTable?: string | undefined;
   }>;
 
@@ -97,25 +97,24 @@ export type PostgresSnapshotLoadResult = Readonly<{
   revision: bigint;
 }>;
 
-export type PostgresBloodCsrHandle<
-  TStore extends AcceleratableStore<GraphDef>,
-> = Readonly<{
-  /** Accelerated Store facade (algorithms + `store.query()` & `store.batchOnce()` recursive pushdown). */
-  store: TStore;
-  /** Underlying Blood CSR accelerator (`vectorSearch`, `hybridGraphRag`, `localPersonalizedPageRank`, etc.). */
-  accelerator: BloodCsrAccelerator<TStore["graph"]>;
-  /** Provisions the `BYTEA` snapshot table idempotently. */
-  ensureSnapshotTable: () => Promise<void>;
-  /** Exports `.tgcsr` v2 and upserts it into PostgreSQL `BYTEA` using driver-portable hex encoding. */
-  saveSnapshotToPostgres: () => Promise<PostgresSnapshotSaveResult>;
-  /** Loads `.tgcsr` v2 from PostgreSQL `BYTEA` directly into WASM (0 V8 mirrors). */
-  loadSnapshotFromPostgres: () => Promise<PostgresSnapshotLoadResult>;
-  /** Deletes the persisted snapshot row for this graph from PostgreSQL. */
-  deleteSnapshotFromPostgres: () => Promise<void>;
-}>;
+export type PostgresCsrHandle<TStore extends AcceleratableStore<GraphDef>> =
+  Readonly<{
+    /** Accelerated Store facade (algorithms + `store.query()` & `store.batchOnce()` recursive pushdown). */
+    store: TStore;
+    /** Underlying CSR accelerator (`vectorSearch`, `hybridGraphRag`, `localPersonalizedPageRank`, etc.). */
+    accelerator: CsrAccelerator<TStore["graph"]>;
+    /** Provisions the `BYTEA` snapshot table idempotently. */
+    ensureSnapshotTable: () => Promise<void>;
+    /** Exports `.tgcsr` v2 and upserts it into PostgreSQL `BYTEA` using driver-portable hex encoding. */
+    saveSnapshotToPostgres: () => Promise<PostgresSnapshotSaveResult>;
+    /** Loads `.tgcsr` v2 from PostgreSQL `BYTEA` directly into WASM (0 V8 mirrors). */
+    loadSnapshotFromPostgres: () => Promise<PostgresSnapshotLoadResult>;
+    /** Deletes the persisted snapshot row for this graph from PostgreSQL. */
+    deleteSnapshotFromPostgres: () => Promise<void>;
+  }>;
 
 /**
- * Turnkey PostgreSQL & PGlite wrapper for `@nicia-ai/typegraph-blood-csr`:
+ * Turnkey PostgreSQL & PGlite wrapper for `@nicia-ai/typegraph-csr`:
  *
  * - Accelerates `store.algorithms.*`, `vectorSearch`, `hybridGraphRag`, and
  *   `store.query()` / `store.batchOnce()` recursive pushdown (breaking PostgreSQL's
@@ -124,16 +123,14 @@ export type PostgresBloodCsrHandle<
  *   / `encode(payload, 'hex')`) verified across PGlite, `node-postgres`, `postgres.js`,
  *   and `neon-http`.
  */
-export function createPostgresBloodCsr<
-  TStore extends AcceleratableStore<GraphDef>,
->(
+export function createPostgresCsr<TStore extends AcceleratableStore<GraphDef>>(
   baseStore: TStore,
-  options: CreatePostgresBloodCsrOptions = {},
-): PostgresBloodCsrHandle<TStore> {
+  options: CreatePostgresCsrOptions = {},
+): PostgresCsrHandle<TStore> {
   const tableName = validateTableName(
     options.persistTable ?? DEFAULT_POSTGRES_SNAPSHOT_TABLE,
   );
-  const { store, accelerator } = withBloodCsr(baseStore, {
+  const { store, accelerator } = withCsr(baseStore, {
     ...options,
     syncMode: options.syncMode ?? "auto",
   });
@@ -143,7 +140,7 @@ export function createPostgresBloodCsr<
   function requireExecuteRaw(): NonNullable<typeof ctx.backend.executeRaw> {
     if (ctx.backend.executeRaw === undefined) {
       throw new ConfigurationError(
-        "PostgreSQL Blood CSR snapshot persistence requires backend.executeRaw support.",
+        "PostgreSQL CSR snapshot persistence requires backend.executeRaw support.",
         { graphId, persistTable: tableName },
       );
     }
@@ -242,13 +239,13 @@ export function createPostgresBloodCsr<
   };
 }
 
-export type CreateNeonBloodCsrOptions = CreatePostgresBloodCsrOptions &
+export type CreateNeonCsrOptions = CreatePostgresCsrOptions &
   Readonly<{
     /** Optional Cloudflare R2 bucket for edge `.tgcsr` v2 distribution (Neon + Workers). */
     r2?: R2SnapshotBucket | undefined;
     /** Optional Workers Cache API (`caches.default`) layered in front of R2. */
     cache?: WorkersCacheLike | undefined;
-    /** Object key inside `r2` (defaults to `typegraph-blood-csr/${graphId}.tgcsr`). */
+    /** Object key inside `r2` (defaults to `typegraph-csr/${graphId}.tgcsr`). */
     snapshotKey?: string | undefined;
     /** Workers Cache API TTL in seconds (default: 300). */
     cacheTtlSeconds?: number | undefined;
@@ -256,8 +253,8 @@ export type CreateNeonBloodCsrOptions = CreatePostgresBloodCsrOptions &
     cacheUrl?: string | undefined;
   }>;
 
-export type NeonBloodCsrHandle<TStore extends AcceleratableStore<GraphDef>> =
-  PostgresBloodCsrHandle<TStore> &
+export type NeonCsrHandle<TStore extends AcceleratableStore<GraphDef>> =
+  PostgresCsrHandle<TStore> &
     Readonly<{
       /** Saves `.tgcsr` v2 to R2 + Cache API (when `r2` is configured) or Postgres `BYTEA` otherwise. */
       saveSnapshot: () => Promise<
@@ -271,7 +268,7 @@ export type NeonBloodCsrHandle<TStore extends AcceleratableStore<GraphDef>> =
     }>;
 
 /**
- * Turnkey Neon Serverless & `neon-http` wrapper for `@nicia-ai/typegraph-blood-csr`:
+ * Turnkey Neon Serverless & `neon-http` wrapper for `@nicia-ai/typegraph-csr`:
  *
  * - Unlocks whole-graph analytics (`pageRank`, `personalizedPageRank`,
  *   `weaklyConnectedComponents`, `labelPropagation`), `vectorSearch`,
@@ -281,18 +278,18 @@ export type NeonBloodCsrHandle<TStore extends AcceleratableStore<GraphDef>> =
  *   lightweight fingerprint otherwise) and supports both Edge R2 + Cache API and
  *   PostgreSQL `BYTEA` snapshot persistence.
  */
-export function createNeonBloodCsr<TStore extends AcceleratableStore<GraphDef>>(
+export function createNeonCsr<TStore extends AcceleratableStore<GraphDef>>(
   baseStore: TStore,
-  options: CreateNeonBloodCsrOptions = {},
-): NeonBloodCsrHandle<TStore> {
-  const pgHandle = createPostgresBloodCsr(baseStore, {
+  options: CreateNeonCsrOptions = {},
+): NeonCsrHandle<TStore> {
+  const pgHandle = createPostgresCsr(baseStore, {
     ...options,
     syncMode: options.syncMode ?? "auto",
   });
   const r2Bucket = options.r2;
   const cache = options.cache;
   const snapshotKey =
-    options.snapshotKey ?? `typegraph-blood-csr/${baseStore.graphId}.tgcsr`;
+    options.snapshotKey ?? `typegraph-csr/${baseStore.graphId}.tgcsr`;
 
   async function saveSnapshot(): Promise<
     Readonly<{ key: string; byteLength: number }> | PostgresSnapshotSaveResult

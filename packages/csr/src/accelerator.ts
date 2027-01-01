@@ -38,7 +38,7 @@ import {
   withGraphAccelerator,
 } from "@nicia-ai/typegraph/store";
 
-import { createBloodCsrQueryPushdown } from "./query-pushdown";
+import { createCsrQueryPushdown } from "./query-pushdown";
 import {
   classifyWeightValue,
   compareCodePoints,
@@ -47,13 +47,13 @@ import {
   type VectorMetricName,
 } from "./schema-discovery";
 import {
-  type BloodCsrSyncMode,
-  type BloodCsrSyncStats,
+  type CsrSyncMode,
+  type CsrSyncStats,
   entityKey,
   SemanticCsrSyncManager,
 } from "./sync-manager";
 import {
-  BloodCsrStatusError,
+  CsrStatusError,
   type DecodedEntityRef,
   FUSION_RRF,
   FUSION_WEIGHTED_SUM,
@@ -96,13 +96,13 @@ const UNHANDLED: AcceleratorOutcome<never> = { handled: false };
  * Optional test hook used by the load-bearing differential oracle to inject a
  * deliberate divergence (e.g. corrupting a bitmask) and prove the oracle fails.
  */
-export type BloodCsrTestMutationHook = Readonly<{
+export type CsrTestMutationHook = Readonly<{
   mutateEdgeMasks?: (
     masks: Readonly<{ fwdMask: bigint; invMask: bigint }>,
   ) => Readonly<{ fwdMask: bigint; invMask: bigint }>;
 }>;
 
-export type CreateBloodCsrAcceleratorOptions = WasmSource &
+export type CreateCsrAcceleratorOptions = WasmSource &
   Readonly<{
     /**
      * `"auto"` (default) keeps the CSR synchronized automatically via
@@ -113,7 +113,7 @@ export type CreateBloodCsrAcceleratorOptions = WasmSource &
      * without issuing per-query SQL checks (ideal for cold-started Durable
      * Objects).
      */
-    syncMode?: BloodCsrSyncMode | undefined;
+    syncMode?: CsrSyncMode | undefined;
     /**
      * Additional edge property names to store as WASM-resident columnar f64
      * weight sidecars beyond numeric properties auto-discovered from Zod edge
@@ -128,11 +128,11 @@ export type CreateBloodCsrAcceleratorOptions = WasmSource &
     vectorField?: string | undefined;
     /**
      * Enables `store.query()` and `store.batchOnce()` recursive traversal
-     * pushdown into Blood WASM + single-statement flat SQL hydration (default: `true`).
+     * pushdown into WASM + single-statement flat SQL hydration (default: `true`).
      */
     enableQueryPushdown?: boolean | undefined;
     /** Internal test hook for load-bearing mutation checks. */
-    __testMutationHook?: BloodCsrTestMutationHook | undefined;
+    __testMutationHook?: CsrTestMutationHook | undefined;
   }>;
 
 export type VectorPrefilterMode = "auto" | "binary" | "none";
@@ -306,7 +306,7 @@ export type LocalPersonalizedPageRankOptions<G extends GraphDef = GraphDef> =
     defaultWeight?: number | undefined;
   }>;
 
-export type BloodCsrAccelerator<G extends GraphDef = GraphDef> =
+export type CsrAccelerator<G extends GraphDef = GraphDef> =
   GraphAlgorithmAccelerator<G> &
     Readonly<{
       /** Exports a self-contained 16-byte-aligned `.tgcsr` v2 (`"TGCSR002"`) binary snapshot. */
@@ -337,7 +337,7 @@ export type BloodCsrAccelerator<G extends GraphDef = GraphDef> =
       hybridGraphRag: (
         options: HybridGraphRagOptions<G>,
       ) => Promise<HybridGraphRagResult>;
-      /** Counts undirected triangles using Blood's SIMD128 sorted intersection kernel. */
+      /** Counts undirected triangles using the SIMD128 sorted intersection kernel. */
       triangleCount: (
         options?: Readonly<{
           edges?: readonly string[];
@@ -346,13 +346,13 @@ export type BloodCsrAccelerator<G extends GraphDef = GraphDef> =
           resolveIdentity?: boolean;
         }>,
       ) => Promise<number>;
-      /** Direct access to Blood's SIMD128 sorted u32 intersection primitive. */
+      /** Direct access to the SIMD128 sorted u32 intersection primitive. */
       intersectSortedU32: (
         a: Uint32Array,
         b: Uint32Array,
       ) => Promise<Uint32Array>;
       /** Runtime sync, memory, string arena, vector, and circuit-breaker statistics. */
-      stats: () => BloodCsrSyncStats;
+      stats: () => CsrSyncStats;
       /** Test hook: forces the next WASM invocation to trip the latch circuit breaker. */
       forceTrapForTesting: () => void;
     }>;
@@ -524,7 +524,7 @@ async function resolveAuditedEdgeWeights(
   const engine = sync.engine;
   const handle = sync.handle;
   if (engine === undefined || handle === 0n) {
-    throw new Error("Blood CSR engine is not initialized");
+    throw new Error("CSR engine is not initialized");
   }
 
   const colIndex = sync.weightColumnIndex(weightProperty);
@@ -727,7 +727,7 @@ function assertWithinBitmaskCapacity(
 ): void {
   if (!sync.exceedsBitmaskCapacity) return;
   throw new ConfigurationError(
-    `Blood CSR ${operation} supports at most 64 node kinds and 64 edge kinds (graph has ${sync.nodeKindNames.length} node kinds and ${sync.edgeKindNames.length} edge kinds).`,
+    `CSR ${operation} supports at most 64 node kinds and 64 edge kinds (graph has ${sync.nodeKindNames.length} node kinds and ${sync.edgeKindNames.length} edge kinds).`,
     {
       operation,
       nodeKindCount: sync.nodeKindNames.length,
@@ -757,7 +757,7 @@ function resolveHydratedVectorColumn(
   }
   if (requestedField !== undefined && requestedField !== vecCol.field) {
     throw new ConfigurationError(
-      `${operation} requested vector field "${requestedField}", but Blood CSR is hydrated with vector column "${vecCol.field}".`,
+      `${operation} requested vector field "${requestedField}", but CSR is hydrated with vector column "${vecCol.field}".`,
       {
         operation,
         requestedField,
@@ -819,7 +819,7 @@ function resolveMasks(
   edges: readonly string[],
   direction: TraversalDirection,
   expandOntology: boolean | undefined,
-  mutationHook: BloodCsrTestMutationHook | undefined,
+  mutationHook: CsrTestMutationHook | undefined,
 ): Readonly<{
   fwdMask: bigint;
   invMask: bigint;
@@ -838,12 +838,12 @@ function resolveMasks(
 }
 
 /**
- * Creates a Blood WASM SIMD128 Semantic CSR accelerator bound to `store`.
+ * Creates a WebAssembly SIMD128 Semantic CSR accelerator bound to `store`.
  */
-export function createBloodCsrAccelerator<G extends GraphDef>(
+export function createCsrAccelerator<G extends GraphDef>(
   store: AcceleratableStore<G>,
-  options: CreateBloodCsrAcceleratorOptions = {},
-): BloodCsrAccelerator<G> {
+  options: CreateCsrAcceleratorOptions = {},
+): CsrAccelerator<G> {
   const sync = new SemanticCsrSyncManager(store.graph, options);
   const mutationHook = options.__testMutationHook;
 
@@ -874,7 +874,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
   }> {
     const engine = sync.engine;
     if (engine === undefined || sync.handle === 0n) {
-      throw new Error("Blood CSR engine is not initialized");
+      throw new Error("CSR engine is not initialized");
     }
     return { engine, handle: sync.handle };
   }
@@ -882,7 +882,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
   const queryPushdown =
     options.enableQueryPushdown === false ?
       undefined
-    : createBloodCsrQueryPushdown(sync);
+    : createCsrQueryPushdown(sync);
 
   return {
     ...(queryPushdown === undefined ? {} : { queryPushdown }),
@@ -1228,7 +1228,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
           }));
         } catch (error) {
           if (
-            error instanceof BloodCsrStatusError &&
+            error instanceof CsrStatusError &&
             error.status === STATUS_NO_CONVERGENCE
           ) {
             throw new GraphAlgorithmConvergenceError("pageRank", maxIters);
@@ -1343,7 +1343,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
             score: entry.score,
           }));
         } catch (error) {
-          if (error instanceof BloodCsrStatusError) {
+          if (error instanceof CsrStatusError) {
             if (error.status === STATUS_NO_CONVERGENCE) {
               throw new GraphAlgorithmConvergenceError(
                 "personalizedPageRank",
@@ -1567,7 +1567,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
           return result;
         } catch (error) {
           if (
-            error instanceof BloodCsrStatusError &&
+            error instanceof CsrStatusError &&
             error.status === STATUS_SEARCH_LIMIT
           ) {
             throw new GraphAlgorithmSearchLimitError(
@@ -1632,7 +1632,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
             };
           });
         } catch (error) {
-          if (error instanceof BloodCsrStatusError) {
+          if (error instanceof CsrStatusError) {
             if (error.status === STATUS_OSCILLATING) {
               throw new GraphAlgorithmConvergenceError(
                 "labelPropagation",
@@ -2005,7 +2005,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
           });
         } catch (error) {
           if (
-            error instanceof BloodCsrStatusError &&
+            error instanceof CsrStatusError &&
             error.status === STATUS_NO_CONVERGENCE
           ) {
             throw new GraphAlgorithmConvergenceError(
@@ -2203,20 +2203,17 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
 }
 
 /**
- * Convenience helper: creates a Blood WASM Semantic CSR accelerator and
+ * Convenience helper: creates a WebAssembly Semantic CSR accelerator and
  * attaches it to `store` via {@link withGraphAccelerator}.
  */
-export function withBloodCsr<TStore extends AcceleratableStore<GraphDef>>(
+export function withCsr<TStore extends AcceleratableStore<GraphDef>>(
   store: TStore,
-  options?: CreateBloodCsrAcceleratorOptions,
+  options?: CreateCsrAcceleratorOptions,
 ): Readonly<{
   store: TStore;
-  accelerator: BloodCsrAccelerator<TStore["graph"]>;
+  accelerator: CsrAccelerator<TStore["graph"]>;
 }> {
-  const accelerator = createBloodCsrAccelerator<TStore["graph"]>(
-    store,
-    options,
-  );
+  const accelerator = createCsrAccelerator<TStore["graph"]>(store, options);
   return {
     store: withGraphAccelerator(store, accelerator),
     accelerator,

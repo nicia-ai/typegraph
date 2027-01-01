@@ -772,10 +772,10 @@ async function executePreparedBatch(
 }
 
 /**
- * Builds the `GraphQueryPushdownAccelerator` backed by Blood WASM's
+ * Builds the `GraphQueryPushdownAccelerator` backed by the WASM
  * `csr_batch_traverse` kernel + single-statement flat SQL node hydration.
  */
-export function createBloodCsrQueryPushdown(
+export function createCsrQueryPushdown(
   sync: SemanticCsrSyncManager,
 ): GraphQueryPushdownAccelerator {
   return {

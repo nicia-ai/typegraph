@@ -2,12 +2,12 @@ import { ConfigurationError, type GraphDef } from "@nicia-ai/typegraph";
 import type { AcceleratableStore } from "@nicia-ai/typegraph/store";
 
 import {
-  type BloodCsrAccelerator,
-  type CreateBloodCsrAcceleratorOptions,
-  withBloodCsr,
+  type CreateCsrAcceleratorOptions,
+  type CsrAccelerator,
+  withCsr,
 } from "../accelerator";
 
-const DEFAULT_SNAPSHOT_TABLE = "_typegraph_blood_csr_chunks";
+const DEFAULT_SNAPSHOT_TABLE = "_typegraph_csr_chunks";
 const DEFAULT_CHUNK_BYTES = 512 * 1024;
 const MIN_CHUNK_BYTES = 1024;
 const MAX_CHUNK_BYTES = 1_500_000;
@@ -72,22 +72,21 @@ export type DurableObjectSqlStorageLike = Readonly<{
   setAlarm?: (scheduledTime: number | Date) => Promise<void>;
 }>;
 
-export type CreateDurableObjectBloodCsrOptions =
-  CreateBloodCsrAcceleratorOptions &
-    Readonly<{
-      /** Chunked DO SQLite snapshot table name (default: `"_typegraph_blood_csr_chunks"`). */
-      snapshotTableName?: string | undefined;
-      /** Maximum bytes per BLOB chunk row (default: `512 KiB`, safely below DO SQLite's 2 MiB limit). */
-      chunkBytes?: number | undefined;
-      /** Auto-hydrate from SQL when no snapshot exists on cold start (default: `true`). */
-      autoHydrate?: boolean | undefined;
-      /**
-       * Opt-in debounce delay (ms) for automatically calling `storage.setAlarm(...)`
-       * after a store mutation marks the CSR dirty. Default `undefined` (never
-       * touches the Durable Object alarm slot unless explicitly configured).
-       */
-      alarmDelayMs?: number | undefined;
-    }>;
+export type CreateDurableObjectCsrOptions = CreateCsrAcceleratorOptions &
+  Readonly<{
+    /** Chunked DO SQLite snapshot table name (default: `"_typegraph_csr_chunks"`). */
+    snapshotTableName?: string | undefined;
+    /** Maximum bytes per BLOB chunk row (default: `512 KiB`, safely below DO SQLite's 2 MiB limit). */
+    chunkBytes?: number | undefined;
+    /** Auto-hydrate from SQL when no snapshot exists on cold start (default: `true`). */
+    autoHydrate?: boolean | undefined;
+    /**
+     * Opt-in debounce delay (ms) for automatically calling `storage.setAlarm(...)`
+     * after a store mutation marks the CSR dirty. Default `undefined` (never
+     * touches the Durable Object alarm slot unless explicitly configured).
+     */
+    alarmDelayMs?: number | undefined;
+  }>;
 
 export type DurableObjectReadyResult = Readonly<{
   source: "snapshot" | "hydrated" | "empty";
@@ -106,13 +105,13 @@ export type DurableObjectAlarmResult = Readonly<{
   chunks: number;
 }>;
 
-export type DurableObjectBloodCsrHandle<
+export type DurableObjectCsrHandle<
   TStore extends AcceleratableStore<GraphDef>,
 > = Readonly<{
   /** Accelerated Store facade with automatic cold-start load, query pushdown, and write-through dirty tracking. */
   store: TStore;
-  /** Underlying Blood CSR accelerator (also cold-start aware). */
-  accelerator: BloodCsrAccelerator<TStore["graph"]>;
+  /** Underlying CSR accelerator (also cold-start aware). */
+  accelerator: CsrAccelerator<TStore["graph"]>;
   /** Provisions the chunked snapshot table and cold-loads `.tgcsr` v2 if present (idempotent). */
   ready: () => Promise<DurableObjectReadyResult>;
   /** Exports the current `.tgcsr` v2 snapshot and atomically persists chunked BLOB rows into DO SQLite. */
@@ -238,7 +237,7 @@ function wrapCollectionMap<T extends object>(
 }
 
 /**
- * Turnkey Cloudflare Durable Object wrapper for `@nicia-ai/typegraph-blood-csr`:
+ * Turnkey Cloudflare Durable Object wrapper for `@nicia-ai/typegraph-csr`:
  *
  * - Auto-provisions a chunked DO SQLite BLOB table (`512 KiB` chunks).
  * - Cold-loads `.tgcsr` v2 automatically on first read (~4–10 ms) with 0 SQL on clean reads.
@@ -247,13 +246,13 @@ function wrapCollectionMap<T extends object>(
  *   is installed, or re-hydrates otherwise).
  * - Flushes `.tgcsr` v2 snapshots off the request path via `persist()` / `onAlarm()`.
  */
-export function createDurableObjectBloodCsr<
+export function createDurableObjectCsr<
   TStore extends AcceleratableStore<GraphDef>,
 >(
   baseStore: TStore,
   storage: DurableObjectSqlStorageLike,
-  options: CreateDurableObjectBloodCsrOptions = {},
-): DurableObjectBloodCsrHandle<TStore> {
+  options: CreateDurableObjectCsrOptions = {},
+): DurableObjectCsrHandle<TStore> {
   const tableName = validateTableName(
     options.snapshotTableName ?? DEFAULT_SNAPSHOT_TABLE,
   );
@@ -272,7 +271,7 @@ export function createDurableObjectBloodCsr<
     );
   }
 
-  const { store: innerStore, accelerator: innerAccelerator } = withBloodCsr(
+  const { store: innerStore, accelerator: innerAccelerator } = withCsr(
     baseStore,
     {
       ...options,
@@ -408,7 +407,7 @@ export function createDurableObjectBloodCsr<
   }
 
   // Wrap accelerator methods so cold-start ready() runs automatically before reads
-  const accelerator: BloodCsrAccelerator<TStore["graph"]> = new Proxy(
+  const accelerator: CsrAccelerator<TStore["graph"]> = new Proxy(
     innerAccelerator,
     {
       get(object, property) {

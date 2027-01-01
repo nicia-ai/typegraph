@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 
-export class BloodCsrDO extends DurableObject {
+export class SemanticCsrDO extends DurableObject {
   async ping(): Promise<string> {
     return "ok";
   }
@@ -8,6 +8,6 @@ export class BloodCsrDO extends DurableObject {
 
 export default {
   fetch(): Response {
-    return new Response("typegraph blood-csr do-sqlite test worker");
+    return new Response("typegraph csr do-sqlite test worker");
   },
 };

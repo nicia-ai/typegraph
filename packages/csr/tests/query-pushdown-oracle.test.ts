@@ -16,9 +16,12 @@ import fc from "fast-check";
 import { beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { createPostgresBloodCsr, withBloodCsr } from "../src";
+import { createPostgresCsr, withCsr } from "../src";
 
-const WASM_PATH = path.resolve(import.meta.dirname, "../wasm/blood_csr.wasm");
+const WASM_PATH = path.resolve(
+  import.meta.dirname,
+  "../wasm/semantic_csr.wasm",
+);
 
 const Entity = defineNode("Entity", {
   schema: z.object({
@@ -132,7 +135,7 @@ describe("store.query() & store.batchOnce() recursive traversal pushdown", () =>
         const minHops = Math.min(scenario.minHops, scenario.maxHops);
         const maxHops = Math.max(scenario.minHops, scenario.maxHops);
         const baseStore = await createLocalSqliteStore(PushdownGraph);
-        const { store: fastStore } = withBloodCsr(baseStore, { wasmBytes });
+        const { store: fastStore } = withCsr(baseStore, { wasmBytes });
 
         const names = [
           "Alpha",
@@ -353,7 +356,7 @@ describe("store.query() & store.batchOnce() recursive traversal pushdown", () =>
       ).rejects.toThrow(ConfigurationError);
 
       // 2. Blood CSR executes all 50 recursive queries in 1 WASM call + 1 flat SQL query!
-      const pgCsr = createPostgresBloodCsr(baseStore, {
+      const pgCsr = createPostgresCsr(baseStore, {
         wasmBytes,
         syncMode: "manual",
       });

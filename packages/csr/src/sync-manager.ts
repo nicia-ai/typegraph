@@ -24,7 +24,7 @@ import {
   parseAndQuantizeEmbeddingSq8,
 } from "./schema-discovery";
 import {
-  BloodCsrWasmEngine,
+  CsrWasmEngine,
   type DecodedEntityRef,
   type WasmSource,
 } from "./wasm-bridge";
@@ -32,9 +32,9 @@ import {
 const MAX_BITMASK_KINDS = 64;
 const utf8Encoder = new TextEncoder();
 
-export type BloodCsrSyncMode = "auto" | "manual";
+export type CsrSyncMode = "auto" | "manual";
 
-export type BloodCsrSyncStats = Readonly<{
+export type CsrSyncStats = Readonly<{
   hydrations: number;
   deltaSyncs: number;
   cacheHits: number;
@@ -199,7 +199,7 @@ function createByteWriter(initialCapacity: number): ByteBufferWriter {
 
 export type SemanticCsrSyncManagerOptions = WasmSource &
   Readonly<{
-    syncMode?: BloodCsrSyncMode | undefined;
+    syncMode?: CsrSyncMode | undefined;
     weightProperties?: readonly string[] | undefined;
     vectorField?: string | undefined;
   }>;
@@ -207,7 +207,7 @@ export type SemanticCsrSyncManagerOptions = WasmSource &
 export class SemanticCsrSyncManager {
   readonly #graphId: string;
   readonly #wasmSource: WasmSource;
-  readonly #syncMode: BloodCsrSyncMode;
+  readonly #syncMode: CsrSyncMode;
   #nodeKindNames: readonly string[];
   #edgeKindNames: readonly string[];
   #nodeKindToBit: ReadonlyMap<string, number>;
@@ -217,7 +217,7 @@ export class SemanticCsrSyncManager {
   #vectorColumn: DiscoveredVectorColumn | undefined;
   readonly exceedsBitmaskCapacity: boolean;
 
-  #engine: BloodCsrWasmEngine | undefined;
+  #engine: CsrWasmEngine | undefined;
   #handle = 0n;
   #revision = 0n;
   #journalRowCount = 0;
@@ -256,11 +256,11 @@ export class SemanticCsrSyncManager {
     this.#vectorColumn = discoverVectorColumn(graph, options.vectorField);
   }
 
-  async ensureEngine(): Promise<BloodCsrWasmEngine> {
+  async ensureEngine(): Promise<CsrWasmEngine> {
     if (this.#engine !== undefined && !this.#engine.isLatched) {
       return this.#engine;
     }
-    this.#engine = await BloodCsrWasmEngine.instantiate(this.#wasmSource);
+    this.#engine = await CsrWasmEngine.instantiate(this.#wasmSource);
     this.#handle = 0n;
     return this.#engine;
   }
@@ -272,7 +272,7 @@ export class SemanticCsrSyncManager {
     this.#lastFingerprint = undefined;
   }
 
-  get engine(): BloodCsrWasmEngine | undefined {
+  get engine(): CsrWasmEngine | undefined {
     return this.#engine;
   }
 
@@ -306,7 +306,7 @@ export class SemanticCsrSyncManager {
     return this.#engine.edgeCount(this.#handle);
   }
 
-  getStats(): BloodCsrSyncStats {
+  getStats(): CsrSyncStats {
     if (
       this.#engine !== undefined &&
       this.#handle !== 0n &&
@@ -454,7 +454,7 @@ export class SemanticCsrSyncManager {
   exportCsrBytes(): Uint8Array {
     if (this.#engine === undefined || this.#handle === 0n) {
       throw new Error(
-        "Blood CSR snapshot is not hydrated yet. Run an algorithm or call sync() before exporting.",
+        "CSR snapshot is not hydrated yet. Run an algorithm or call sync() before exporting.",
       );
     }
     return this.#engine.exportSnapshot(this.#handle);
@@ -479,7 +479,7 @@ export class SemanticCsrSyncManager {
     if (info.graphId !== this.#graphId) {
       engine.drop(newHandle);
       throw new Error(
-        `Blood CSR snapshot graphId mismatch: expected "${this.#graphId}", got "${info.graphId}".`,
+        `CSR snapshot graphId mismatch: expected "${this.#graphId}", got "${info.graphId}".`,
       );
     }
     if (this.#handle !== 0n) {

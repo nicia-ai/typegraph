@@ -3,7 +3,7 @@
 
 import type { GraphDef } from "@nicia-ai/typegraph";
 
-import type { BloodCsrAccelerator } from "./accelerator";
+import type { CsrAccelerator } from "./accelerator";
 
 const DEFAULT_CACHE_TTL_SECONDS = 300;
 const SNAPSHOT_CONTENT_TYPE = "application/octet-stream";
@@ -75,7 +75,7 @@ function resolveCacheKeyUrl(key: string, cacheUrl?: string): string {
  * Workers PoP Cache API entry.
  */
 export async function saveSnapshotToR2AndCache<G extends GraphDef>(
-  accelerator: Pick<BloodCsrAccelerator<G>, "exportSnapshot">,
+  accelerator: Pick<CsrAccelerator<G>, "exportSnapshot">,
   options: SaveSnapshotToR2Options,
 ): Promise<Readonly<{ key: string; byteLength: number }>> {
   const bytes = accelerator.exportSnapshot();
@@ -112,7 +112,7 @@ export async function saveSnapshotToR2AndCache<G extends GraphDef>(
  * when no snapshot exists yet so the caller can fall back to SQL hydration.
  */
 export async function loadSnapshotFromCacheOrR2<G extends GraphDef>(
-  accelerator: Pick<BloodCsrAccelerator<G>, "loadSnapshot">,
+  accelerator: Pick<CsrAccelerator<G>, "loadSnapshot">,
   options: LoadSnapshotFromCacheOrR2Options,
 ): Promise<LoadSnapshotFromCacheOrR2Result> {
   const cacheRequest =

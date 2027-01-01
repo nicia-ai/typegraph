@@ -19,13 +19,16 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
-  createNeonBloodCsr,
-  createPostgresBloodCsr,
+  createNeonCsr,
+  createPostgresCsr,
   type R2SnapshotBucket,
   type WorkersCacheLike,
 } from "../src";
 
-const WASM_PATH = path.resolve(import.meta.dirname, "../wasm/blood_csr.wasm");
+const WASM_PATH = path.resolve(
+  import.meta.dirname,
+  "../wasm/semantic_csr.wasm",
+);
 
 const DIMS = 16;
 
@@ -183,7 +186,7 @@ describe("PostgreSQL, PGlite, & Neon Blood CSR platform wrappers", () => {
       );
 
       // 1. Hydrate & persist snapshot into PostgreSQL BYTEA table
-      const writer = createPostgresBloodCsr(baseStore, {
+      const writer = createPostgresCsr(baseStore, {
         wasmBytes,
         persistTable: "_test_blood_csr_snaps",
       });
@@ -196,7 +199,7 @@ describe("PostgreSQL, PGlite, & Neon Blood CSR platform wrappers", () => {
       expect(saved.bytes).toBeGreaterThan(64);
 
       // 2. Brand-new cold instance loads directly from Postgres BYTEA in manual mode
-      const cold = createPostgresBloodCsr(baseStore, {
+      const cold = createPostgresCsr(baseStore, {
         wasmBytes,
         syncMode: "manual",
         persistTable: "_test_blood_csr_snaps",
@@ -331,9 +334,9 @@ describe("PostgreSQL, PGlite, & Neon Blood CSR platform wrappers", () => {
         rawStore.algorithms.labelPropagation({ edges: ["cites"] }),
       ).rejects.toThrow(UnsupportedBackendCapabilityError);
 
-      // 2. createNeonBloodCsr unlocks ALL of them + vectorSearch + hybridGraphRag + R2/Cache!
+      // 2. createNeonCsr unlocks ALL of them + vectorSearch + hybridGraphRag + R2/Cache!
       const { r2, cache, counts } = createInMemoryR2AndCache();
-      const neon = createNeonBloodCsr(rawStore, {
+      const neon = createNeonCsr(rawStore, {
         wasmBytes,
         r2,
         cache,
@@ -382,11 +385,11 @@ describe("PostgreSQL, PGlite, & Neon Blood CSR platform wrappers", () => {
       expect(rag.results).toHaveLength(3);
       expect(rag.subgraph.hydratedNodes).toHaveLength(3);
 
-      // Verify R2 + Cache API save/load helper on createNeonBloodCsr
+      // Verify R2 + Cache API save/load helper on createNeonCsr
       await neon.saveSnapshot();
       expect(counts.r2Puts).toBe(1);
 
-      const coldNeon = createNeonBloodCsr(rawStore, {
+      const coldNeon = createNeonCsr(rawStore, {
         wasmBytes,
         r2,
         cache,

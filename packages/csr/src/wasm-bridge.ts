@@ -1,4 +1,4 @@
-// Portable WebAssembly bridge + latch circuit breaker for Blood Semantic CSR v2.
+// Portable WebAssembly bridge + latch circuit breaker for Semantic CSR v2.
 
 export const STATUS_OK = 0;
 export const STATUS_INVALID_HANDLE = 1;
@@ -40,24 +40,24 @@ const utf8Decoder = new TextDecoder();
 export class WasmTrappedError extends Error {
   readonly operation: string;
   constructor(operation: string, cause: unknown) {
-    super(`Blood CSR WASM trapped during ${operation}`, { cause });
+    super(`CSR WASM trapped during ${operation}`, { cause });
     this.name = "WasmTrappedError";
     this.operation = operation;
   }
 }
 
-export class BloodCsrStatusError extends Error {
+export class CsrStatusError extends Error {
   readonly status: number;
   readonly operation: string;
   constructor(operation: string, status: number) {
-    super(`Blood CSR ${operation} failed with status code ${status}`);
-    this.name = "BloodCsrStatusError";
+    super(`CSR ${operation} failed with status code ${status}`);
+    this.name = "CsrStatusError";
     this.operation = operation;
     this.status = status;
   }
 }
 
-type BloodCsrExports = Readonly<{
+type CsrWasmExports = Readonly<{
   memory: WebAssembly.Memory;
   __wasm_call_ctors?: () => void;
   blood_alloc: (size: number, align: number) => number;
@@ -459,36 +459,32 @@ async function resolveWasmModule(
   }
   cachedDefaultModule ??= (async () => {
     const fsModule = await import("node:fs/promises");
-    const wasmUrl = new URL("../wasm/blood_csr.wasm", import.meta.url);
+    const wasmUrl = new URL("../wasm/semantic_csr.wasm", import.meta.url);
     const bytes = await fsModule.readFile(wasmUrl);
     return WebAssembly.compile(bytes);
   })();
   return cachedDefaultModule;
 }
 
-export class BloodCsrWasmEngine {
-  readonly #exports: BloodCsrExports;
+export class CsrWasmEngine {
+  readonly #exports: CsrWasmExports;
   #latched = false;
   #forceTrapNext = false;
   #scratchPtr = 0;
   #scratchCap = 0;
   readonly #outLenPtr: number;
 
-  private constructor(exports: BloodCsrExports) {
+  private constructor(exports: CsrWasmExports) {
     this.#exports = exports;
     exports.__wasm_call_ctors?.();
     this.#outLenPtr = this.#alloc(8, 8);
     this.#ensureScratch(DEFAULT_SCRATCH_BYTES);
   }
 
-  static async instantiate(
-    source: WasmSource = {},
-  ): Promise<BloodCsrWasmEngine> {
+  static async instantiate(source: WasmSource = {}): Promise<CsrWasmEngine> {
     const module = await resolveWasmModule(source);
     const instance = await WebAssembly.instantiate(module, {});
-    return new BloodCsrWasmEngine(
-      instance.exports as unknown as BloodCsrExports,
-    );
+    return new CsrWasmEngine(instance.exports as unknown as CsrWasmExports);
   }
 
   get isLatched(): boolean {
@@ -508,7 +504,7 @@ export class BloodCsrWasmEngine {
     if (bytes === 0) return 0;
     const ptr = this.#exports.blood_alloc(bytes, align) >>> 0;
     if (ptr === 0) {
-      throw new Error(`blood_alloc(${bytes}) returned NULL`);
+      throw new Error(`WASM allocator(${bytes}) returned NULL`);
     }
     return ptr;
   }
@@ -621,7 +617,7 @@ export class BloodCsrWasmEngine {
         status = invoke(this.#scratchPtr, this.#scratchCap, this.#outLenPtr);
       }
       if (status !== STATUS_OK && status !== allowedExtraStatus) {
-        throw new BloodCsrStatusError(operation, status);
+        throw new CsrStatusError(operation, status);
       }
       const written = new DataView(this.#exports.memory.buffer).getUint32(
         this.#outLenPtr,
@@ -651,7 +647,7 @@ export class BloodCsrWasmEngine {
       try {
         const handle = this.#exports.csr_create(buf.ptr, buf.len);
         if (handle === 0n) {
-          throw new BloodCsrStatusError("csr_create", STATUS_INVALID_ARG);
+          throw new CsrStatusError("csr_create", STATUS_INVALID_ARG);
         }
         return handle;
       } finally {
@@ -771,7 +767,7 @@ export class BloodCsrWasmEngine {
           this.#outLenPtr,
         );
         if (status !== STATUS_OK) {
-          throw new BloodCsrStatusError("csr_lookup_node", status);
+          throw new CsrStatusError("csr_lookup_node", status);
         }
         const index = new DataView(this.#exports.memory.buffer).getUint32(
           this.#outLenPtr,
@@ -797,7 +793,7 @@ export class BloodCsrWasmEngine {
           this.#outLenPtr,
         );
         if (status !== STATUS_OK) {
-          throw new BloodCsrStatusError("csr_lookup_edge", status);
+          throw new CsrStatusError("csr_lookup_edge", status);
         }
         const slot = new DataView(this.#exports.memory.buffer).getUint32(
           this.#outLenPtr,
@@ -896,7 +892,7 @@ export class BloodCsrWasmEngine {
       try {
         const status = this.#exports.csr_apply_delta(handle, buf.ptr, buf.len);
         if (status !== STATUS_OK) {
-          throw new BloodCsrStatusError("csr_apply_delta", status);
+          throw new CsrStatusError("csr_apply_delta", status);
         }
       } finally {
         this.#free(buf.ptr, buf.len);
@@ -908,7 +904,7 @@ export class BloodCsrWasmEngine {
     this.#runGuarded("csr_compact", () => {
       const status = this.#exports.csr_compact(handle);
       if (status !== STATUS_OK) {
-        throw new BloodCsrStatusError("csr_compact", status);
+        throw new CsrStatusError("csr_compact", status);
       }
     });
   }
@@ -925,7 +921,7 @@ export class BloodCsrWasmEngine {
       try {
         const handle = this.#exports.csr_import_snapshot(buf.ptr, buf.len);
         if (handle === 0n) {
-          throw new BloodCsrStatusError(
+          throw new CsrStatusError(
             "csr_import_snapshot",
             STATUS_INVALID_SNAPSHOT,
           );
@@ -994,7 +990,7 @@ export class BloodCsrWasmEngine {
           this.#outLenPtr,
         );
         if (status !== STATUS_OK) {
-          throw new BloodCsrStatusError("csr_degree", status);
+          throw new CsrStatusError("csr_degree", status);
         }
         const value = new DataView(this.#exports.memory.buffer).getBigUint64(
           this.#outLenPtr,
@@ -1458,7 +1454,7 @@ export class BloodCsrWasmEngine {
           this.#outLenPtr,
         );
         if (status !== STATUS_OK) {
-          throw new BloodCsrStatusError("csr_intersect_sorted_u32", status);
+          throw new CsrStatusError("csr_intersect_sorted_u32", status);
         }
         const written = new DataView(this.#exports.memory.buffer).getUint32(
           this.#outLenPtr,
@@ -1492,7 +1488,7 @@ export class BloodCsrWasmEngine {
         this.#outLenPtr,
       );
       if (status !== STATUS_OK) {
-        throw new BloodCsrStatusError("csr_triangle_count", status);
+        throw new CsrStatusError("csr_triangle_count", status);
       }
       const value = new DataView(this.#exports.memory.buffer).getBigUint64(
         this.#outLenPtr,
@@ -1765,7 +1761,7 @@ export class BloodCsrWasmEngine {
         return { fallback: true };
       }
       if (status !== STATUS_OK) {
-        throw new BloodCsrStatusError("csr_batch_traverse", status);
+        throw new CsrStatusError("csr_batch_traverse", status);
       }
       const outView = new DataView(
         bytes.buffer,

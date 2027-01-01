@@ -1,14 +1,14 @@
-# `@nicia-ai/typegraph-blood-csr` (Experimental RFC)
+# `@nicia-ai/typegraph-csr` (Experimental RFC)
 
 > **Experimental RFC (`0.0.1-experimental.0`):** This package is an experimental prototype built to gather community
 > feedback on in-memory WebAssembly graph and vector acceleration for TypeGraph. APIs, binary snapshot layouts, and
 > internal contracts may change without notice prior to stabilization.
 
-`@nicia-ai/typegraph-blood-csr` is a zero-native-dependency **Semantic CSR Graph + SIMD128 SQ8 Vector + Hybrid GraphRAG
-Accelerator** compiled from [Blood](https://github.com/anomalyco/blood) (`v0.0.28`) to standalone WebAssembly
-(`wasm32-unknown-unknown`, SIMD128 enabled, **0 host imports**).
+`@nicia-ai/typegraph-csr` is a zero-native-dependency **Semantic CSR Graph + SIMD128 BQ1/SQ8 Vector + Hybrid GraphRAG
+Accelerator** shipped as standalone WebAssembly (`wasm32-unknown-unknown`, SIMD128 enabled, **0 host imports**; kernel
+currently implemented in [Blood](https://github.com/anomalyco/blood) under `blood/`).
 
-It plugs into TypeGraph's experimental `GraphAlgorithmAccelerator` seam (`withGraphAccelerator` / `withBloodCsr`) to
+It plugs into TypeGraph's experimental `GraphAlgorithmAccelerator` seam (`withGraphAccelerator` / `withCsr`) to
 execute:
 
 - **12 Semantic Graph Algorithms:** `pageRank`, `personalizedPageRank`, `weaklyConnectedComponents`,
@@ -17,11 +17,11 @@ execute:
   **Operational Identity (`sameAs` / `identityClosure`)** resolution.
 - **Two-Stage BQ1 + SQ8 SIMD128 Vector Search (`accelerator.vectorSearch`):** Automatic discovery of TypeGraph
   `embedding(dims, { metric })` fields, packing 1-bit sign codes (`BQ1`, `32×` compression, `48 B` per 384-dim vector)
-  and 8-bit quantized codes (`SQ8`, `4×` compression). Stage A scans `BQ1` via WASM SIMD128 `std.simd.u64x2.popcount`
-  (zero `O(N)` allocations), and Stage B re-ranks the top candidates with exact `std.simd.i8x16.sdot` — **0.80 ms** over
+  and 8-bit quantized codes (`SQ8`, `4×` compression). Stage A scans `BQ1` via WASM SIMD128 `u64x2` popcount (zero
+  `O(N)` allocations), and Stage B re-ranks the top candidates with exact `i8x16` dot-product — **0.80 ms** over
   100,000 × 384-dim vectors at **98.7% recall@10**.
 - **`store.query()` & `store.batchOnce()` Recursive Traversal Pushdown:** Executes variable-length
-  `.traverse(..., { recursive: ... })` inside Blood WASM (`csr_batch_traverse`) with exact SQL `UNION ALL` simple-path
+  `.traverse(..., { recursive: ... })` inside WASM (`csr_batch_traverse`) with exact SQL `UNION ALL` simple-path
   semantics and hydrates all distinct matched nodes in **one flat non-recursive SQL `SELECT`**, breaking PostgreSQL's
   25-plan `maxRecursiveBatchPlans` ceiling (**200 recursive queries in 3.31 ms** with **0 recursive CTEs**).
 - **Fused Single-Call Hybrid GraphRAG (`accelerator.hybridGraphRag`):** Runs Stage 1 multi-modal seed fusion (BQ1+SQ8
@@ -29,13 +29,13 @@ execute:
   multi-source sparse BFS witness-path extraction + induced subgraph in **one WASM invocation**, with optional
   single-statement `UNION ALL` SQL hydration (`hydrate: true`) or **0-SQL cold-loaded retrieval** (`hydrate: false`).
 - **Turnkey Platform Wrappers & Zero-V8-Heap `.tgcsr` v2 Snapshots:** Drop-in helpers for **Cloudflare Durable Objects**
-  (`createDurableObjectBloodCsr`), **Cloudflare D1 + R2 / Cache API** (`saveSnapshotToR2AndCache` /
-  `loadSnapshotFromCacheOrR2`), **PostgreSQL & PGlite** (`createPostgresBloodCsr`), and **Neon Serverless / `neon-http`**
-  (`createNeonBloodCsr`).
+  (`createDurableObjectCsr`), **Cloudflare D1 + R2 / Cache API** (`saveSnapshotToR2AndCache` /
+  `loadSnapshotFromCacheOrR2`), **PostgreSQL & PGlite** (`createPostgresCsr`), and **Neon Serverless / `neon-http`**
+  (`createNeonCsr`).
 
 ## Quick Start
 
-### Cloudflare Durable Objects (`createDurableObjectBloodCsr`)
+### Cloudflare Durable Objects (`createDurableObjectCsr`)
 
 3-line setup with automatic chunked DO SQLite snapshot provisioning (`512 KiB` chunks), cold-start auto-load,
 write-through dirty tracking on `store.nodes.*` / `store.edges.*` / `store.transaction()`, and off-request-path
@@ -44,11 +44,11 @@ write-through dirty tracking on `store.nodes.*` / `store.edges.*` / `store.trans
 ```typescript
 import { createAdapterStoreWithSchema } from "@nicia-ai/typegraph";
 import { createSqliteBackend, tables } from "@nicia-ai/typegraph/adapters/drizzle/sqlite";
-import { createDurableObjectBloodCsr } from "@nicia-ai/typegraph-blood-csr";
-import bloodCsrWasm from "@nicia-ai/typegraph-blood-csr/wasm";
+import { createDurableObjectCsr } from "@nicia-ai/typegraph-csr";
+import csrWasm from "@nicia-ai/typegraph-csr/wasm";
 
 const [rawStore] = await createAdapterStoreWithSchema(graph, createSqliteBackend(drizzle(state.storage), { tables }));
-const csr = createDurableObjectBloodCsr(rawStore, state.storage, { wasmModule: bloodCsrWasm, alarmDelayMs: 5_000 });
+const csr = createDurableObjectCsr(rawStore, state.storage, { wasmModule: csrWasm, alarmDelayMs: 5_000 });
 
 // Automatic cold-start load from DO SQLite BLOB chunks + 0-SQL clean reads + query pushdown:
 const ranks = await csr.store.algorithms.personalizedPageRank({ edges: ["cites"], expandOntology: true, seeds: [{ id: "d0", kind: "Document" }] });
@@ -59,22 +59,22 @@ await csr.onAlarm();
 ### Cloudflare D1 + R2 / Workers Cache API
 
 ```typescript
-import { loadSnapshotFromCacheOrR2, saveSnapshotToR2AndCache, withBloodCsr } from "@nicia-ai/typegraph-blood-csr";
-import bloodCsrWasm from "@nicia-ai/typegraph-blood-csr/wasm";
+import { loadSnapshotFromCacheOrR2, saveSnapshotToR2AndCache, withCsr } from "@nicia-ai/typegraph-csr";
+import csrWasm from "@nicia-ai/typegraph-csr/wasm";
 
-const { store, accelerator } = withBloodCsr(d1Store, { wasmModule: bloodCsrWasm, syncMode: "manual" });
+const { store, accelerator } = withCsr(d1Store, { wasmModule: csrWasm, syncMode: "manual" });
 await loadSnapshotFromCacheOrR2(accelerator, { bucket: env.SNAP_BUCKET, cache: caches.default, key: "graph.tgcsr" });
 const rag = await accelerator.hybridGraphRag({ query, edges: ["mentions"], expandOntology: true, hydrate: true });
 ```
 
-### PostgreSQL & PGlite (`createPostgresBloodCsr` + `batchOnce()` 0-CTE Pushdown)
+### PostgreSQL & PGlite (`createPostgresCsr` + `batchOnce()` 0-CTE Pushdown)
 
 ```typescript
 import { createLocalPgliteStore } from "@nicia-ai/typegraph/postgres/pglite";
-import { createPostgresBloodCsr } from "@nicia-ai/typegraph-blood-csr";
+import { createPostgresCsr } from "@nicia-ai/typegraph-csr";
 
 const pgStore = await createLocalPgliteStore(graph, { vector: false });
-const { store, saveSnapshotToPostgres, loadSnapshotFromPostgres } = createPostgresBloodCsr(pgStore);
+const { store, saveSnapshotToPostgres, loadSnapshotFromPostgres } = createPostgresCsr(pgStore);
 
 // Execute 50–200+ recursive queries in ONE batchOnce() with 0 recursive CTEs (bypasses Postgres's 25-plan limit!):
 const results = await store.batchOnce(() =>
@@ -90,31 +90,31 @@ await saveSnapshotToPostgres();
 await loadSnapshotFromPostgres();
 ```
 
-### Neon Serverless & `neon-http` (`createNeonBloodCsr`)
+### Neon Serverless & `neon-http` (`createNeonCsr`)
 
 Unlocks whole-graph analytics (`pageRank`, `personalizedPageRank`, `weaklyConnectedComponents`, `labelPropagation`),
 `vectorSearch`, `hybridGraphRag`, and `batchOnce()` recursive pushdown even on transactionless `neon-http` (where SQL
 `CREATE TEMP TABLE` is unavailable), with optional Cloudflare R2 + Workers Cache API or PostgreSQL `BYTEA` snapshots:
 
 ```typescript
-import { createNeonBloodCsr } from "@nicia-ai/typegraph-blood-csr";
+import { createNeonCsr } from "@nicia-ai/typegraph-csr";
 
-const neon = createNeonBloodCsr(neonHttpStore, { r2: env.SNAP_BUCKET, cache: caches.default });
+const neon = createNeonCsr(neonHttpStore, { r2: env.SNAP_BUCKET, cache: caches.default });
 const ranks = await neon.store.algorithms.pageRank({ edges: ["cites"], expandOntology: true });
 const hits = await neon.accelerator.vectorSearch({ query, k: 10, prefilter: "auto" });
 ```
 
-### Node.js / Local SQLite (`withBloodCsr`)
+### Node.js / Local SQLite (`withCsr`)
 
 ```typescript
 import { createStoreWithSchema } from "@nicia-ai/typegraph";
 import { createLocalSqliteBackend } from "@nicia-ai/typegraph/adapters/drizzle/sqlite/local";
-import { withBloodCsr } from "@nicia-ai/typegraph-blood-csr";
+import { withCsr } from "@nicia-ai/typegraph-csr";
 
 const { backend } = createLocalSqliteBackend();
 await backend.bootstrapTables?.();
 const [baseStore] = await createStoreWithSchema(graph, backend, { revisionTracking: true });
-const { store, accelerator } = withBloodCsr(baseStore);
+const { store, accelerator } = withCsr(baseStore);
 
 const similar = await accelerator.vectorSearch({ query, k: 10, nodeKinds: ["Document"], expandOntology: true });
 const rag = await accelerator.hybridGraphRag({ query, edges: ["cites"], expandOntology: true, topK: 10, hydrate: true });
@@ -207,8 +207,8 @@ All per-node and per-edge state lives strictly inside Blood's WASM linear memory
 
 | Artifact | Size |
 |---|---|
-| `wasm/blood_csr.wasm` (raw) | **392,016 bytes (382.8 KiB)** |
-| `wasm/blood_csr.wasm` (`gzip`) | **106,917 bytes (104.4 KiB)** |
+| `wasm/semantic_csr.wasm` (raw) | **392,016 bytes (382.8 KiB)** |
+| `wasm/semantic_csr.wasm` (`gzip`) | **106,917 bytes (104.4 KiB)** |
 | Host WASM imports | **0** |
 
 ### 100,000 × 384-Dim Vector Search: Exact SQ8 vs. Two-Stage BQ1 + SQ8 (Apple Silicon, Node.js 24)
@@ -221,7 +221,7 @@ All per-node and per-edge state lives strictly inside Blood's WASM linear memory
 
 ### PGlite (PostgreSQL) `batchOnce()` Recursive Pushdown (0 Recursive CTEs)
 
-| `store.batchOnce()` Workload (`maxHops: 2`) | Raw PGlite (SQL `WITH RECURSIVE`) | Blood CSR (1 WASM + 1 Flat SQL) | Speedup |
+| `store.batchOnce()` Workload (`maxHops: 2`) | Raw PGlite (SQL `WITH RECURSIVE`) | WASM CSR (1 WASM + 1 Flat SQL) | Speedup |
 |---|---:|---:|---:|
 | 25 recursive queries | 29.06 ms | **0.96 ms** | **30.3×** |
 | 50 recursive queries | Refused (`ConfigurationError`: `maxRecursiveBatchPlans=25`) | **1.34 ms** | **Unlocked** |
@@ -241,7 +241,7 @@ semantic knowledge graph (`subClassOf`, `inverseOf`, `implies`, numeric `weight`
 
 #### Cloudflare Durable Objects SQLite
 
-| Workload / Operation (`expandOntology: true`) | Raw DO SQLite (SQL) | Blood WASM CSR (DO) | Speedup |
+| Workload / Operation (`expandOntology: true`) | Raw DO SQLite (SQL) | WASM CSR (DO) | Speedup |
 |---|---|---|---|
 | **1k nodes / 5k edges / 384-dim** — Cold-load `.tgcsr` v2 BLOB (715 KiB) | 187.3 ms (SQL hydrate) | **3.79 ms** | **49×** |
 | 1k/5k `shortestPath` (5 hops, `inverseOf`) | 9.36 ms | **0.131 ms** | **71×** |
@@ -256,7 +256,7 @@ semantic knowledge graph (`subClassOf`, `inverseOf`, `implies`, numeric `weight`
 
 #### Cloudflare D1 + R2 / Workers Cache API (1,000 nodes / 5,000 edges / 384-dim)
 
-| Operation (`expandOntology: true`) | Raw D1 (Portable SQL) | Blood WASM CSR (Worker) | Speedup |
+| Operation (`expandOntology: true`) | Raw D1 (Portable SQL) | WASM CSR (Worker) | Speedup |
 |---|---|---|---|
 | Cold-load `.tgcsr` v2 (715 KiB): D1 SQL hydrate → R2 → PoP Cache API | 444.2 ms (SQL) / 145.3 ms (D1 BLOB) | **61.4 ms (R2) / 6.83 ms (Cache)** | **65×** |
 | `degree` | 41.55 ms | **0.024 ms** | **1,731×** |
@@ -268,17 +268,17 @@ semantic knowledge graph (`subClassOf`, `inverseOf`, `implies`, numeric `weight`
 
 ## Rebuilding the WASM Artifact
 
-The compiled `wasm/blood_csr.wasm` binary is committed so TypeScript/JavaScript users and CI do not need Blood
+The compiled `wasm/semantic_csr.wasm` binary is committed so TypeScript/JavaScript users and CI do not need Blood
 installed. To rebuild it after editing `blood/*.blood` (requires `blood` and `wasm-ld` on `PATH`):
 
 ```bash
-pnpm --filter @nicia-ai/typegraph-blood-csr build:wasm
+pnpm --filter @nicia-ai/typegraph-csr build:wasm
 ```
 
 ## Feedback & Open RFC Questions
 
-1. **Snapshot persistence hook:** Should `withBloodCsr` accept an optional `snapshotStorage` adapter (for automatic DO
-   SQLite / R2 checkpointing on compaction)?
+1. **Snapshot persistence hook:** Should `withCsr` accept an optional `snapshotStorage` adapter (for automatic DO SQLite
+   / R2 checkpointing on compaction)?
 2. **Multi-vector columns:** `.tgcsr` v2 already supports `N` vector columns inside WASM; should `vectorSearch` /
    `hybridGraphRag` expose a `vectorField` query parameter when a graph declares multiple named embeddings?
 3. **WCOJ query integration:** Beyond algorithms and GraphRAG, should `csr_intersect_sorted_u32` be wired into multi-hop

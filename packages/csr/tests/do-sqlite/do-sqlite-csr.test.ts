@@ -1,6 +1,6 @@
 /**
  * Real Cloudflare Durable Objects SQLite (`workerd`) proof for
- * `@nicia-ai/typegraph-blood-csr`.
+ * `@nicia-ai/typegraph-csr`.
  *
  * Proves inside genuine `workerd` Durable Object storage:
  * 1. Plain DO SQLite refuses whole-graph analytics (`personalizedPageRank`,
@@ -35,9 +35,9 @@ import {
   tables as defaultTables,
 } from "@nicia-ai/typegraph/adapters/drizzle/sqlite";
 
-import { createDurableObjectBloodCsr, withBloodCsr } from "../../src";
-import bloodCsrWasm from "../../wasm/blood_csr.wasm";
-import type { BloodCsrDO } from "./worker";
+import { createDurableObjectCsr, withCsr } from "../../src";
+import csrWasm from "../../wasm/semantic_csr.wasm";
+import type { SemanticCsrDO } from "./worker";
 
 const Entity = defineNode("Entity", {
   schema: z.object({ name: z.string() }),
@@ -86,7 +86,7 @@ function inDurableObject<T>(
   const stub = env.CSR_DO.get(env.CSR_DO.idFromName(name));
   return runInDurableObject(
     stub,
-    async (_instance: BloodCsrDO, state: DurableObjectState) =>
+    async (_instance: SemanticCsrDO, state: DurableObjectState) =>
       fn(state.storage),
   );
 }
@@ -169,8 +169,8 @@ describe("Cloudflare Durable Objects workerd + Blood WASM Semantic CSR", () => {
       });
 
       // 2. Attach Blood WASM Semantic CSR accelerator using static workerd WebAssembly.Module
-      const { store: fastStore, accelerator } = withBloodCsr(rawStore, {
-        wasmModule: bloodCsrWasm,
+      const { store: fastStore, accelerator } = withCsr(rawStore, {
+        wasmModule: csrWasm,
       });
 
       // Semantic shortestPath with expandOntology: alice -> bob -> carol via inverseOf(mentoredBy, mentors) + implies(mentors, knows)
@@ -257,10 +257,10 @@ describe("Cloudflare Durable Objects workerd + Blood WASM Semantic CSR", () => {
         .one();
       const loadedBytes = new Uint8Array(loadedRow["payload"] as ArrayBuffer);
 
-      const { store: coldStore, accelerator: coldAccel } = withBloodCsr(
-        rawStore,
-        { wasmModule: bloodCsrWasm, syncMode: "manual" },
-      );
+      const { store: coldStore, accelerator: coldAccel } = withCsr(rawStore, {
+        wasmModule: csrWasm,
+        syncMode: "manual",
+      });
       await coldAccel.loadSnapshot(loadedBytes);
 
       const coldPpr = await coldStore.algorithms.personalizedPageRank({
@@ -356,8 +356,8 @@ describe("Cloudflare Durable Objects workerd + Blood WASM Semantic CSR", () => {
       await rawStore.edges.citedBy.create(p2, p1, {}, { id: "e_cb" });
       await rawStore.edges.covers.create(p2, t1, {}, { id: "e_cov" });
 
-      const { accelerator } = withBloodCsr(rawStore, {
-        wasmModule: bloodCsrWasm,
+      const { accelerator } = withCsr(rawStore, {
+        wasmModule: csrWasm,
       });
 
       // 1. SIMD128 SQ8 vectorSearch with ontology expansion inside workerd
@@ -418,8 +418,8 @@ describe("Cloudflare Durable Objects workerd + Blood WASM Semantic CSR", () => {
       const loadedBytes = new Uint8Array(loadedRow["payload"] as ArrayBuffer);
 
       // 4. Cold-load "TGCSR002" snapshot in manual sync mode and run hybridGraphRag
-      const { accelerator: coldAccel } = withBloodCsr(rawStore, {
-        wasmModule: bloodCsrWasm,
+      const { accelerator: coldAccel } = withCsr(rawStore, {
+        wasmModule: csrWasm,
         syncMode: "manual",
       });
       await coldAccel.loadSnapshot(loadedBytes);
@@ -443,7 +443,7 @@ describe("Cloudflare Durable Objects workerd + Blood WASM Semantic CSR", () => {
     });
   });
 
-  it("createDurableObjectBloodCsr provides turnkey chunked persistence, write-through dirty tracking, onAlarm(), cold-start auto-load, and store.query() pushdown in workerd", async () => {
+  it("createDurableObjectCsr provides turnkey chunked persistence, write-through dirty tracking, onAlarm(), cold-start auto-load, and store.query() pushdown in workerd", async () => {
     await inDurableObject("do-blood-csr-turnkey", async (storage) => {
       const db = drizzle(storage);
       const backend = createSqliteBackend(db, { tables: defaultTables });
@@ -472,8 +472,8 @@ describe("Cloudflare Durable Objects workerd + Blood WASM Semantic CSR", () => {
         },
       };
 
-      const doCsr = createDurableObjectBloodCsr(rawStore, trackedStorage, {
-        wasmModule: bloodCsrWasm,
+      const doCsr = createDurableObjectCsr(rawStore, trackedStorage, {
+        wasmModule: csrWasm,
         alarmDelayMs: 5000,
       });
 
@@ -525,9 +525,9 @@ describe("Cloudflare Durable Objects workerd + Blood WASM Semantic CSR", () => {
       const cleanAlarm = await doCsr.onAlarm();
       expect(cleanAlarm.persisted).toBe(false);
 
-      // 4. Cold-start a brand-new Durable Object instance: auto-loads from _typegraph_blood_csr_chunks!
-      const coldCsr = createDurableObjectBloodCsr(rawStore, storage, {
-        wasmModule: bloodCsrWasm,
+      // 4. Cold-start a brand-new Durable Object instance: auto-loads from _typegraph_csr_chunks!
+      const coldCsr = createDurableObjectCsr(rawStore, storage, {
+        wasmModule: csrWasm,
       });
       const readyInfo = await coldCsr.ready();
       expect(readyInfo.source).toBe("snapshot");

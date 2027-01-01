@@ -37,7 +37,7 @@ export type DiscoveredVectorColumn = Readonly<{
 
 /**
  * Deterministic Unicode code-point string comparison matching SQLite `BINARY`,
- * PostgreSQL `C`, TypeGraph's `compareCodePoints`, and Blood's UTF-8
+ * PostgreSQL `C`, TypeGraph's `compareCodePoints`, and the WASM kernel's UTF-8
  * `arena_cmp_ranges` (even for astral plane characters like `"\u{10000}"` vs
  * `"\uFF00"`).
  */
@@ -206,7 +206,7 @@ export function discoverVectorColumn(
     const matching = slots.filter((slot) => slot.fieldPath === vectorField);
     if (matching.length === 0) {
       throw new ConfigurationError(
-        `Blood CSR vectorField "${vectorField}" does not match any declared embedding() field on graph "${graph.id}".`,
+        `CSR vectorField "${vectorField}" does not match any declared embedding() field on graph "${graph.id}".`,
         {
           graphId: graph.id,
           vectorField,
@@ -221,7 +221,7 @@ export function discoverVectorColumn(
 
   if (distinctFields.length > 1) {
     throw new ConfigurationError(
-      `Graph "${graph.id}" declares multiple distinct embedding() fields (${distinctFields.join(", ")}). Specify 'vectorField' on createBloodCsrAccelerator() to choose which embedding column to index.`,
+      `Graph "${graph.id}" declares multiple distinct embedding() fields (${distinctFields.join(", ")}). Specify 'vectorField' on createCsrAccelerator() to choose which embedding column to index.`,
       {
         graphId: graph.id,
         availableFields: distinctFields,
@@ -248,7 +248,7 @@ function buildValidatedVectorColumn(
   const first = matching[0];
   if (first === undefined) {
     throw new ConfigurationError(
-      `Blood CSR vectorField "${field}" has no matching slots on graph "${graphId}".`,
+      `CSR vectorField "${field}" has no matching slots on graph "${graphId}".`,
       { graphId, field },
     );
   }
@@ -296,7 +296,7 @@ export type ClassifiedWeight = Readonly<{
 }>;
 
 /**
- * Classifies a raw edge property value into Blood's 1-byte weight validity tag
+ * Classifies a raw edge property value into the CSR 1-byte weight validity tag
  * matching TypeGraph's exact `InvalidEdgeWeightError` contract.
  */
 export function classifyWeightValue(raw: unknown): ClassifiedWeight {

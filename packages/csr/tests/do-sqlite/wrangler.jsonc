@@ -1,0 +1,10 @@
+{
+  "name": "typegraph-csr-do-sqlite",
+  "main": "worker.ts",
+  "compatibility_date": "2025-05-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "CSR_DO", "class_name": "SemanticCsrDO" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SemanticCsrDO"] }],
+}

@@ -16,16 +16,16 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import type {
-  BloodCsrStatusError,
+  CsrStatusError,
   R2SnapshotBucket,
   WorkersCacheLike,
 } from "../src";
 import {
-  createBloodCsrAccelerator,
+  createCsrAccelerator,
   loadSnapshotFromCacheOrR2,
   saveSnapshotToR2AndCache,
   STATUS_INVALID_SNAPSHOT,
-  withBloodCsr,
+  withCsr,
 } from "../src";
 import { compareCodePoints } from "../src/schema-discovery";
 
@@ -153,7 +153,7 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
     const [baseStore] = await createStoreWithSchema(RagGraph, backend, {
       revisionTracking: true,
     });
-    const { accelerator } = withBloodCsr(baseStore);
+    const { accelerator } = withCsr(baseStore);
 
     try {
       const vDocument1 = makeBasisVector(DIMS, [
@@ -359,7 +359,7 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
 
     const executeSpy = vi.spyOn(rawBackend, "execute");
     const [baseStore] = await createStoreWithSchema(RagGraph, rawBackend);
-    const { accelerator } = withBloodCsr(baseStore);
+    const { accelerator } = withCsr(baseStore);
 
     try {
       // Multi-hop knowledge graph:
@@ -489,10 +489,9 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
       expect(snapshot.byteLength % 16).toBe(0);
 
       // Cold-load into a fresh manual-sync accelerator and assert ZERO SQL queries!
-      const { store: coldStore, accelerator: coldAccel } = withBloodCsr(
-        baseStore,
-        { syncMode: "manual" },
-      );
+      const { store: coldStore, accelerator: coldAccel } = withCsr(baseStore, {
+        syncMode: "manual",
+      });
       await coldAccel.loadSnapshot(snapshot);
 
       executeSpy.mockClear();
@@ -645,7 +644,7 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
       });
       expect(saved.byteLength).toBe(snapshot.byteLength);
 
-      const r2Accel = createBloodCsrAccelerator(baseStore, {
+      const r2Accel = createCsrAccelerator(baseStore, {
         syncMode: "manual",
       });
       const fromR2 = await loadSnapshotFromCacheOrR2(r2Accel, {
@@ -661,7 +660,7 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
       expect(r2Gets).toBe(1);
 
       // Second load hits the PoP Cache API without touching R2!
-      const cacheAccel = createBloodCsrAccelerator(baseStore, {
+      const cacheAccel = createCsrAccelerator(baseStore, {
         syncMode: "manual",
       });
       const fromCache = await loadSnapshotFromCacheOrR2(cacheAccel, {
@@ -695,16 +694,16 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
       await expect(
         coldAccel.loadSnapshot(snapshot.subarray(0, 48)),
       ).rejects.toMatchObject({
-        name: "BloodCsrStatusError",
+        name: "CsrStatusError",
         status: STATUS_INVALID_SNAPSHOT,
-      } satisfies Partial<BloodCsrStatusError>);
+      } satisfies Partial<CsrStatusError>);
 
       const wrongMagic = new Uint8Array(snapshot);
       wrongMagic[7] = "1".codePointAt(0) ?? 49;
       await expect(coldAccel.loadSnapshot(wrongMagic)).rejects.toMatchObject({
-        name: "BloodCsrStatusError",
+        name: "CsrStatusError",
         status: STATUS_INVALID_SNAPSHOT,
-      } satisfies Partial<BloodCsrStatusError>);
+      } satisfies Partial<CsrStatusError>);
     } finally {
       await rawBackend.close();
     }
@@ -729,7 +728,7 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
     });
 
     const baseStore = createStore(WeightGraph, backend);
-    const { store: fastStore } = withBloodCsr(baseStore);
+    const { store: fastStore } = withCsr(baseStore);
 
     try {
       const a = await baseStore.nodes.Node.create({ name: "A" }, { id: "a" });
@@ -828,10 +827,10 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
     await backend.bootstrapTables?.();
 
     try {
-      // 1. Unknown vectorField on createBloodCsrAccelerator
+      // 1. Unknown vectorField on createCsrAccelerator
       const [ragStore] = await createStoreWithSchema(RagGraph, backend);
       expect(() =>
-        createBloodCsrAccelerator(ragStore, { vectorField: "nonexistent" }),
+        createCsrAccelerator(ragStore, { vectorField: "nonexistent" }),
       ).toThrow(ConfigurationError);
 
       // 2. Conflicting dimensions across node kinds for the same embedding field
@@ -850,7 +849,7 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
         },
       });
       const conflictDimStore = createStore(ConflictDimGraph, backend);
-      expect(() => createBloodCsrAccelerator(conflictDimStore)).toThrow(
+      expect(() => createCsrAccelerator(conflictDimStore)).toThrow(
         /conflicting dimensions.*KindA\(16\).*KindB\(32\)/,
       );
 
@@ -876,12 +875,12 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
         MultiVecGraph,
         backend,
       );
-      expect(() => createBloodCsrAccelerator(multiVecStore)).toThrow(
+      expect(() => createCsrAccelerator(multiVecStore)).toThrow(
         ConfigurationError,
       );
 
       // Selecting an explicit vectorField works, while mismatched per-call field/vectorField refuses
-      const multiAccel = createBloodCsrAccelerator(multiVecStore, {
+      const multiAccel = createCsrAccelerator(multiVecStore, {
         vectorField: "titleVec",
       });
       await multiVecStore.nodes.MultiVecDoc.create(
@@ -940,7 +939,7 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
         { vec: makeBasisVector(16, [[0, 1]]) },
         { id: "c1" },
       );
-      const metricAccel = createBloodCsrAccelerator(conflictMetricStore);
+      const metricAccel = createCsrAccelerator(conflictMetricStore);
       await expect(
         metricAccel.vectorSearch({
           query: makeBasisVector(16, [[0, 1]]),
@@ -977,7 +976,7 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
         },
       });
       const bigStore = createStore(BigGraph, backend);
-      const bigAccel = createBloodCsrAccelerator(bigStore);
+      const bigAccel = createCsrAccelerator(bigStore);
 
       await expect(
         bigAccel.vectorSearch({
@@ -1016,7 +1015,7 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
       edges: { link: { type: link, from: [Item], to: [Item] } },
     });
     const baseStore = createStore(AstralGraph, backend);
-    const { store: fastStore } = withBloodCsr(baseStore);
+    const { store: fastStore } = withCsr(baseStore);
 
     try {
       await baseStore.nodes.Item.create({}, { id: "\u{10000}" });
@@ -1097,7 +1096,7 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
         { id: "doc_zero" },
       );
 
-      const { accelerator } = withBloodCsr(store);
+      const { accelerator } = withCsr(store);
       await accelerator.sync();
 
       let totalRecall = 0;
@@ -1143,7 +1142,7 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
 
       // Verify BQ1 survives .tgcsr v2 snapshot export -> cold load identically
       const snapshot = accelerator.exportSnapshot();
-      const cold = createBloodCsrAccelerator(store, { syncMode: "manual" });
+      const cold = createCsrAccelerator(store, { syncMode: "manual" });
       await cold.loadSnapshot(snapshot);
       const q0 = centroids[0] ?? [];
       const warmHits = await accelerator.vectorSearch({
