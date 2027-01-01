@@ -98,7 +98,7 @@ describe("atomic node replacement", () => {
         {
           id: "live",
           validFrom: "2026-01-01T00:00:00.000Z",
-          validTo: "2027-01-01T00:00:00.000Z",
+          validTo: "2099-01-01T00:00:00.000Z",
         },
       );
       await fixture.store.nodes.Document.create(
