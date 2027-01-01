@@ -551,6 +551,11 @@ export type PredicateCompilerContext = Readonly<{
    */
   readInstant?: ReadInstantMode;
   /**
+   * Whether a scan of one kind writes the kind in its text instead of binding
+   * it (`compileScannedKindFilter`).
+   */
+  spellScannedKind?: boolean;
+  /**
    * Recorded read binding whose `source`/`predicate` seam the temporal
    * filter pass consults when the query carries a recorded pin. Threaded
    * from `CompileQueryOptions.recordedReadBinding`.

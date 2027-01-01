@@ -166,6 +166,7 @@ import {
   assertOrderedValidityWindow,
   assertWritableValidityWindow,
   dateInstantText,
+  isCanonicalDateOperand,
   nowIso,
   preservesImmutableLowerBound,
   resolveStampedValidityLowerBound,
@@ -9812,8 +9813,9 @@ const INDEX_PROBE_EXPECTED_TYPEOF: Partial<Record<ValueType, string>> = {
 /**
  * Validates a single probe value against its declared index-field type.
  * Missing/null values are valid (null probes); only a present, scalar
- * value of the wrong type is rejected. A date-typed key never reaches here:
- * {@link executeNodeBulkFindByIndex} refuses an index with one first.
+ * value of the wrong type is rejected. A date key takes what a date predicate
+ * takes ({@link isCanonicalDateOperand}): a `Date` or its canonical text, in
+ * the years 0001 to 9999.
  */
 function validateIndexProbeValue(
   value: unknown,
@@ -9835,6 +9837,16 @@ function validateIndexProbeValue(
       pointer,
       kind,
       "a scalar (string, number, boolean, or Date)",
+      value,
+    );
+  }
+
+  if (valueType === "date") {
+    if (isCanonicalDateOperand(value)) return;
+    throw indexProbeTypeError(
+      pointer,
+      kind,
+      "a Date or canonical UTC ISO-8601 text in the years 0001 to 9999",
       value,
     );
   }
@@ -9938,26 +9950,9 @@ export async function executeNodeBulkFindByIndex<G extends GraphDef>(
     );
   }
 
-  // Date-typed lookup keys can't satisfy the cross-backend parity guarantee:
-  // SQLite compares stored ISO text byte-wise while Postgres compares
-  // timestamptz instants, so equal instants in different ISO forms diverge.
-  // PostgreSQL also cannot build the expression index such a key needs (its
-  // text-to-timestamptz cast is not immutable). Declare the gap rather than
-  // return backend-dependent results.
   const lookupFields = pairIndexFieldValueTypes(index).filter(
     (field) => field.position === "key",
   );
-  if (lookupFields.some((field) => field.valueType === "date")) {
-    throw new ConfigurationError(
-      `bulkFindByIndex does not support date-typed key fields on index "${indexName}" (node kind "${kind}")`,
-      { indexName, kind },
-      {
-        suggestion:
-          "Date index keys compare differently across SQLite and PostgreSQL. Use a string-encoded key field, or query date predicates via store.query(...).where(...).",
-      },
-    );
-  }
-
   const limitPerInput = options?.limitPerInput;
   if (
     limitPerInput !== undefined &&

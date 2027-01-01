@@ -10,7 +10,7 @@ exports[`engine-profile parity: member keys, capabilities, marks > PGlite root >
     "rebuild": true,
     "supported": true,
   },
-  "dateIndexExpressions": false,
+  "dateIndexExpressions": true,
   "durableEdgeMatchIdentity": true,
   "durableStoreOperations": true,
   "execution": {
@@ -261,7 +261,7 @@ exports[`engine-profile parity: member keys, capabilities, marks > PGlite root, 
     "rebuild": true,
     "supported": true,
   },
-  "dateIndexExpressions": false,
+  "dateIndexExpressions": true,
   "durableEdgeMatchIdentity": true,
   "durableStoreOperations": true,
   "execution": {

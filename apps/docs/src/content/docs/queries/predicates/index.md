@@ -328,6 +328,9 @@ The refusal does not repair rows written before it. On such a row:
   backend.
 - On PostgreSQL, a query that filters, orders by, or selects that property fails with the database's
   cast error (`22008`, `22007` or `22009`). On SQLite it runs, comparing the stored text.
+- On PostgreSQL, if the graph declares an index on the property, the same queries also fail on stored
+  text without a UTC offset, such as `2024-01-01`; see
+  [date properties on PostgreSQL](/performance/indexes#limitations).
 - Repair the row by writing a valid `Date` to the property, for example
   `store.nodes.Event.update(id, { at: new Date(…) })`. That write runs on every backend.
 

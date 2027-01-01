@@ -41,6 +41,39 @@ function canonicalInstantText(value: SqlFragment): SqlFragment {
   return sql`to_char(CAST(${value} AS timestamptz) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 }
 
+/** The canonical text a store writes, with every digit replaced by `0`. */
+const CANONICAL_INSTANT_MASK = "0000-00-00T00:00:00.000Z";
+
+/**
+ * An ISO-8601 date and time with an explicit offset, in the offsets (below 16
+ * hours) PostgreSQL's own cast accepts. Written without a backslash or a
+ * question mark, so neither `standard_conforming_strings` nor a driver's
+ * placeholder syntax can change it.
+ */
+const OFFSET_INSTANT_PATTERN =
+  "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ]([01][0-9]|2[0-3]):[0-9]{2}(:([0-5][0-9]|60)([.][0-9]+){0,1}){0,1}([Zz]|[+-](0[0-9]|1[0-5])(:{0,1}[0-5][0-9]){0,1})$";
+
+/**
+ * The instant a stored date's text denotes, computed only with functions
+ * PostgreSQL marks immutable, so an index can hold it. See
+ * `jsonExtractIndexableDate`.
+ *
+ * The first branch reads the canonical text every store write produces; the
+ * second, text an older release could store: any offset, any precision. A
+ * fraction is rounded to a microsecond as the cast rounds it. The last branch
+ * always fails (it is NULL for a missing value): leaving such a row out of the
+ * index, or giving it a guessed instant, would change query results silently.
+ */
+function immutableInstant(text: SqlFragment): SqlFragment {
+  const part = (start: number, length: number): SqlFragment =>
+    sql.raw(`, ${start}, ${length})`);
+  const integer = (start: number, length: number): SqlFragment =>
+    sql`substr(${text}${part(start, length)}::integer`;
+  const toTheMinute = sql`${integer(1, 4)}, ${integer(6, 2)}, ${integer(9, 2)}, ${integer(12, 2)}, ${integer(15, 2)}`;
+  const offset = sql`replace(substring(${text} from '[+-][0-9:]+$'), ':', '')`;
+  return sql`CASE WHEN translate(${text}, '0123456789', '0000000000') = ${sql.raw(`'${CANONICAL_INSTANT_MASK}'`)} THEN make_timestamp(${toTheMinute}, substr(${text}${part(18, 6)}::double precision) AT TIME ZONE 'UTC' WHEN ${text} ~ ${sql.raw(`'${OFFSET_INSTANT_PATTERN}'`)} THEN (make_timestamp(${toTheMinute}, coalesce(substring(${text} from '[.][0-9]+')::double precision, 0)) + make_interval(secs => coalesce(substring(${text} from '^.{16}:([0-9]{2})')::integer, 0)) - make_interval(hours => coalesce(left(${offset}, 3)::integer, 0), mins => coalesce((left(${offset}, 1) || '0' || substr(${offset}, 4))::integer, 0))) AT TIME ZONE 'UTC' ELSE to_timestamp(('an indexed date needs an explicit UTC offset, got: ' || ${text})::double precision) END`;
+}
+
 /** Gives expression membership a concrete PostgreSQL JSON scalar type. */
 function postgresJsonScalar(
   value: SqlFragment,
@@ -456,6 +489,12 @@ export const postgresDialect: BuiltinDialectAdapter = {
     const path = toPostgresPath(pointer);
     return sql`(${column} #>> ${path})::timestamptz`;
   },
+
+  jsonExtractIndexableDate(column, pointer) {
+    return immutableInstant(sql`(${column} #>> ${toPostgresPath(pointer)})`);
+  },
+
+  indexableDateCanFail: true,
 
   // ============================================================
   // JSON Array Operations

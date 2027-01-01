@@ -396,7 +396,7 @@ jobs:
         shard: ["1/3", "2/3", "3/3"]
     services:
       postgres:
-        image: pgvector/pgvector:0.8.6-pg18
+        image: pgvector/pgvector:1.0.0-pg18
         env:
           POSTGRES_USER: typegraph
           POSTGRES_PASSWORD: typegraph

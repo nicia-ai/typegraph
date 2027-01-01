@@ -378,6 +378,12 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     return sql`json_extract(${column}, ${sql.raw(escapeSqliteLiteral(path))})`;
   },
 
+  jsonExtractIndexableDate(column, pointer) {
+    return sqliteDialect.jsonExtractDate(column, pointer);
+  },
+
+  indexableDateCanFail: false,
+
   // ============================================================
   // JSON Array Operations
   // ============================================================

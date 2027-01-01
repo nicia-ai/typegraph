@@ -641,8 +641,8 @@ What materialization would refuse before building anything is refused
 before the schema commit instead, so no version is written: a backend
 without the materialization primitives (`executeDdl`, the status-row
 primitives, `catalog`), an `eager.kinds` entry the evolved graph does not
-declare, and a date-typed index the backend cannot build
-(`capabilities.dateIndexExpressions`). Eager materialization then builds the
+declare, and a date-typed index on a custom backend that declares it cannot
+build one (`capabilities.dateIndexExpressions: false`). Eager materialization then builds the
 indexes of the schema version this call committed, not of a version another
 writer commits in between; that writer's indexes are left to its own
 `materializeIndexes()`.

@@ -41,6 +41,7 @@ export { registerCursorSortPositionIntegrationTests } from "./cursor-sort-positi
 export { registerDatabaseExpressionQueryIntegrationTests } from "./database-expression-queries";
 export { registerDateClaimKeyUpgradeIntegrationTests } from "./date-claim-key-upgrade";
 export { registerDateIndexExpressionIntegrationTests } from "./date-index-expressions";
+export { registerDateIndexQueryIntegrationTests } from "./date-index-queries";
 export { registerDatePredicateIntegrationTests } from "./date-predicates";
 export { registerDatePropertyMergeIntegrationTests } from "./date-property-merges";
 export { registerDatePropertyWriteIntegrationTests } from "./date-property-writes";
