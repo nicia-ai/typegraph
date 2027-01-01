@@ -557,6 +557,7 @@ export {
   type AcceleratorRevisionChange,
   type AcceleratorRevisionDelta,
   type AcceleratorSnapshotReadOptions,
+  type AcceleratorTemporalReadWindow,
   type AcceleratorVectorSlot,
   createAcceleratorContext,
   type GraphAlgorithmAccelerator,

@@ -401,6 +401,8 @@ pub fn csr_vector_search_impl(
         let max_dist_in_heap: u32 = 0xFFFF_FFFFu32
         let all_kinds = params.node_kind_mask == 0xFFFF_FFFF_FFFF_FFFFu64
 
+        let check_temporal = g.active_has_as_of && g.has_temporal
+        let as_of_us = g.active_as_of_us
         for w_idx in 0u64..words {
             let bits = g.alive_words[w_idx] & vc.has_vec_words[w_idx]
             if bits == 0u64 {
@@ -414,6 +416,9 @@ pub fn csr_vector_search_impl(
                 let u_idx = base_u + tz
                 if u_idx >= n {
                     break
+                }
+                if check_temporal && !(g.node_valid_from[u_idx] <= as_of_us && as_of_us < g.node_valid_to[u_idx]) {
+                    continue
                 }
                 if !all_kinds && !kind_matches_mask(node_kinds[u_idx], params.node_kind_mask) {
                     continue
@@ -496,6 +501,8 @@ pub fn csr_vector_search_impl(
         vc.has_vec_words.len()
     }
 
+    let check_temporal = g.active_has_as_of && g.has_temporal
+    let as_of_us = g.active_as_of_us
     for w_idx in 0u64..words {
         let bits = g.alive_words[w_idx] & vc.has_vec_words[w_idx]
         if bits == 0u64 {
@@ -509,6 +516,9 @@ pub fn csr_vector_search_impl(
             let u_idx = base_u + tz
             if u_idx >= n {
                 break
+            }
+            if check_temporal && !(g.node_valid_from[u_idx] <= as_of_us && as_of_us < g.node_valid_to[u_idx]) {
+                continue
             }
             if !kind_matches_mask(g.node_kinds[u_idx], params.node_kind_mask) {
                 continue

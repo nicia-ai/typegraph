@@ -26,6 +26,7 @@ import {
   defineGraph,
   defineNode,
   embedding,
+  expr,
   implies,
   inverseOf,
   subClassOf,
@@ -542,6 +543,119 @@ describe("Cloudflare Durable Objects workerd + Blood WASM Semantic CSR", () => {
       });
       expect(coldPpr.map((entry) => entry.id)).toContain("carol");
       expect(coldCsr.accelerator.stats().hydrations).toBe(0);
+    });
+  });
+
+  it("supports bitemporal asOf hybridGraphRag, compareAt(t1, t2), temporal .tgcsr persistence, and WCOJ triangle pushdown inside workerd", async () => {
+    await inDurableObject("do-csr-temporal-wcoj", async (storage) => {
+      const DIMS = 16;
+      const Doc = defineNode("Doc", {
+        schema: z.object({
+          title: z.string(),
+          vec: embedding(DIMS, { metric: "cosine" }).optional(),
+        }),
+      });
+      const links = defineEdge("links", { schema: z.object({}) });
+      const TemporalDoGraph = defineGraph({
+        id: "do-temporal-wcoj-graph",
+        nodes: { Doc: { type: Doc } },
+        edges: { links: { type: links, from: [Doc], to: [Doc] } },
+      });
+
+      const db = drizzle(storage);
+      const backend = createSqliteBackend(db, { tables: defaultTables });
+      const [rawStore] = await createAdapterStoreWithSchema(
+        TemporalDoGraph,
+        backend,
+      );
+
+      const T0 = "2024-01-01T00:00:00.000Z";
+      const T1 = "2024-06-01T00:00:00.000Z";
+      const T2 = "2025-01-01T00:00:00.000Z";
+      const makeVec = (axis: number): number[] => {
+        const vec = Array.from({ length: DIMS }, () => 0);
+        vec[axis] = 1;
+        return vec;
+      };
+
+      const d0 = await rawStore.nodes.Doc.create(
+        { title: "Seed", vec: makeVec(0) },
+        { id: "d0", validFrom: T0 },
+      );
+      const d1 = await rawStore.nodes.Doc.create(
+        { title: "Hop1", vec: makeVec(1) },
+        { id: "d1", validFrom: T0 },
+      );
+      const d2 = await rawStore.nodes.Doc.create(
+        { title: "Hop2", vec: makeVec(2) },
+        { id: "d2", validFrom: T0 },
+      );
+      await rawStore.edges.links.create(d0, d1, {}, { validFrom: T0 });
+      await rawStore.edges.links.create(d1, d2, {}, { validFrom: T0 });
+      // Closing triangle edge d2 -> d0 only becomes valid at T2!
+      await rawStore.edges.links.create(d2, d0, {}, { validFrom: T2 });
+
+      const doCsr = createDurableObjectCsr(rawStore, storage, {
+        wasmModule: csrWasm,
+        temporalIndex: true,
+      });
+
+      // 1. asOf hybridGraphRag at T1 vs T2
+      const ragT1 = await doCsr.accelerator.hybridGraphRag({
+        query: makeVec(0),
+        vectorSeedK: 1,
+        edges: ["links"],
+        direction: "out",
+        temporalMode: "asOf",
+        asOf: T1,
+        topK: 3,
+        hydrate: true,
+      });
+      expect(ragT1.results.map((r) => r.id)).toEqual(["d0", "d1", "d2"]);
+
+      // 2. Persist temporal .tgcsr v2 snapshot into DO SQLite & cold-load!
+      const saved = await doCsr.persist();
+      expect(saved.bytes).toBeGreaterThan(64);
+
+      const coldCsr = createDurableObjectCsr(rawStore, storage, {
+        wasmModule: csrWasm,
+        temporalIndex: true,
+      });
+      const ready = await coldCsr.ready();
+      expect(ready.source).toBe("snapshot");
+      expect(coldCsr.accelerator.stats().hydrations).toBe(0);
+
+      // 3. compareAt(T1, T2) detects the new closing edge d2 -> d0 with 0 SQL!
+      const diff = await coldCsr.accelerator.compareAt(T1, T2, {
+        mode: "pagerank",
+        edges: ["links"],
+        topK: 3,
+      });
+      expect(diff.addedEdges).toBe(1);
+      expect(diff.removedEdges).toBe(0);
+      expect(diff.topMovers).toHaveLength(3);
+      expect(coldCsr.accelerator.stats().hydrations).toBe(0);
+
+      // 4. WCOJ triangle store.query() pushdown at T1 (0 triangles) vs T2 (1 triangle from d0)!
+      const buildTri = (asOf: string) =>
+        coldCsr.store
+          .query()
+          .from("Doc", "a")
+          .whereNode("a", (a) => a.id.eq("d0"))
+          .traverse("links", "e1")
+          .to("Doc", "b")
+          .traverse("links", "e2")
+          .to("Doc", "c")
+          .traverse("links", "e3")
+          .to("Doc", "a2")
+          .where((ctx) => expr.eq(ctx.a2.id, ctx.a.id))
+          .temporal("asOf", asOf)
+          .select((ctx) => ({ a: ctx.a.id, b: ctx.b.id, c: ctx.c.id }));
+
+      expect(await buildTri(T1).execute()).toEqual([]);
+      expect(await buildTri(T2).execute()).toEqual([
+        { a: "d0", b: "d1", c: "d2" },
+      ]);
     });
   });
 });

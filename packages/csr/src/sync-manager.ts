@@ -23,6 +23,7 @@ import {
   metricCodeToName,
   parseAndQuantizeEmbeddingSq8,
 } from "./schema-discovery";
+import { I64_MAX, I64_MIN, parseIsoUtcToMicros } from "./temporal";
 import {
   CsrWasmEngine,
   type DecodedEntityRef,
@@ -70,7 +71,11 @@ function fingerprintsEqual(
     left.edgeCount === right.edgeCount &&
     left.edgeMaxUpdatedAt === right.edgeMaxUpdatedAt &&
     left.edgePropsLengthSum === right.edgePropsLengthSum &&
-    left.identityCount === right.identityCount
+    left.identityCount === right.identityCount &&
+    left.nodeValidFromCount === right.nodeValidFromCount &&
+    left.nodeValidToCount === right.nodeValidToCount &&
+    left.edgeValidFromCount === right.edgeValidFromCount &&
+    left.edgeValidToCount === right.edgeValidToCount
   );
 }
 
@@ -127,6 +132,7 @@ type ByteBufferWriter = Readonly<{
   writeU16: (value: number) => void;
   writeU32: (value: number) => void;
   writeU64: (value: bigint) => void;
+  writeI64: (value: bigint) => void;
   writeF32: (value: number) => void;
   writeF64: (value: number) => void;
   writeBytes: (bytes: Uint8Array) => void;
@@ -175,6 +181,11 @@ function createByteWriter(initialCapacity: number): ByteBufferWriter {
       view.setBigUint64(offset, value, true);
       offset += 8;
     },
+    writeI64(value: bigint) {
+      ensure(8);
+      view.setBigInt64(offset, value, true);
+      offset += 8;
+    },
     writeF32(value: number) {
       ensure(4);
       view.setFloat32(offset, value, true);
@@ -202,12 +213,14 @@ export type SemanticCsrSyncManagerOptions = WasmSource &
     syncMode?: CsrSyncMode | undefined;
     weightProperties?: readonly string[] | undefined;
     vectorField?: string | undefined;
+    temporalIndex?: boolean | undefined;
   }>;
 
 export class SemanticCsrSyncManager {
   readonly #graphId: string;
   readonly #wasmSource: WasmSource;
   readonly #syncMode: CsrSyncMode;
+  readonly #temporalIndex: boolean;
   #nodeKindNames: readonly string[];
   #edgeKindNames: readonly string[];
   #nodeKindToBit: ReadonlyMap<string, number>;
@@ -223,6 +236,9 @@ export class SemanticCsrSyncManager {
   #journalRowCount = 0;
   #journalReady = false;
   #dirty = false;
+  #hasTemporal = false;
+  #hasCrossKindDupIds = false;
+  #hasLossyStoredTimestamp = false;
   #lastFingerprint: AcceleratorLiveFingerprint | undefined;
 
   #hydrations = 0;
@@ -234,6 +250,7 @@ export class SemanticCsrSyncManager {
     this.#graphId = graph.id;
     this.#wasmSource = options;
     this.#syncMode = options.syncMode ?? "auto";
+    this.#temporalIndex = options.temporalIndex === true;
 
     this.#nodeKindNames = Object.keys(graph.nodes).toSorted((left, right) =>
       compareCodePoints(left, right),
@@ -416,6 +433,43 @@ export class SemanticCsrSyncManager {
     return this.#engine.decodeEdges(this.#handle, u32, this.#edgeKindNames);
   }
 
+  get temporalIndexEnabled(): boolean {
+    return this.#temporalIndex;
+  }
+
+  get hasTemporal(): boolean {
+    return this.#hasTemporal;
+  }
+
+  get hasCrossKindDupIds(): boolean {
+    return this.#hasCrossKindDupIds;
+  }
+
+  get hasLossyStoredTimestamp(): boolean {
+    return this.#hasLossyStoredTimestamp;
+  }
+
+  async withTemporalWindow<T>(
+    asOfUs: bigint | undefined,
+    run: () => T | Promise<T>,
+  ): Promise<T> {
+    if (
+      this.#engine === undefined ||
+      this.#handle === 0n ||
+      !this.#hasTemporal
+    ) {
+      return run();
+    }
+    this.#engine.setTemporalWindow(this.#handle, asOfUs);
+    try {
+      return await run();
+    } finally {
+      if (!this.#engine.isLatched && this.#handle !== 0n) {
+        this.#engine.setTemporalWindow(this.#handle, undefined);
+      }
+    }
+  }
+
   get isDirty(): boolean {
     return this.#dirty;
   }
@@ -511,6 +565,9 @@ export class SemanticCsrSyncManager {
           : { conflictingMetrics: previousConflictingMetrics }),
         }
       );
+    this.#hasTemporal = info.hasTemporal;
+    this.#hasCrossKindDupIds = info.hasCrossKindDupIds;
+    this.#hasLossyStoredTimestamp = false;
     this.#dirty = false;
     this.#lastFingerprint = undefined;
   }
@@ -518,9 +575,11 @@ export class SemanticCsrSyncManager {
   async hydrate(ctx: AlgorithmContext): Promise<void> {
     const engine = await this.ensureEngine();
     const needEdgeProps = this.#weightColumnNames.length > 0;
+    const includeTemporal = this.#temporalIndex;
     const snapshot = await readAcceleratorGraphSnapshot(ctx, {
       vectorField: this.#vectorColumn?.field,
       includeEdgeProps: needEdgeProps,
+      includeEndedValidTime: includeTemporal,
     });
 
     const sortedNodes = [...snapshot.nodes].toSorted(
@@ -689,6 +748,45 @@ export class SemanticCsrSyncManager {
 
     const arenaBytes = arena.finish();
     const vcCount = vecCol === undefined ? 0 : 1;
+    let hasLossyStoredTimestamp = false;
+    const nodeValidFrom =
+      includeTemporal ? new BigInt64Array(nodeCount) : undefined;
+    const nodeValidTo =
+      includeTemporal ? new BigInt64Array(nodeCount) : undefined;
+    const edgeValidFrom =
+      includeTemporal ? new BigInt64Array(edgeCount) : undefined;
+    const edgeValidTo =
+      includeTemporal ? new BigInt64Array(edgeCount) : undefined;
+
+    if (
+      includeTemporal &&
+      nodeValidFrom !== undefined &&
+      nodeValidTo !== undefined &&
+      edgeValidFrom !== undefined &&
+      edgeValidTo !== undefined
+    ) {
+      for (let index = 0; index < nodeCount; index++) {
+        const row = sortedNodes[index];
+        const vf = parseIsoUtcToMicros(row?.valid_from, "start");
+        const vt = parseIsoUtcToMicros(row?.valid_to, "end");
+        if (vf === undefined || vt === undefined) {
+          hasLossyStoredTimestamp = true;
+        }
+        nodeValidFrom[index] = vf ?? I64_MIN;
+        nodeValidTo[index] = vt ?? I64_MAX;
+      }
+      for (let index = 0; index < edgeCount; index++) {
+        const item = liveEdges[index];
+        const vf = parseIsoUtcToMicros(item?.row.valid_from, "start");
+        const vt = parseIsoUtcToMicros(item?.row.valid_to, "end");
+        if (vf === undefined || vt === undefined) {
+          hasLossyStoredTimestamp = true;
+        }
+        edgeValidFrom[index] = vf ?? I64_MIN;
+        edgeValidTo[index] = vt ?? I64_MAX;
+      }
+    }
+
     const estimatedBytes =
       64 +
       arenaBytes.byteLength +
@@ -701,10 +799,11 @@ export class SemanticCsrSyncManager {
         20 +
         nodeCount * (vecCol.stride + bq1WordCount * 8 + 8) +
         aliveWordCount * 8
-      ));
+      )) +
+      (includeTemporal ? (nodeCount + edgeCount) * 16 : 0);
 
     const writer = createByteWriter(estimatedBytes);
-    // Header (44 bytes)
+    // Header (48 bytes)
     writer.writeU64(snapshot.revision);
     writer.writeU32(nodeCount);
     writer.writeU32(edgeCount);
@@ -715,6 +814,7 @@ export class SemanticCsrSyncManager {
     writer.writeU32(arenaBytes.byteLength);
     writer.writeU32(graphIdSpan.off);
     writer.writeU32(graphIdSpan.len);
+    writer.writeU32(includeTemporal ? 1 : 0);
 
     // Arena & kind spans
     writer.writeBytes(arenaBytes);
@@ -802,17 +902,36 @@ export class SemanticCsrSyncManager {
       }
     }
 
+    if (
+      includeTemporal &&
+      nodeValidFrom !== undefined &&
+      nodeValidTo !== undefined &&
+      edgeValidFrom !== undefined &&
+      edgeValidTo !== undefined
+    ) {
+      for (const value of nodeValidFrom) writer.writeI64(value);
+      for (const value of nodeValidTo) writer.writeI64(value);
+      for (const value of edgeValidFrom) writer.writeI64(value);
+      for (const value of edgeValidTo) writer.writeI64(value);
+    }
+
     if (this.#handle !== 0n) {
       engine.drop(this.#handle);
     }
     this.#handle = engine.create(writer.finish());
+    const createdInfo = engine.graphInfo(this.#handle);
+    this.#hasTemporal = createdInfo.hasTemporal;
+    this.#hasCrossKindDupIds = createdInfo.hasCrossKindDupIds;
+    this.#hasLossyStoredTimestamp = hasLossyStoredTimestamp;
     this.#revision = snapshot.revision;
     this.#journalRowCount = snapshot.journalRowCount;
     this.#journalReady = snapshot.journalReady;
     this.#dirty = false;
     this.#hydrations += 1;
     if (!this.#journalReady) {
-      this.#lastFingerprint = await readAcceleratorLiveFingerprint(ctx);
+      this.#lastFingerprint = await readAcceleratorLiveFingerprint(ctx, {
+        includeEndedValidTime: includeTemporal,
+      });
     }
   }
 
@@ -856,7 +975,9 @@ export class SemanticCsrSyncManager {
         return;
       }
 
-      const fingerprint = await readAcceleratorLiveFingerprint(ctx);
+      const fingerprint = await readAcceleratorLiveFingerprint(ctx, {
+        includeEndedValidTime: this.#temporalIndex,
+      });
       if (fingerprintsEqual(this.#lastFingerprint, fingerprint)) {
         this.#dirty = false;
         this.#cacheHits += 1;
@@ -912,10 +1033,11 @@ export class SemanticCsrSyncManager {
 
     const vecCol = this.#vectorColumn;
     const needEdgeProps = this.#weightColumnNames.length > 0;
+    const includeTemporal = this.#hasTemporal;
     const currentNodes = await readAcceleratorNodesByKeys(
       ctx,
       [...nodeKeyMap.values()],
-      { vectorField: vecCol?.field },
+      { vectorField: vecCol?.field, includeEndedValidTime: includeTemporal },
     );
     const currentNodeMap = new Map<string, AcceleratorNodeRow>(
       currentNodes.map((row) => [entityKey(row.kind, row.id), row]),
@@ -923,7 +1045,10 @@ export class SemanticCsrSyncManager {
     const currentEdges = await readAcceleratorEdgesByKeys(
       ctx,
       [...edgeKeyMap.values()],
-      { includeEdgeProps: needEdgeProps },
+      {
+        includeEdgeProps: needEdgeProps,
+        includeEndedValidTime: includeTemporal,
+      },
     );
     const currentEdgeMap = new Map<string, AcceleratorEdgeRow>(
       currentEdges.map((row) => [entityKey(row.kind, row.id), row]),
@@ -966,6 +1091,18 @@ export class SemanticCsrSyncManager {
       writer.writeU16(idBytes.byteLength);
       writer.writeU16(0);
       writer.writeBytes(idBytes);
+
+      if (includeTemporal) {
+        const vf =
+          alive ? parseIsoUtcToMicros(liveRow.valid_from, "start") : I64_MIN;
+        const vt =
+          alive ? parseIsoUtcToMicros(liveRow.valid_to, "end") : I64_MAX;
+        if (vf === undefined || vt === undefined) {
+          this.#hasLossyStoredTimestamp = true;
+        }
+        writer.writeI64(vf ?? I64_MIN);
+        writer.writeI64(vt ?? I64_MAX);
+      }
 
       if (vecCol !== undefined) {
         writer.writeU32(0); // col_idx 0
@@ -1034,6 +1171,15 @@ export class SemanticCsrSyncManager {
           writer.writeF64(classified.value);
         }
       }
+      if (includeTemporal) {
+        const vf = parseIsoUtcToMicros(row.valid_from, "start");
+        const vt = parseIsoUtcToMicros(row.valid_to, "end");
+        if (vf === undefined || vt === undefined) {
+          this.#hasLossyStoredTimestamp = true;
+        }
+        writer.writeI64(vf ?? I64_MIN);
+        writer.writeI64(vt ?? I64_MAX);
+      }
     }
 
     // 4. Identity closure pairs
@@ -1049,6 +1195,8 @@ export class SemanticCsrSyncManager {
     }
 
     engine.applyDelta(this.#handle, writer.finish());
+    const updatedInfo = engine.graphInfo(this.#handle);
+    this.#hasCrossKindDupIds = updatedInfo.hasCrossKindDupIds;
     this.#revision = newRevision;
     this.#journalRowCount = newJournalRowCount;
     this.#dirty = false;

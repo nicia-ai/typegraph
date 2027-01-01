@@ -399,6 +399,8 @@ export type AcceleratorNodeRow = Readonly<{
   id: string;
   kind: string;
   embedding_raw?: unknown;
+  valid_from?: Date | string | null | undefined;
+  valid_to?: Date | string | null | undefined;
 }>;
 
 export type AcceleratorEdgeRow = Readonly<{
@@ -409,6 +411,8 @@ export type AcceleratorEdgeRow = Readonly<{
   to_kind: string;
   to_id: string;
   props?: string | undefined;
+  valid_from?: Date | string | null | undefined;
+  valid_to?: Date | string | null | undefined;
 }>;
 
 export type AcceleratorSnapshotReadOptions = Readonly<{
@@ -416,7 +420,16 @@ export type AcceleratorSnapshotReadOptions = Readonly<{
   vectorField?: string | undefined;
   /** Whether to select `e.props` during hydration (defaults to `true`). */
   includeEdgeProps?: boolean | undefined;
+  /**
+   * When `true`, reads all non-deleted rows (`deleted_at IS NULL`, including
+   * ended and future-dated valid-time rows) along with `valid_from` / `valid_to`
+   * so the accelerator can evaluate arbitrary `asOf` timestamps in-memory.
+   */
+  includeEndedValidTime?: boolean | undefined;
 }>;
+
+export type AcceleratorTemporalReadWindow =
+  Readonly<{ mode: "current" }> | Readonly<{ mode: "asOf"; asOf: string }>;
 
 export type AcceleratorEdgeWeightRow = Readonly<{
   id: string;
@@ -491,6 +504,10 @@ export type AcceleratorLiveFingerprint = Readonly<{
   edgeMaxUpdatedAt: string;
   edgePropsLengthSum: number;
   identityCount: number;
+  nodeValidFromCount?: number | undefined;
+  nodeValidToCount?: number | undefined;
+  edgeValidFromCount?: number | undefined;
+  edgeValidToCount?: number | undefined;
 }>;
 
 type ReadSqlTarget = Pick<GraphBackend | TransactionBackend, "execute">;
@@ -533,27 +550,33 @@ export async function readAcceleratorGraphSnapshot(
     : sql`, ${ctx.dialect.jsonExtract(sql.raw("n.props"), jsonPointer([options.vectorField]))} AS embedding_raw`;
   const edgePropsColumn =
     options.includeEdgeProps === false ? sql.empty() : sql`, e.props`;
+  const includeEnded = options.includeEndedValidTime === true;
+  const nodeTemporalColumns =
+    includeEnded ? sql`, n.valid_from, n.valid_to` : sql.empty();
+  const edgeTemporalColumns =
+    includeEnded ? sql`, e.valid_from, e.valid_to` : sql.empty();
   const queries = withPinnedReadInstant(() => {
     const now = currentReadInstant();
+    const temporalMode = includeEnded ? "includeEnded" : "current";
     const nodeFilter = compileTemporalFilter({
-      mode: "current",
+      mode: temporalMode,
       tableAlias: "n",
       currentTimestamp: now,
     });
     const edgeFilter = compileTemporalFilter({
-      mode: "current",
+      mode: temporalMode,
       tableAlias: "e",
       currentTimestamp: now,
     });
     return {
       nodesQuery: sql`
-        SELECT n.id, n.kind${vectorColumn}
+        SELECT n.id, n.kind${vectorColumn}${nodeTemporalColumns}
         FROM ${ctx.schema.nodesTable} n
         WHERE n.graph_id = ${ctx.graphId}
           AND ${nodeFilter}
       `,
       edgesQuery: sql`
-        SELECT e.id, e.kind, e.from_kind, e.from_id, e.to_kind, e.to_id${edgePropsColumn}
+        SELECT e.id, e.kind, e.from_kind, e.from_id, e.to_kind, e.to_id${edgePropsColumn}${edgeTemporalColumns}
         FROM ${ctx.schema.edgesTable} e
         WHERE e.graph_id = ${ctx.graphId}
           AND ${edgeFilter}
@@ -691,7 +714,10 @@ export async function readAcceleratorRevisionDelta(
 export async function readAcceleratorNodesByKeys(
   ctx: AlgorithmContext,
   keys: readonly Readonly<{ kind: string; id: string }>[],
-  options: Readonly<{ vectorField?: string | undefined }> = {},
+  options: Readonly<{
+    vectorField?: string | undefined;
+    includeEndedValidTime?: boolean | undefined;
+  }> = {},
 ): Promise<readonly AcceleratorNodeRow[]> {
   if (keys.length === 0) return [];
   const uniqueIds = [...new Set(keys.map((key) => key.id))];
@@ -702,9 +728,12 @@ export async function readAcceleratorNodesByKeys(
     options.vectorField === undefined ?
       sql.empty()
     : sql`, ${ctx.dialect.jsonExtract(sql.raw("n.props"), jsonPointer([options.vectorField]))} AS embedding_raw`;
+  const includeEnded = options.includeEndedValidTime === true;
+  const temporalColumns =
+    includeEnded ? sql`, n.valid_from, n.valid_to` : sql.empty();
   const query = withPinnedReadInstant(() => {
     const nodeFilter = compileTemporalFilter({
-      mode: "current",
+      mode: includeEnded ? "includeEnded" : "current",
       tableAlias: "n",
       currentTimestamp: currentReadInstant(),
     });
@@ -714,7 +743,7 @@ export async function readAcceleratorNodesByKeys(
       { negated: false, elementType: undefined },
     );
     return sql`
-      SELECT n.id, n.kind${vectorColumn}
+      SELECT n.id, n.kind${vectorColumn}${temporalColumns}
       FROM ${ctx.schema.nodesTable} n
       WHERE n.graph_id = ${ctx.graphId}
         AND ${idFilter}
@@ -729,11 +758,14 @@ export async function readAcceleratorNodesByKeys(
   );
 }
 
-/** Batched read of current visible edge rows by `(kind, id)` pairs for delta sync. */
+/** Batched read of visible edge rows by `(kind, id)` pairs for delta sync. */
 export async function readAcceleratorEdgesByKeys(
   ctx: AlgorithmContext,
   keys: readonly Readonly<{ kind: string; id: string }>[],
-  options: Readonly<{ includeEdgeProps?: boolean | undefined }> = {},
+  options: Readonly<{
+    includeEdgeProps?: boolean | undefined;
+    includeEndedValidTime?: boolean | undefined;
+  }> = {},
 ): Promise<readonly AcceleratorEdgeRow[]> {
   if (keys.length === 0) return [];
   const uniqueIds = [...new Set(keys.map((key) => key.id))];
@@ -742,9 +774,12 @@ export async function readAcceleratorEdgesByKeys(
   );
   const edgePropsColumn =
     options.includeEdgeProps === false ? sql.empty() : sql`, e.props`;
+  const includeEnded = options.includeEndedValidTime === true;
+  const temporalColumns =
+    includeEnded ? sql`, e.valid_from, e.valid_to` : sql.empty();
   const query = withPinnedReadInstant(() => {
     const edgeFilter = compileTemporalFilter({
-      mode: "current",
+      mode: includeEnded ? "includeEnded" : "current",
       tableAlias: "e",
       currentTimestamp: currentReadInstant(),
     });
@@ -754,7 +789,7 @@ export async function readAcceleratorEdgesByKeys(
       { negated: false, elementType: undefined },
     );
     return sql`
-      SELECT e.id, e.kind, e.from_kind, e.from_id, e.to_kind, e.to_id${edgePropsColumn}
+      SELECT e.id, e.kind, e.from_kind, e.from_id, e.to_kind, e.to_id${edgePropsColumn}${temporalColumns}
       FROM ${ctx.schema.edgesTable} e
       WHERE e.graph_id = ${ctx.graphId}
         AND ${idFilter}
@@ -777,11 +812,13 @@ export async function readAcceleratorEdgeWeightsByProperty(
   ctx: AlgorithmContext,
   weightProperty: string,
   edgeKinds: readonly string[],
+  temporal?: AcceleratorTemporalReadWindow,
 ): Promise<readonly AcceleratorEdgeWeightRow[]> {
   if (edgeKinds.length === 0) return [];
   const query = withPinnedReadInstant(() => {
     const edgeFilter = compileTemporalFilter({
-      mode: "current",
+      mode: temporal?.mode ?? "current",
+      asOf: temporal?.mode === "asOf" ? temporal.asOf : undefined,
       tableAlias: "e",
       currentTimestamp: currentReadInstant(),
     });
@@ -839,6 +876,7 @@ export async function readAcceleratorEntitiesForHydration(
   ctx: AlgorithmContext,
   nodeKeys: readonly Readonly<{ kind: string; id: string }>[],
   edgeKeys: readonly Readonly<{ kind: string; id: string }>[],
+  temporal?: AcceleratorTemporalReadWindow,
 ): Promise<AcceleratorHydratedEntities> {
   const uniqueNodeIds = [...new Set(nodeKeys.map((key) => key.id))];
   const uniqueEdgeIds = [...new Set(edgeKeys.map((key) => key.id))];
@@ -854,13 +892,17 @@ export async function readAcceleratorEntitiesForHydration(
 
   const query = withPinnedReadInstant(() => {
     const now = currentReadInstant();
+    const mode = temporal?.mode ?? "current";
+    const asOf = temporal?.mode === "asOf" ? temporal.asOf : undefined;
     const nodeFilter = compileTemporalFilter({
-      mode: "current",
+      mode,
+      asOf,
       tableAlias: "n",
       currentTimestamp: now,
     });
     const edgeFilter = compileTemporalFilter({
-      mode: "current",
+      mode,
+      asOf,
       tableAlias: "e",
       currentTimestamp: now,
     });
@@ -989,6 +1031,7 @@ export type AcceleratorHydratedNodeRow = Readonly<{
 export async function readAcceleratorNodeRowsByKeys(
   ctx: AlgorithmContext,
   keys: readonly Readonly<{ kind: string; id: string }>[],
+  temporal?: AcceleratorTemporalReadWindow,
 ): Promise<readonly AcceleratorHydratedNodeRow[]> {
   if (keys.length === 0) return [];
   const uniqueIds = [...new Set(keys.map((key) => key.id))];
@@ -998,7 +1041,8 @@ export async function readAcceleratorNodeRowsByKeys(
   const query = withPinnedReadInstant(() => {
     const now = currentReadInstant();
     const nodeFilter = compileTemporalFilter({
-      mode: "current",
+      mode: temporal?.mode ?? "current",
+      asOf: temporal?.mode === "asOf" ? temporal.asOf : undefined,
       tableAlias: "n",
       currentTimestamp: now,
     });
@@ -1040,16 +1084,19 @@ export async function readAcceleratorIdentityClosure(
  */
 export async function readAcceleratorLiveFingerprint(
   ctx: AlgorithmContext,
+  options: Readonly<{ includeEndedValidTime?: boolean | undefined }> = {},
 ): Promise<AcceleratorLiveFingerprint> {
+  const includeEnded = options.includeEndedValidTime === true;
   const queries = withPinnedReadInstant(() => {
     const now = currentReadInstant();
+    const mode = includeEnded ? "includeEnded" : "current";
     const nodeFilter = compileTemporalFilter({
-      mode: "current",
+      mode,
       tableAlias: "n",
       currentTimestamp: now,
     });
     const edgeFilter = compileTemporalFilter({
-      mode: "current",
+      mode,
       tableAlias: "e",
       currentTimestamp: now,
     });
@@ -1058,7 +1105,9 @@ export async function readAcceleratorLiveFingerprint(
         SELECT
           COUNT(*) AS cnt,
           COALESCE(SUM(n.version), 0) AS vsum,
-          MAX(n.updated_at) AS max_upd
+          MAX(n.updated_at) AS max_upd,
+          COUNT(n.valid_from) AS vf_cnt,
+          COUNT(n.valid_to) AS vt_cnt
         FROM ${ctx.schema.nodesTable} n
         WHERE n.graph_id = ${ctx.graphId}
           AND ${nodeFilter}
@@ -1067,7 +1116,9 @@ export async function readAcceleratorLiveFingerprint(
         SELECT
           COUNT(*) AS cnt,
           MAX(e.updated_at) AS max_upd,
-          COALESCE(SUM(LENGTH(CAST(e.props AS TEXT))), 0) AS props_len_sum
+          COALESCE(SUM(LENGTH(CAST(e.props AS TEXT))), 0) AS props_len_sum,
+          COUNT(e.valid_from) AS vf_cnt,
+          COUNT(e.valid_to) AS vt_cnt
         FROM ${ctx.schema.edgesTable} e
         WHERE e.graph_id = ${ctx.graphId}
           AND ${edgeFilter}
@@ -1080,6 +1131,8 @@ export async function readAcceleratorLiveFingerprint(
       cnt: number | string;
       vsum: number | string | null;
       max_upd: Date | string | null;
+      vf_cnt: number | string;
+      vt_cnt: number | string;
     }>
   >(asCompiledReadRowsSql(queries.nodesQuery));
   const edgeRows = await ctx.backend.execute<
@@ -1087,6 +1140,8 @@ export async function readAcceleratorLiveFingerprint(
       cnt: number | string;
       max_upd: Date | string | null;
       props_len_sum: number | string | null;
+      vf_cnt: number | string;
+      vt_cnt: number | string;
     }>
   >(asCompiledReadRowsSql(queries.edgesQuery));
 
@@ -1121,5 +1176,9 @@ export async function readAcceleratorLiveFingerprint(
     edgeMaxUpdatedAt: formatUpdatedAt(edgeRows[0]?.max_upd),
     edgePropsLengthSum: Number(edgeRows[0]?.props_len_sum ?? 0),
     identityCount,
+    nodeValidFromCount: Number(nodeRows[0]?.vf_cnt ?? 0),
+    nodeValidToCount: Number(nodeRows[0]?.vt_cnt ?? 0),
+    edgeValidFromCount: Number(edgeRows[0]?.vf_cnt ?? 0),
+    edgeValidToCount: Number(edgeRows[0]?.vt_cnt ?? 0),
   };
 }

@@ -14,6 +14,7 @@ import {
 import {
   type AcceleratableStore,
   type AcceleratorOutcome,
+  type AcceleratorTemporalReadWindow,
   type AlgorithmContext,
   assertSemanticOptionsSupported,
   createAcceleratorContext,
@@ -52,6 +53,7 @@ import {
   entityKey,
   SemanticCsrSyncManager,
 } from "./sync-manager";
+import { nowMicros, parseRequiredAsOfMicros } from "./temporal";
 import {
   CsrStatusError,
   type DecodedEntityRef,
@@ -127,10 +129,19 @@ export type CreateCsrAcceleratorOptions = WasmSource &
      */
     vectorField?: string | undefined;
     /**
-     * Enables `store.query()` and `store.batchOnce()` recursive traversal
-     * pushdown into WASM + single-statement flat SQL hydration (default: `true`).
+     * Enables `store.query()` and `store.batchOnce()` recursive and WCOJ
+     * cyclic/diamond pattern pushdown into WASM + single-statement flat SQL
+     * hydration (default: `true`).
      */
     enableQueryPushdown?: boolean | undefined;
+    /**
+     * Indexes half-open valid-time intervals (`[validFrom, validTo)` in signed
+     * 64-bit epoch microseconds) for every non-deleted node and edge inside
+     * WASM linear memory, unlocking sub-millisecond `asOf` time-travel across
+     * all algorithms, `vectorSearch`, `hybridGraphRag`, `store.query()`, and
+     * `accelerator.compareAt(t1, t2)` (default: `false`, 0 bytes overhead).
+     */
+    temporalIndex?: boolean | undefined;
     /** Internal test hook for load-bearing mutation checks. */
     __testMutationHook?: CsrTestMutationHook | undefined;
   }>;
@@ -181,6 +192,10 @@ export type VectorSearchOptions<G extends GraphDef = GraphDef> = Readonly<{
   nodeKinds?: readonly (keyof G["nodes"] & string)[] | undefined;
   expandOntology?: boolean | undefined;
   resolveIdentity?: boolean | undefined;
+  /** Valid-time mode: `"current"` (default) or `"asOf"` (requires `temporalIndex: true`). */
+  temporalMode?: "current" | "asOf" | undefined;
+  /** ISO-8601 UTC timestamp evaluated when `temporalMode: "asOf"` (or provided directly). */
+  asOf?: string | undefined;
 }>;
 
 export type VectorSearchResult = Readonly<{
@@ -250,6 +265,10 @@ export type HybridGraphRagOptions<G extends GraphDef = GraphDef> = Readonly<{
    * cold-loaded `.tgcsr` v2 snapshots.
    */
   hydrate?: boolean | undefined;
+  /** Valid-time mode: `"current"` (default) or `"asOf"` (requires `temporalIndex: true`). */
+  temporalMode?: "current" | "asOf" | undefined;
+  /** ISO-8601 UTC timestamp evaluated when `temporalMode: "asOf"` (or provided directly). */
+  asOf?: string | undefined;
 }>;
 
 export type HybridGraphRagNodeResult = Readonly<{
@@ -304,7 +323,92 @@ export type LocalPersonalizedPageRankOptions<G extends GraphDef = GraphDef> =
     topK?: number | undefined;
     weightProperty?: string | undefined;
     defaultWeight?: number | undefined;
+    /** Valid-time mode: `"current"` (default) or `"asOf"` (requires `temporalIndex: true`). */
+    temporalMode?: "current" | "asOf" | undefined;
+    /** ISO-8601 UTC timestamp evaluated when `temporalMode: "asOf"` (or provided directly). */
+    asOf?: string | undefined;
   }>;
+
+export type TemporalCompareMode = "pagerank" | "ppr" | "wcc" | "graphRag";
+
+export type TemporalCompareOptions<G extends GraphDef = GraphDef> = Readonly<{
+  /** Structural comparison mode (defaults to `"graphRag"` if `query` given, `"ppr"` if `seeds` given, else `"pagerank"`). */
+  mode?: TemporalCompareMode | undefined;
+  /** Edge kinds to traverse. */
+  edges: readonly (keyof G["edges"] & string)[];
+  /** Edge traversal direction (default: `"out"`, or `"both"` for `"graphRag"`). */
+  direction?: TraversalDirection | undefined;
+  /** Node kinds in scope (default: all kinds). */
+  nodeKinds?: readonly (keyof G["nodes"] & string)[] | undefined;
+  /** Expand nodeKinds/edges via subClassOf/subPropertyOf/inverseOf. */
+  expandOntology?: boolean | undefined;
+  /** Number of top movers returned (default: 10). */
+  topK?: number | undefined;
+  /** Maximum sample IDs returned for added/removed nodes and edges (default: 20). */
+  sampleLimit?: number | undefined;
+  /** Seeds for `"ppr"` or `"graphRag"` mode. */
+  seeds?: readonly PersonalizedPageRankSeed<G>[] | undefined;
+  /** Query vector for `"graphRag"` mode. */
+  query?: readonly number[] | Float32Array | undefined;
+  /** Optional vector field override for `"graphRag"` mode. */
+  vectorField?: string | undefined;
+  /** Vector metric override for `"graphRag"` mode. */
+  metric?: VectorMetricName | undefined;
+  /** Stage 1 vector seed count for `"graphRag"` mode (default: 20). */
+  vectorSeedK?: number | undefined;
+  /** Damping factor in `[0, 1)` (default: 0.85). */
+  dampingFactor?: number | undefined;
+  /** Convergence tolerance (default: 1e-8). */
+  tolerance?: number | undefined;
+  /** Maximum iterations (default: 1000). */
+  maxIterations?: number | undefined;
+}>;
+
+export type TemporalCompareMover = Readonly<{
+  id: string;
+  kind: string;
+  scoreT1: number;
+  scoreT2: number;
+  delta: number;
+}>;
+
+export type TemporalClusterMergeEvent = Readonly<{
+  t2ComponentId: string;
+  t2ComponentKind: string;
+  t2Size: number;
+  sourceT1Components: readonly PathNode[];
+}>;
+
+export type TemporalClusterSplitEvent = Readonly<{
+  t1ComponentId: string;
+  t1ComponentKind: string;
+  t1Size: number;
+  resultingT2Components: readonly PathNode[];
+}>;
+
+export type TemporalClusterEvents = Readonly<{
+  componentCountT1: number;
+  componentCountT2: number;
+  mergedComponents: readonly TemporalClusterMergeEvent[];
+  splitComponents: readonly TemporalClusterSplitEvent[];
+}>;
+
+export type TemporalCompareResult = Readonly<{
+  mode: TemporalCompareMode;
+  t1: string;
+  t2: string;
+  addedNodes: number;
+  removedNodes: number;
+  addedEdges: number;
+  removedEdges: number;
+  addedNodeSamples: readonly PathNode[];
+  removedNodeSamples: readonly PathNode[];
+  addedEdgeSamples: readonly DecodedEntityRef[];
+  removedEdgeSamples: readonly DecodedEntityRef[];
+  topMovers: readonly TemporalCompareMover[];
+  clusterEvents: TemporalClusterEvents;
+  timingMs: number;
+}>;
 
 export type CsrAccelerator<G extends GraphDef = GraphDef> =
   GraphAlgorithmAccelerator<G> &
@@ -344,8 +448,19 @@ export type CsrAccelerator<G extends GraphDef = GraphDef> =
           nodeKinds?: readonly string[];
           expandOntology?: boolean;
           resolveIdentity?: boolean;
+          temporalMode?: "current" | "asOf" | undefined;
+          asOf?: string | undefined;
         }>,
       ) => Promise<number>;
+      /**
+       * Dual-instant structural attribution between valid-time timestamps `t1`
+       * and `t2` in two zero-SQL WASM passes (requires `temporalIndex: true`).
+       */
+      compareAt: (
+        t1: string,
+        t2: string,
+        options: TemporalCompareOptions<G>,
+      ) => Promise<TemporalCompareResult>;
       /** Direct access to the SIMD128 sorted u32 intersection primitive. */
       intersectSortedU32: (
         a: Uint32Array,
@@ -520,6 +635,7 @@ async function resolveAuditedEdgeWeights(
   edgeKindMask: bigint,
   weightProperty: string,
   defaultWeight: number | undefined,
+  temporal?: AcceleratorTemporalReadWindow,
 ): Promise<Float64Array> {
   const engine = sync.engine;
   const handle = sync.handle;
@@ -554,6 +670,7 @@ async function resolveAuditedEdgeWeights(
     ctx,
     weightProperty,
     selectedEdgeKinds,
+    temporal,
   );
   const orderedRows = [...rows].toSorted(
     (left, right) =>
@@ -661,7 +778,12 @@ function normalizePprSeeds<G extends GraphDef>(
     );
 }
 
-function canAccelerateCoordinate(
+type ResolvedAlgorithmTemporal = Readonly<{
+  asOfUs?: bigint | undefined;
+  window: AcceleratorTemporalReadWindow;
+}>;
+
+function resolveAlgorithmCoordinate(
   ctx: AlgorithmContext,
   options: Readonly<{
     temporalMode?: string | undefined;
@@ -669,12 +791,75 @@ function canAccelerateCoordinate(
     recordedAsOf?: string | undefined;
   }>,
   sync: SemanticCsrSyncManager,
-): boolean {
-  if (sync.exceedsBitmaskCapacity) return false;
-  if (options.recordedAsOf !== undefined) return false;
-  if (options.asOf !== undefined) return false;
+): ResolvedAlgorithmTemporal | undefined {
+  if (sync.exceedsBitmaskCapacity) return undefined;
+  if (
+    options.recordedAsOf !== undefined ||
+    ctx.recordedReadBinding !== undefined
+  ) {
+    return undefined;
+  }
   const resolvedMode = options.temporalMode ?? ctx.defaultTemporalMode;
-  return resolvedMode === "current";
+  if (resolvedMode === "current") {
+    if (options.asOf !== undefined) return undefined;
+    return { window: { mode: "current" } };
+  }
+  if (resolvedMode === "asOf") {
+    if (options.asOf === undefined) return undefined;
+    if (!sync.temporalIndexEnabled && !sync.hasTemporal) return undefined;
+    const asOfUs = parseRequiredAsOfMicros(options.asOf);
+    if (asOfUs === undefined) return undefined;
+    return { asOfUs, window: { mode: "asOf", asOf: options.asOf } };
+  }
+  return undefined;
+}
+
+function resolveStandaloneTemporalCoordinate(
+  options: Readonly<{
+    temporalMode?: "current" | "asOf" | undefined;
+    asOf?: string | undefined;
+    resolveIdentity?: boolean | undefined;
+  }>,
+  sync: SemanticCsrSyncManager,
+  operation: string,
+): ResolvedAlgorithmTemporal {
+  const mode =
+    options.temporalMode ?? (options.asOf === undefined ? "current" : "asOf");
+  if (mode === "current") {
+    if (options.asOf !== undefined) {
+      throw new ConfigurationError(
+        `${operation} cannot specify 'asOf' with temporalMode "current".`,
+        { temporalMode: mode, asOf: options.asOf },
+      );
+    }
+    return { window: { mode: "current" } };
+  }
+  if (options.asOf === undefined) {
+    throw new ConfigurationError(
+      `${operation} with temporalMode "asOf" requires an 'asOf' timestamp.`,
+      { temporalMode: mode },
+    );
+  }
+  if (options.resolveIdentity === true) {
+    throw new ConfigurationError(
+      `${operation} cannot combine resolveIdentity: true with temporalMode "asOf".`,
+      { temporalMode: mode, resolveIdentity: true },
+    );
+  }
+  if (!sync.temporalIndexEnabled && !sync.hasTemporal) {
+    throw new ConfigurationError(
+      `${operation} with temporalMode "asOf" requires temporalIndex: true on createCsrAccelerator() / withCsr().`,
+      { operation, temporalMode: mode },
+    );
+  }
+  const asOfUs = parseRequiredAsOfMicros(options.asOf);
+  if (asOfUs === undefined) {
+    throw new ConfigurationError(
+      `${operation} received an invalid or sub-microsecond asOf timestamp: "${options.asOf}".`,
+      { operation, asOf: options.asOf },
+    );
+  }
+  return { asOfUs, window: { mode: "asOf", asOf: options.asOf } };
 }
 
 function batchDecodeNodes(
@@ -850,11 +1035,37 @@ export function createCsrAccelerator<G extends GraphDef>(
   async function runWithCircuitBreaker<T>(
     ctx: AlgorithmContext,
     sqlSupportsFallback: boolean,
+    temporal: ResolvedAlgorithmTemporal,
     run: () => T | Promise<T>,
   ): Promise<AcceleratorOutcome<T>> {
+    const executeScoped = async (): Promise<AcceleratorOutcome<T>> => {
+      if (temporal.window.mode === "asOf") {
+        if (!sync.hasTemporal || sync.hasLossyStoredTimestamp) {
+          if (sqlSupportsFallback) return UNHANDLED;
+          throw new ConfigurationError(
+            "Temporal asOf query requires temporalIndex: true with lossless microsecond timestamps.",
+          );
+        }
+        return {
+          handled: true,
+          value: await sync.withTemporalWindow(temporal.asOfUs, run),
+        };
+      }
+      if (sync.hasTemporal) {
+        if (sync.hasLossyStoredTimestamp && sqlSupportsFallback) {
+          return UNHANDLED;
+        }
+        return {
+          handled: true,
+          value: await sync.withTemporalWindow(nowMicros(), run),
+        };
+      }
+      return { handled: true, value: await run() };
+    };
+
     try {
       await sync.sync(ctx);
-      return { handled: true, value: await run() };
+      return await executeScoped();
     } catch (error) {
       if (!(error instanceof WasmTrappedError)) {
         throw error;
@@ -864,7 +1075,7 @@ export function createCsrAccelerator<G extends GraphDef>(
         return UNHANDLED;
       }
       await sync.hydrate(ctx);
-      return { handled: true, value: await run() };
+      return await executeScoped();
     }
   }
 
@@ -890,7 +1101,8 @@ export function createCsrAccelerator<G extends GraphDef>(
       assertSemanticOptionsSupported(ctx, options_, "degree");
       assertValidEndpointKind(ctx, node);
       assertValidOptionalEdgeKinds(ctx, options_.edges);
-      if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
+      const temporal = resolveAlgorithmCoordinate(ctx, options_, sync);
+      if (temporal === undefined) return UNHANDLED;
       const requested = options_.edges ?? Object.keys(ctx.graph.edges);
       if (requested.length === 0) return { handled: true, value: 0 };
       const direction = options_.direction ?? "both";
@@ -902,7 +1114,7 @@ export function createCsrAccelerator<G extends GraphDef>(
         options_.expandOntology,
         mutationHook,
       );
-      return runWithCircuitBreaker(ctx, true, () => {
+      return runWithCircuitBreaker(ctx, true, temporal, () => {
         const { engine, handle } = requireEngineAndHandle();
         const sources = resolveEndpointIndices(sync, node);
         if (sources.length === 0) return 0;
@@ -925,7 +1137,8 @@ export function createCsrAccelerator<G extends GraphDef>(
         DEFAULT_MAX_HOPS,
         "maxHops",
       );
-      if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
+      const temporal = resolveAlgorithmCoordinate(ctx, options_, sync);
+      if (temporal === undefined) return UNHANDLED;
       const direction = options_.direction ?? "out";
       const { fwdMask, invMask } = resolveMasks(
         ctx,
@@ -935,7 +1148,7 @@ export function createCsrAccelerator<G extends GraphDef>(
         options_.expandOntology,
         mutationHook,
       );
-      return runWithCircuitBreaker(ctx, true, () => {
+      return runWithCircuitBreaker(ctx, true, temporal, () => {
         const { engine, handle } = requireEngineAndHandle();
         const sources = resolveEndpointIndices(sync, from);
         if (sources.length === 0) return [];
@@ -966,7 +1179,8 @@ export function createCsrAccelerator<G extends GraphDef>(
         DEFAULT_NEIGHBOR_DEPTH,
         "depth",
       );
-      if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
+      const temporal = resolveAlgorithmCoordinate(ctx, options_, sync);
+      if (temporal === undefined) return UNHANDLED;
       const direction = options_.direction ?? "out";
       const { fwdMask, invMask } = resolveMasks(
         ctx,
@@ -976,7 +1190,7 @@ export function createCsrAccelerator<G extends GraphDef>(
         options_.expandOntology,
         mutationHook,
       );
-      return runWithCircuitBreaker(ctx, true, () => {
+      return runWithCircuitBreaker(ctx, true, temporal, () => {
         const { engine, handle } = requireEngineAndHandle();
         const sources = resolveEndpointIndices(sync, node);
         if (sources.length === 0) return [];
@@ -1008,7 +1222,8 @@ export function createCsrAccelerator<G extends GraphDef>(
         DEFAULT_MAX_HOPS,
         "maxHops",
       );
-      if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
+      const temporal = resolveAlgorithmCoordinate(ctx, options_, sync);
+      if (temporal === undefined) return UNHANDLED;
       const direction = options_.direction ?? "out";
       const { fwdMask, invMask } = resolveMasks(
         ctx,
@@ -1018,7 +1233,7 @@ export function createCsrAccelerator<G extends GraphDef>(
         options_.expandOntology,
         mutationHook,
       );
-      return runWithCircuitBreaker(ctx, true, () => {
+      return runWithCircuitBreaker(ctx, true, temporal, () => {
         const { engine, handle } = requireEngineAndHandle();
         const sources = resolveEndpointIndices(sync, from);
         const targets = resolveEndpointIndices(sync, to);
@@ -1046,7 +1261,8 @@ export function createCsrAccelerator<G extends GraphDef>(
         DEFAULT_MAX_HOPS,
         "maxHops",
       );
-      if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
+      const temporal = resolveAlgorithmCoordinate(ctx, options_, sync);
+      if (temporal === undefined) return UNHANDLED;
       const direction = options_.direction ?? "out";
       const { fwdMask, invMask } = resolveMasks(
         ctx,
@@ -1056,7 +1272,7 @@ export function createCsrAccelerator<G extends GraphDef>(
         options_.expandOntology,
         mutationHook,
       );
-      return runWithCircuitBreaker(ctx, true, () => {
+      return runWithCircuitBreaker(ctx, true, temporal, () => {
         const { engine, handle } = requireEngineAndHandle();
         const sources = resolveEndpointIndices(sync, from);
         const targets = resolveEndpointIndices(sync, to);
@@ -1092,7 +1308,8 @@ export function createCsrAccelerator<G extends GraphDef>(
         "weightedShortestPath",
         "maxIterations",
       );
-      if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
+      const temporal = resolveAlgorithmCoordinate(ctx, options_, sync);
+      if (temporal === undefined) return UNHANDLED;
       const direction = options_.direction ?? "out";
       const { fwdMask, invMask, allEdgeKinds } = resolveMasks(
         ctx,
@@ -1103,7 +1320,7 @@ export function createCsrAccelerator<G extends GraphDef>(
         mutationHook,
       );
       const allEdgeMask = sync.edgeKindMask(allEdgeKinds);
-      return runWithCircuitBreaker(ctx, true, async () => {
+      return runWithCircuitBreaker(ctx, true, temporal, async () => {
         const { engine, handle } = requireEngineAndHandle();
         const edgeWeights = await resolveAuditedEdgeWeights(
           ctx,
@@ -1112,6 +1329,7 @@ export function createCsrAccelerator<G extends GraphDef>(
           allEdgeMask,
           options_.weightProperty,
           options_.defaultWeight,
+          temporal.window,
         );
         const sources = resolveEndpointIndices(sync, from);
         const targets = resolveEndpointIndices(sync, to);
@@ -1169,7 +1387,8 @@ export function createCsrAccelerator<G extends GraphDef>(
           { defaultWeight: options_.defaultWeight },
         );
       }
-      if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
+      const temporal = resolveAlgorithmCoordinate(ctx, options_, sync);
+      if (temporal === undefined) return UNHANDLED;
 
       const direction = options_.direction ?? "out";
       const resolvedNodeKinds = resolveSemanticNodeKinds(
@@ -1190,7 +1409,7 @@ export function createCsrAccelerator<G extends GraphDef>(
       const sqlSupports =
         ctx.backend.capabilities.graphAnalytics?.supported === true;
 
-      return runWithCircuitBreaker(ctx, sqlSupports, async () => {
+      return runWithCircuitBreaker(ctx, sqlSupports, temporal, async () => {
         const { engine, handle } = requireEngineAndHandle();
         const useEdgeWeights = options_.weightProperty !== undefined;
         const edgeWeights =
@@ -1202,6 +1421,7 @@ export function createCsrAccelerator<G extends GraphDef>(
               allEdgeMask,
               options_.weightProperty,
               options_.defaultWeight,
+              temporal.window,
             )
           : new Float64Array(0);
         try {
@@ -1272,7 +1492,8 @@ export function createCsrAccelerator<G extends GraphDef>(
           { defaultWeight: options_.defaultWeight },
         );
       }
-      if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
+      const temporal = resolveAlgorithmCoordinate(ctx, options_, sync);
+      if (temporal === undefined) return UNHANDLED;
 
       const direction = options_.direction ?? "out";
       const resolvedNodeKinds = resolveSemanticNodeKinds(
@@ -1293,7 +1514,7 @@ export function createCsrAccelerator<G extends GraphDef>(
       const sqlSupports =
         ctx.backend.capabilities.graphAnalytics?.supported === true;
 
-      return runWithCircuitBreaker(ctx, sqlSupports, async () => {
+      return runWithCircuitBreaker(ctx, sqlSupports, temporal, async () => {
         const { engine, handle } = requireEngineAndHandle();
         const useEdgeWeights = options_.weightProperty !== undefined;
         const edgeWeights =
@@ -1305,6 +1526,7 @@ export function createCsrAccelerator<G extends GraphDef>(
               allEdgeMask,
               options_.weightProperty,
               options_.defaultWeight,
+              temporal.window,
             )
           : new Float64Array(0);
         const seedNodeIndices = new Uint32Array(normalizedSeeds.length);
@@ -1377,7 +1599,8 @@ export function createCsrAccelerator<G extends GraphDef>(
         "weaklyConnectedComponents",
         "maxIterations",
       );
-      if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
+      const temporal = resolveAlgorithmCoordinate(ctx, options_, sync);
+      if (temporal === undefined) return UNHANDLED;
 
       const resolvedNodeKinds = resolveSemanticNodeKinds(
         ctx,
@@ -1396,7 +1619,7 @@ export function createCsrAccelerator<G extends GraphDef>(
       const sqlSupports =
         ctx.backend.capabilities.graphAnalytics?.supported === true;
 
-      return runWithCircuitBreaker(ctx, sqlSupports, () => {
+      return runWithCircuitBreaker(ctx, sqlSupports, temporal, () => {
         const { engine, handle } = requireEngineAndHandle();
         const raw = engine.weaklyConnectedComponents(
           handle,
@@ -1436,7 +1659,8 @@ export function createCsrAccelerator<G extends GraphDef>(
         "stronglyConnectedComponents",
         "maxWorkingSetSize",
       );
-      if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
+      const temporal = resolveAlgorithmCoordinate(ctx, options_, sync);
+      if (temporal === undefined) return UNHANDLED;
 
       const resolvedNodeKinds = resolveSemanticNodeKinds(
         ctx,
@@ -1455,7 +1679,7 @@ export function createCsrAccelerator<G extends GraphDef>(
       const maxWorkingSetSize =
         options_.maxWorkingSetSize ?? DEFAULT_MAX_WORKING_SET_SIZE;
 
-      return runWithCircuitBreaker(ctx, true, () => {
+      return runWithCircuitBreaker(ctx, true, temporal, () => {
         const { engine, handle } = requireEngineAndHandle();
         if (sync.nodeCount() + sync.edgeCount() > maxWorkingSetSize) {
           throw new GraphAlgorithmWorkingSetLimitError(
@@ -1506,7 +1730,8 @@ export function createCsrAccelerator<G extends GraphDef>(
         "findCycles",
         "maxWorkingSetSize",
       );
-      if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
+      const temporal = resolveAlgorithmCoordinate(ctx, options_, sync);
+      if (temporal === undefined) return UNHANDLED;
 
       const resolvedNodeKinds = resolveSemanticNodeKinds(
         ctx,
@@ -1525,7 +1750,7 @@ export function createCsrAccelerator<G extends GraphDef>(
       const maxWorkingSetSize =
         options_.maxWorkingSetSize ?? DEFAULT_MAX_WORKING_SET_SIZE;
 
-      return runWithCircuitBreaker(ctx, true, () => {
+      return runWithCircuitBreaker(ctx, true, temporal, () => {
         const { engine, handle } = requireEngineAndHandle();
         if (sync.nodeCount() + sync.edgeCount() > maxWorkingSetSize) {
           throw new GraphAlgorithmWorkingSetLimitError(
@@ -1586,7 +1811,8 @@ export function createCsrAccelerator<G extends GraphDef>(
       assertValidNodeKinds(ctx, options_.nodeKinds);
       const maxIters = options_.maxIterations ?? DEFAULT_MAX_ITERATIONS;
       assertPositiveSafeInt(maxIters, "labelPropagation", "maxIterations");
-      if (!canAccelerateCoordinate(ctx, options_, sync)) return UNHANDLED;
+      const temporal = resolveAlgorithmCoordinate(ctx, options_, sync);
+      if (temporal === undefined) return UNHANDLED;
 
       const resolvedNodeKinds = resolveSemanticNodeKinds(
         ctx,
@@ -1606,7 +1832,7 @@ export function createCsrAccelerator<G extends GraphDef>(
       const sqlSupports =
         ctx.backend.capabilities.graphAnalytics?.supported === true;
 
-      return runWithCircuitBreaker(ctx, sqlSupports, () => {
+      return runWithCircuitBreaker(ctx, sqlSupports, temporal, () => {
         const { engine, handle } = requireEngineAndHandle();
         try {
           const raw = engine.labelPropagation(
@@ -1667,6 +1893,11 @@ export function createCsrAccelerator<G extends GraphDef>(
         );
       }
 
+      const temporal = resolveStandaloneTemporalCoordinate(
+        options_,
+        sync,
+        "vectorSearch",
+      );
       const prefilterMode = resolvePrefilterMode(
         options_.prefilter,
         "vectorSearch",
@@ -1674,7 +1905,7 @@ export function createCsrAccelerator<G extends GraphDef>(
       const oversample = options_.oversample ?? DEFAULT_BQ1_OVERSAMPLE;
       assertPositiveSafeInt(oversample, "vectorSearch", "oversample");
 
-      const outcome = await runWithCircuitBreaker(ctx, false, () => {
+      const outcome = await runWithCircuitBreaker(ctx, false, temporal, () => {
         const { engine, handle } = requireEngineAndHandle();
         const { vecCol, metricCode } = resolveHydratedVectorColumn(
           sync,
@@ -1771,57 +2002,68 @@ export function createCsrAccelerator<G extends GraphDef>(
         options_.expandOntology,
         mutationHook,
       );
+      const temporal = resolveStandaloneTemporalCoordinate(
+        options_,
+        sync,
+        "localPersonalizedPageRank",
+      );
       const allEdgeMask = sync.edgeKindMask(allEdgeKinds);
 
-      const outcome = await runWithCircuitBreaker(ctx, false, async () => {
-        const { engine, handle } = requireEngineAndHandle();
-        const useEdgeWeights = options_.weightProperty !== undefined;
-        const edgeWeights =
-          useEdgeWeights ?
-            await resolveAuditedEdgeWeights(
-              ctx,
-              sync,
-              allEdgeKinds,
-              allEdgeMask,
-              options_.weightProperty,
-              options_.defaultWeight,
-            )
-          : new Float64Array(0);
-        const seedNodeIndices = new Uint32Array(normalizedSeeds.length);
-        const seedWeights = new Float64Array(normalizedSeeds.length);
-        for (const [index, seed] of normalizedSeeds.entries()) {
-          const nodeIndex = sync.lookupNodeIndex(seed.kind, seed.id);
-          if (nodeIndex === undefined) {
-            throw new ConfigurationError(
-              "localPersonalizedPageRank seeds must identify visible nodes inside the selected induced subgraph.",
-              { missingSeeds: [{ id: seed.id, kind: seed.kind }] },
-            );
+      const outcome = await runWithCircuitBreaker(
+        ctx,
+        false,
+        temporal,
+        async () => {
+          const { engine, handle } = requireEngineAndHandle();
+          const useEdgeWeights = options_.weightProperty !== undefined;
+          const edgeWeights =
+            useEdgeWeights ?
+              await resolveAuditedEdgeWeights(
+                ctx,
+                sync,
+                allEdgeKinds,
+                allEdgeMask,
+                options_.weightProperty,
+                options_.defaultWeight,
+                temporal.window,
+              )
+            : new Float64Array(0);
+          const seedNodeIndices = new Uint32Array(normalizedSeeds.length);
+          const seedWeights = new Float64Array(normalizedSeeds.length);
+          for (const [index, seed] of normalizedSeeds.entries()) {
+            const nodeIndex = sync.lookupNodeIndex(seed.kind, seed.id);
+            if (nodeIndex === undefined) {
+              throw new ConfigurationError(
+                "localPersonalizedPageRank seeds must identify visible nodes inside the selected induced subgraph.",
+                { missingSeeds: [{ id: seed.id, kind: seed.kind }] },
+              );
+            }
+            seedNodeIndices[index] = nodeIndex;
+            seedWeights[index] = seed.weight;
           }
-          seedNodeIndices[index] = nodeIndex;
-          seedWeights[index] = seed.weight;
-        }
-        const raw = engine.localPageRank(handle, {
-          nodeKindMask: nodeMask,
-          fwdMask,
-          invMask,
-          isBoth: direction === "both",
-          resolveIdentity: options_.resolveIdentity === true,
-          damping,
-          approxEpsilon,
-          maxPushes,
-          topK: options_.topK ?? 0,
-          seedNodes: seedNodeIndices,
-          seedWeights,
-          edgeWeights,
-          useEdgeWeights,
-        });
-        const decoded = sync.decodeNodes(raw.map((entry) => entry.node));
-        return raw.map((entry, index): PageRankScore => ({
-          id: decoded[index]?.id ?? "",
-          kind: decoded[index]?.kind ?? "",
-          score: entry.score,
-        }));
-      });
+          const raw = engine.localPageRank(handle, {
+            nodeKindMask: nodeMask,
+            fwdMask,
+            invMask,
+            isBoth: direction === "both",
+            resolveIdentity: options_.resolveIdentity === true,
+            damping,
+            approxEpsilon,
+            maxPushes,
+            topK: options_.topK ?? 0,
+            seedNodes: seedNodeIndices,
+            seedWeights,
+            edgeWeights,
+            useEdgeWeights,
+          });
+          const decoded = sync.decodeNodes(raw.map((entry) => entry.node));
+          return raw.map((entry, index): PageRankScore => ({
+            id: decoded[index]?.id ?? "",
+            kind: decoded[index]?.kind ?? "",
+            score: entry.score,
+          }));
+        },
+      );
       return outcome.handled ? outcome.value : [];
     },
 
@@ -1919,6 +2161,11 @@ export function createCsrAccelerator<G extends GraphDef>(
         options_.expandOntology,
         mutationHook,
       );
+      const temporal = resolveStandaloneTemporalCoordinate(
+        options_,
+        sync,
+        "hybridGraphRag",
+      );
       const prefilterMode = resolvePrefilterMode(
         options_.prefilter,
         "hybridGraphRag",
@@ -1931,194 +2178,213 @@ export function createCsrAccelerator<G extends GraphDef>(
           FUSION_WEIGHTED_SUM
         : FUSION_RRF;
 
-      const outcome = await runWithCircuitBreaker(ctx, false, async () => {
-        const { engine, handle } = requireEngineAndHandle();
-        let queryF32: Float32Array = new Float32Array(0);
-        let vectorColIndex = INVALID_U32;
-        let metricCode = 0;
+      const outcome = await runWithCircuitBreaker(
+        ctx,
+        false,
+        temporal,
+        async () => {
+          const { engine, handle } = requireEngineAndHandle();
+          let queryF32: Float32Array = new Float32Array(0);
+          let vectorColIndex = INVALID_U32;
+          let metricCode = 0;
 
-        if (
-          options_.query !== undefined ||
-          options_.vectorField !== undefined
-        ) {
-          const { vecCol, metricCode: resolvedMetricCode } =
-            resolveHydratedVectorColumn(
-              sync,
-              options_.vectorField,
-              options_.metric,
-              "hybridGraphRag",
-            );
-          if (options_.query !== undefined) {
-            queryF32 = toFloat32Query(
-              options_.query,
-              vecCol.dims,
-              "hybridGraphRag",
-            );
-            vectorColIndex = 0;
-            metricCode = resolvedMetricCode;
-          }
-        }
-
-        const explicitSeeds = new Uint32Array(normalizedSeeds.length);
-        const explicitSeedWeights = new Float64Array(normalizedSeeds.length);
-        let validSeedCount = 0;
-        for (const seed of normalizedSeeds) {
-          const index = sync.lookupNodeIndex(seed.kind, seed.id);
-          if (index !== undefined) {
-            explicitSeeds[validSeedCount] = index;
-            explicitSeedWeights[validSeedCount] = seed.weight;
-            validSeedCount += 1;
-          }
-        }
-
-        let raw;
-        try {
-          raw = engine.hybridGraphRag(handle, {
-            vectorColIdx: vectorColIndex,
-            metric: metricCode,
-            vectorSeedK,
-            minScore: options_.minScore,
-            seedNodeKindMask: seedNodeMask,
-            fusionMode: fusionCode,
-            rrfK,
-            vectorWeight,
-            seedWeight,
-            nodeKindMask: nodeMask,
-            fwdMask,
-            invMask,
-            isBoth: direction === "both",
-            resolveIdentity: options_.resolveIdentity === true,
-            damping,
-            tolerance,
-            approxEpsilon,
-            maxIters,
-            topK,
-            maxBridgeHops,
-            prefilterMode,
-            oversample,
-            query: queryF32,
-            explicitSeeds: explicitSeeds.subarray(0, validSeedCount),
-            explicitSeedWeights: explicitSeedWeights.subarray(
-              0,
-              validSeedCount,
-            ),
-          });
-        } catch (error) {
           if (
-            error instanceof CsrStatusError &&
-            error.status === STATUS_NO_CONVERGENCE
+            options_.query !== undefined ||
+            options_.vectorField !== undefined
           ) {
-            throw new GraphAlgorithmConvergenceError(
-              "hybridGraphRag",
-              maxIters,
-            );
-          }
-          throw error;
-        }
-
-        const allNodeIndices: number[] = [
-          ...raw.results.map((entry) => entry.node),
-          ...raw.subgraphNodes,
-          ...raw.subgraphEdges.flatMap((edge) => [edge.fromNode, edge.toNode]),
-          ...raw.paths.flatMap((path) => [
-            path.seed,
-            path.target,
-            ...path.nodes,
-          ]),
-        ];
-        const nodeMap = batchDecodeNodes(sync, allNodeIndices);
-        const edgeMap = batchDecodeEdges(
-          sync,
-          raw.subgraphEdges.map((edge) => edge.edgeSlot),
-        );
-
-        const decodedSubgraphNodes = raw.subgraphNodes.map(
-          (index) => nodeMap.get(index) ?? { id: "", kind: "" },
-        );
-        const decodedSubgraphEdges = raw.subgraphEdges.map((edge) => {
-          const edgeRef = edgeMap.get(edge.edgeSlot) ?? { id: "", kind: "" };
-          const fromRef = nodeMap.get(edge.fromNode) ?? { id: "", kind: "" };
-          const toRef = nodeMap.get(edge.toNode) ?? { id: "", kind: "" };
-          return {
-            id: edgeRef.id,
-            kind: edgeRef.kind,
-            fromId: fromRef.id,
-            fromKind: fromRef.kind,
-            toId: toRef.id,
-            toKind: toRef.kind,
-          };
-        });
-
-        const shouldHydrate = options_.hydrate ?? true;
-        let hydratedNodeMap: Map<string, Node> | undefined;
-        let hydratedEdgeMap: Map<string, Edge> | undefined;
-        let hydratedNodes: readonly Node[] | undefined;
-        let hydratedEdges: readonly Edge[] | undefined;
-
-        if (
-          shouldHydrate &&
-          (decodedSubgraphNodes.length > 0 || decodedSubgraphEdges.length > 0)
-        ) {
-          const hydrated = await readAcceleratorEntitiesForHydration(
-            ctx,
-            decodedSubgraphNodes,
-            decodedSubgraphEdges,
-          );
-          hydratedNodes = hydrated.nodes;
-          hydratedEdges = hydrated.edges;
-          hydratedNodeMap = new Map(
-            hydrated.nodes.map((node) => [entityKey(node.kind, node.id), node]),
-          );
-          hydratedEdgeMap = new Map(
-            hydrated.edges.map((edge) => [entityKey(edge.kind, edge.id), edge]),
-          );
-        }
-
-        const results: HybridGraphRagNodeResult[] = raw.results.map((entry) => {
-          const ref = nodeMap.get(entry.node) ?? { id: "", kind: "" };
-          const hydratedNode = hydratedNodeMap?.get(
-            entityKey(ref.kind, ref.id),
-          );
-          return {
-            id: ref.id,
-            kind: ref.kind,
-            score: entry.score,
-            ...(entry.hasVectorScore ? { vectorScore: entry.vectorScore } : {}),
-            seedWeight: entry.seedWeight,
-            ...(hydratedNode === undefined ? {} : { node: hydratedNode }),
-          };
-        });
-
-        const subgraphEdges: HybridGraphRagSubgraphEdgeRef[] =
-          decodedSubgraphEdges.map((edge) => {
-            const hydratedEdge = hydratedEdgeMap?.get(
-              entityKey(edge.kind, edge.id),
-            );
-            return hydratedEdge === undefined ? edge : (
-                { ...edge, edge: hydratedEdge }
+            const { vecCol, metricCode: resolvedMetricCode } =
+              resolveHydratedVectorColumn(
+                sync,
+                options_.vectorField,
+                options_.metric,
+                "hybridGraphRag",
               );
+            if (options_.query !== undefined) {
+              queryF32 = toFloat32Query(
+                options_.query,
+                vecCol.dims,
+                "hybridGraphRag",
+              );
+              vectorColIndex = 0;
+              metricCode = resolvedMetricCode;
+            }
+          }
+
+          const explicitSeeds = new Uint32Array(normalizedSeeds.length);
+          const explicitSeedWeights = new Float64Array(normalizedSeeds.length);
+          let validSeedCount = 0;
+          for (const seed of normalizedSeeds) {
+            const index = sync.lookupNodeIndex(seed.kind, seed.id);
+            if (index !== undefined) {
+              explicitSeeds[validSeedCount] = index;
+              explicitSeedWeights[validSeedCount] = seed.weight;
+              validSeedCount += 1;
+            }
+          }
+
+          let raw;
+          try {
+            raw = engine.hybridGraphRag(handle, {
+              vectorColIdx: vectorColIndex,
+              metric: metricCode,
+              vectorSeedK,
+              minScore: options_.minScore,
+              seedNodeKindMask: seedNodeMask,
+              fusionMode: fusionCode,
+              rrfK,
+              vectorWeight,
+              seedWeight,
+              nodeKindMask: nodeMask,
+              fwdMask,
+              invMask,
+              isBoth: direction === "both",
+              resolveIdentity: options_.resolveIdentity === true,
+              damping,
+              tolerance,
+              approxEpsilon,
+              maxIters,
+              topK,
+              maxBridgeHops,
+              prefilterMode,
+              oversample,
+              query: queryF32,
+              explicitSeeds: explicitSeeds.subarray(0, validSeedCount),
+              explicitSeedWeights: explicitSeedWeights.subarray(
+                0,
+                validSeedCount,
+              ),
+            });
+          } catch (error) {
+            if (
+              error instanceof CsrStatusError &&
+              error.status === STATUS_NO_CONVERGENCE
+            ) {
+              throw new GraphAlgorithmConvergenceError(
+                "hybridGraphRag",
+                maxIters,
+              );
+            }
+            throw error;
+          }
+
+          const allNodeIndices: number[] = [
+            ...raw.results.map((entry) => entry.node),
+            ...raw.subgraphNodes,
+            ...raw.subgraphEdges.flatMap((edge) => [
+              edge.fromNode,
+              edge.toNode,
+            ]),
+            ...raw.paths.flatMap((path) => [
+              path.seed,
+              path.target,
+              ...path.nodes,
+            ]),
+          ];
+          const nodeMap = batchDecodeNodes(sync, allNodeIndices);
+          const edgeMap = batchDecodeEdges(
+            sync,
+            raw.subgraphEdges.map((edge) => edge.edgeSlot),
+          );
+
+          const decodedSubgraphNodes = raw.subgraphNodes.map(
+            (index) => nodeMap.get(index) ?? { id: "", kind: "" },
+          );
+          const decodedSubgraphEdges = raw.subgraphEdges.map((edge) => {
+            const edgeRef = edgeMap.get(edge.edgeSlot) ?? { id: "", kind: "" };
+            const fromRef = nodeMap.get(edge.fromNode) ?? { id: "", kind: "" };
+            const toRef = nodeMap.get(edge.toNode) ?? { id: "", kind: "" };
+            return {
+              id: edgeRef.id,
+              kind: edgeRef.kind,
+              fromId: fromRef.id,
+              fromKind: fromRef.kind,
+              toId: toRef.id,
+              toKind: toRef.kind,
+            };
           });
 
-        const paths: HybridGraphRagWitnessPath[] = raw.paths.map((path) => ({
-          seed: nodeMap.get(path.seed) ?? { id: "", kind: "" },
-          target: nodeMap.get(path.target) ?? { id: "", kind: "" },
-          nodes: path.nodes.map(
-            (index) => nodeMap.get(index) ?? { id: "", kind: "" },
-          ),
-        }));
+          const shouldHydrate = options_.hydrate ?? true;
+          let hydratedNodeMap: Map<string, Node> | undefined;
+          let hydratedEdgeMap: Map<string, Edge> | undefined;
+          let hydratedNodes: readonly Node[] | undefined;
+          let hydratedEdges: readonly Edge[] | undefined;
 
-        const result: HybridGraphRagResult = {
-          results,
-          subgraph: {
-            nodes: decodedSubgraphNodes,
-            edges: subgraphEdges,
-            ...(hydratedNodes === undefined ? {} : { hydratedNodes }),
-            ...(hydratedEdges === undefined ? {} : { hydratedEdges }),
-          },
-          paths,
-        };
-        return result;
-      });
+          if (
+            shouldHydrate &&
+            (decodedSubgraphNodes.length > 0 || decodedSubgraphEdges.length > 0)
+          ) {
+            const hydrated = await readAcceleratorEntitiesForHydration(
+              ctx,
+              decodedSubgraphNodes,
+              decodedSubgraphEdges,
+              temporal.window,
+            );
+            hydratedNodes = hydrated.nodes;
+            hydratedEdges = hydrated.edges;
+            hydratedNodeMap = new Map(
+              hydrated.nodes.map((node) => [
+                entityKey(node.kind, node.id),
+                node,
+              ]),
+            );
+            hydratedEdgeMap = new Map(
+              hydrated.edges.map((edge) => [
+                entityKey(edge.kind, edge.id),
+                edge,
+              ]),
+            );
+          }
+
+          const results: HybridGraphRagNodeResult[] = raw.results.map(
+            (entry) => {
+              const ref = nodeMap.get(entry.node) ?? { id: "", kind: "" };
+              const hydratedNode = hydratedNodeMap?.get(
+                entityKey(ref.kind, ref.id),
+              );
+              return {
+                id: ref.id,
+                kind: ref.kind,
+                score: entry.score,
+                ...(entry.hasVectorScore ?
+                  { vectorScore: entry.vectorScore }
+                : {}),
+                seedWeight: entry.seedWeight,
+                ...(hydratedNode === undefined ? {} : { node: hydratedNode }),
+              };
+            },
+          );
+
+          const subgraphEdges: HybridGraphRagSubgraphEdgeRef[] =
+            decodedSubgraphEdges.map((edge) => {
+              const hydratedEdge = hydratedEdgeMap?.get(
+                entityKey(edge.kind, edge.id),
+              );
+              return hydratedEdge === undefined ? edge : (
+                  { ...edge, edge: hydratedEdge }
+                );
+            });
+
+          const paths: HybridGraphRagWitnessPath[] = raw.paths.map((path) => ({
+            seed: nodeMap.get(path.seed) ?? { id: "", kind: "" },
+            target: nodeMap.get(path.target) ?? { id: "", kind: "" },
+            nodes: path.nodes.map(
+              (index) => nodeMap.get(index) ?? { id: "", kind: "" },
+            ),
+          }));
+
+          const result: HybridGraphRagResult = {
+            results,
+            subgraph: {
+              nodes: decodedSubgraphNodes,
+              edges: subgraphEdges,
+              ...(hydratedNodes === undefined ? {} : { hydratedNodes }),
+              ...(hydratedEdges === undefined ? {} : { hydratedEdges }),
+            },
+            paths,
+          };
+          return result;
+        },
+      );
 
       return outcome.handled ?
           outcome.value
@@ -2161,7 +2427,12 @@ export function createCsrAccelerator<G extends GraphDef>(
     async triangleCount(options_ = {}) {
       assertWithinBitmaskCapacity(sync, "triangleCount");
       const ctx = createAcceleratorContext(store);
-      const outcome = await runWithCircuitBreaker(ctx, false, () => {
+      const temporal = resolveStandaloneTemporalCoordinate(
+        options_,
+        sync,
+        "triangleCount",
+      );
+      const outcome = await runWithCircuitBreaker(ctx, false, temporal, () => {
         const { engine, handle } = requireEngineAndHandle();
         const resolvedNodeKinds = resolveSemanticNodeKinds(
           { registry: store.registry },
@@ -2185,6 +2456,436 @@ export function createCsrAccelerator<G extends GraphDef>(
         );
       });
       return outcome.handled ? outcome.value : 0;
+    },
+
+    async compareAt(t1, t2, options_) {
+      assertWithinBitmaskCapacity(sync, "compareAt");
+      if (!sync.temporalIndexEnabled && !sync.hasTemporal) {
+        throw new ConfigurationError(
+          "compareAt() requires temporalIndex: true on createCsrAccelerator() / withCsr().",
+          { operation: "compareAt" },
+        );
+      }
+      const t1Us = parseRequiredAsOfMicros(t1);
+      if (t1Us === undefined) {
+        throw new ConfigurationError(
+          `compareAt() received an invalid or sub-microsecond t1 timestamp: "${t1}".`,
+          { operation: "compareAt", t1 },
+        );
+      }
+      const t2Us = parseRequiredAsOfMicros(t2);
+      if (t2Us === undefined) {
+        throw new ConfigurationError(
+          `compareAt() received an invalid or sub-microsecond t2 timestamp: "${t2}".`,
+          { operation: "compareAt", t2 },
+        );
+      }
+
+      const ctx = createAcceleratorContext(store);
+      assertValidEdgeKinds(ctx, options_.edges);
+      assertValidNodeKinds(ctx, options_.nodeKinds);
+
+      const mode: TemporalCompareMode =
+        options_.mode ??
+        (options_.query === undefined ?
+          options_.seeds !== undefined && options_.seeds.length > 0 ?
+            "ppr"
+          : "pagerank"
+        : "graphRag");
+
+      const topK = options_.topK ?? DEFAULT_RAG_TOP_K;
+      const sampleLimit = options_.sampleLimit ?? 20;
+      const damping = options_.dampingFactor ?? DEFAULT_DAMPING_FACTOR;
+      const tolerance = options_.tolerance ?? DEFAULT_TOLERANCE;
+      const maxIters = options_.maxIterations ?? DEFAULT_MAX_ITERATIONS;
+      assertPositiveSafeInt(topK, "compareAt", "topK");
+      assertPositiveSafeInt(maxIters, "compareAt", "maxIterations");
+
+      const direction =
+        options_.direction ?? (mode === "graphRag" ? "both" : "out");
+      const resolvedNodeKinds = resolveSemanticNodeKinds(
+        ctx,
+        options_.nodeKinds,
+        options_.expandOntology,
+      );
+      const nodeMask = sync.nodeKindMask(resolvedNodeKinds);
+      const { fwdMask, invMask, allEdgeKinds } = resolveMasks(
+        ctx,
+        sync,
+        options_.edges,
+        direction,
+        options_.expandOntology,
+        mutationHook,
+      );
+      const allEdgeMask = sync.edgeKindMask(allEdgeKinds);
+      const normalizedSeeds =
+        options_.seeds !== undefined && options_.seeds.length > 0 ?
+          normalizePprSeeds(options_.seeds)
+        : [];
+
+      if (mode === "ppr" && normalizedSeeds.length === 0) {
+        throw new ConfigurationError(
+          'compareAt() with mode "ppr" requires non-empty seeds.',
+          { mode },
+        );
+      }
+      if (
+        mode === "graphRag" &&
+        options_.query === undefined &&
+        normalizedSeeds.length === 0
+      ) {
+        throw new ConfigurationError(
+          'compareAt() with mode "graphRag" requires query or non-empty seeds.',
+          { mode },
+        );
+      }
+
+      await sync.sync(ctx);
+      if (!sync.hasTemporal) {
+        throw new ConfigurationError(
+          "compareAt() requires temporalIndex: true (or a temporal .tgcsr v2 snapshot).",
+          { operation: "compareAt" },
+        );
+      }
+      const { engine, handle } = requireEngineAndHandle();
+      const startMs = performance.now();
+
+      // 1. Structural node/edge diff counts + samples (0 SQL)
+      const diff = engine.temporalDiffSummary(
+        handle,
+        t1Us,
+        t2Us,
+        nodeMask,
+        allEdgeMask,
+        sampleLimit,
+      );
+
+      // 2. Dual-instant WCC passes for cluster merge/split attribution (0 SQL)
+      const wccT1 = await sync.withTemporalWindow(t1Us, () =>
+        engine.weaklyConnectedComponents(
+          handle,
+          nodeMask,
+          allEdgeMask,
+          false,
+          1,
+        ),
+      );
+      const wccT2 = await sync.withTemporalWindow(t2Us, () =>
+        engine.weaklyConnectedComponents(
+          handle,
+          nodeMask,
+          allEdgeMask,
+          false,
+          1,
+        ),
+      );
+
+      const compT1ByNode = new Map<number, number>();
+      const sizeT1ByComp = new Map<number, number>();
+      const nodesByCompT1 = new Map<number, number[]>();
+      for (const entry of wccT1) {
+        compT1ByNode.set(entry.node, entry.component);
+        sizeT1ByComp.set(entry.component, entry.size);
+        const list = nodesByCompT1.get(entry.component);
+        if (list === undefined) {
+          nodesByCompT1.set(entry.component, [entry.node]);
+        } else {
+          list.push(entry.node);
+        }
+      }
+
+      const compT2ByNode = new Map<number, number>();
+      const sizeT2ByComp = new Map<number, number>();
+      const nodesByCompT2 = new Map<number, number[]>();
+      for (const entry of wccT2) {
+        compT2ByNode.set(entry.node, entry.component);
+        sizeT2ByComp.set(entry.component, entry.size);
+        const list = nodesByCompT2.get(entry.component);
+        if (list === undefined) {
+          nodesByCompT2.set(entry.component, [entry.node]);
+        } else {
+          list.push(entry.node);
+        }
+      }
+
+      // Detect merged components (a t2 component containing nodes from >=2 distinct t1 components)
+      const rawMerges: Readonly<{
+        t2Comp: number;
+        t2Size: number;
+        t1Comps: readonly number[];
+      }>[] = [];
+      for (const [t2Comp, members] of nodesByCompT2.entries()) {
+        const distinctT1 = new Set<number>();
+        for (const nodeIndex of members) {
+          const previousComp = compT1ByNode.get(nodeIndex);
+          if (previousComp !== undefined) distinctT1.add(previousComp);
+        }
+        if (distinctT1.size >= 2) {
+          rawMerges.push({
+            t2Comp,
+            t2Size: sizeT2ByComp.get(t2Comp) ?? members.length,
+            t1Comps: [...distinctT1].toSorted((a, b) => a - b),
+          });
+        }
+      }
+
+      // Detect split components (a t1 component whose surviving members span >=2 distinct t2 components)
+      const rawSplits: Readonly<{
+        t1Comp: number;
+        t1Size: number;
+        t2Comps: readonly number[];
+      }>[] = [];
+      for (const [t1Comp, members] of nodesByCompT1.entries()) {
+        const distinctT2 = new Set<number>();
+        for (const nodeIndex of members) {
+          const nextComp = compT2ByNode.get(nodeIndex);
+          if (nextComp !== undefined) distinctT2.add(nextComp);
+        }
+        if (distinctT2.size >= 2) {
+          rawSplits.push({
+            t1Comp,
+            t1Size: sizeT1ByComp.get(t1Comp) ?? members.length,
+            t2Comps: [...distinctT2].toSorted((a, b) => a - b),
+          });
+        }
+      }
+
+      // 3. Dual-instant score attribution (0 SQL)
+      const scoresAt = async (asOfUs: bigint): Promise<Map<number, number>> => {
+        return sync.withTemporalWindow(asOfUs, () => {
+          const map = new Map<number, number>();
+          if (mode === "wcc") {
+            const wcc = asOfUs === t1Us ? wccT1 : wccT2;
+            for (const entry of wcc) map.set(entry.node, entry.size);
+            return map;
+          }
+          if (mode === "pagerank") {
+            const pr = engine.pageRank(handle, {
+              nodeKindMask: nodeMask,
+              fwdMask,
+              invMask,
+              isBoth: direction === "both",
+              resolveIdentity: false,
+              damping,
+              tolerance,
+              maxIters,
+              topK: 0,
+              seedNodes: new Uint32Array(0),
+              seedWeights: new Float64Array(0),
+              edgeWeights: new Float64Array(0),
+              useEdgeWeights: false,
+            });
+            for (const entry of pr) map.set(entry.node, entry.score);
+            return map;
+          }
+          if (mode === "ppr") {
+            const seedNodes: number[] = [];
+            const seedWeights: number[] = [];
+            for (const seed of normalizedSeeds) {
+              const index = sync.lookupNodeIndex(seed.kind, seed.id);
+              if (index !== undefined) {
+                seedNodes.push(index);
+                seedWeights.push(seed.weight);
+              }
+            }
+            if (seedNodes.length === 0) return map;
+            const totalW = seedWeights.reduce((sum, w) => sum + w, 0);
+            const normW = Float64Array.from(seedWeights.map((w) => w / totalW));
+            const pr = engine.pageRank(handle, {
+              nodeKindMask: nodeMask,
+              fwdMask,
+              invMask,
+              isBoth: direction === "both",
+              resolveIdentity: false,
+              damping,
+              tolerance,
+              maxIters,
+              topK: 0,
+              seedNodes: Uint32Array.from(seedNodes),
+              seedWeights: normW,
+              edgeWeights: new Float64Array(0),
+              useEdgeWeights: false,
+            });
+            for (const entry of pr) map.set(entry.node, entry.score);
+            return map;
+          }
+          // mode === "graphRag"
+          let queryF32: Float32Array = new Float32Array(0);
+          let vectorColIndex = INVALID_U32;
+          let metricCode = 0;
+          if (options_.query !== undefined) {
+            const { vecCol, metricCode: resolvedMetric } =
+              resolveHydratedVectorColumn(
+                sync,
+                options_.vectorField,
+                options_.metric,
+                "compareAt",
+              );
+            queryF32 = toFloat32Query(options_.query, vecCol.dims, "compareAt");
+            vectorColIndex = 0;
+            metricCode = resolvedMetric;
+          }
+          const explicitSeeds: number[] = [];
+          const explicitSeedWeights: number[] = [];
+          for (const seed of normalizedSeeds) {
+            const index = sync.lookupNodeIndex(seed.kind, seed.id);
+            if (index !== undefined) {
+              explicitSeeds.push(index);
+              explicitSeedWeights.push(seed.weight);
+            }
+          }
+          const rag = engine.hybridGraphRag(handle, {
+            vectorColIdx: vectorColIndex,
+            metric: metricCode,
+            vectorSeedK: options_.vectorSeedK ?? DEFAULT_RAG_VECTOR_SEED_K,
+            seedNodeKindMask: nodeMask,
+            fusionMode: FUSION_RRF,
+            rrfK: DEFAULT_RAG_RRF_K,
+            vectorWeight: 1,
+            seedWeight: 1,
+            nodeKindMask: nodeMask,
+            fwdMask,
+            invMask,
+            isBoth: direction === "both",
+            resolveIdentity: false,
+            damping,
+            tolerance,
+            approxEpsilon: DEFAULT_LOCAL_PPR_EPSILON,
+            maxIters,
+            topK: Math.max(topK * 4, 64),
+            maxBridgeHops: 0,
+            prefilterMode: PREFILTER_AUTO,
+            oversample: DEFAULT_BQ1_OVERSAMPLE,
+            query: queryF32,
+            explicitSeeds: Uint32Array.from(explicitSeeds),
+            explicitSeedWeights: Float64Array.from(explicitSeedWeights),
+          });
+          for (const entry of rag.results) map.set(entry.node, entry.score);
+          return map;
+        });
+      };
+
+      const scoreMapT1 = await scoresAt(t1Us);
+      const scoreMapT2 = await scoresAt(t2Us);
+
+      const allScoredNodes = new Set<number>([
+        ...scoreMapT1.keys(),
+        ...scoreMapT2.keys(),
+      ]);
+      const rawMovers: Readonly<{
+        node: number;
+        scoreT1: number;
+        scoreT2: number;
+        delta: number;
+        absDelta: number;
+      }>[] = [];
+      for (const nodeIndex of allScoredNodes) {
+        const s1 = scoreMapT1.get(nodeIndex) ?? 0;
+        const s2 = scoreMapT2.get(nodeIndex) ?? 0;
+        const delta = s2 - s1;
+        rawMovers.push({
+          node: nodeIndex,
+          scoreT1: s1,
+          scoreT2: s2,
+          delta,
+          absDelta: Math.abs(delta),
+        });
+      }
+
+      // Batch decode every referenced node and edge slot in a single WASM call each
+      const allNodesToDecode: number[] = [
+        ...diff.addedNodeSamples,
+        ...diff.removedNodeSamples,
+        ...rawMovers.map((m) => m.node),
+        ...rawMerges.flatMap((m) => [m.t2Comp, ...m.t1Comps]),
+        ...rawSplits.flatMap((s) => [s.t1Comp, ...s.t2Comps]),
+      ];
+      const nodeMap = batchDecodeNodes(sync, allNodesToDecode);
+      const edgeMap = batchDecodeEdges(sync, [
+        ...diff.addedEdgeSamples,
+        ...diff.removedEdgeSamples,
+      ]);
+
+      const sortedMovers: TemporalCompareMover[] = rawMovers
+        .map((m) => {
+          const ref = nodeMap.get(m.node) ?? { id: "", kind: "" };
+          return {
+            id: ref.id,
+            kind: ref.kind,
+            scoreT1: m.scoreT1,
+            scoreT2: m.scoreT2,
+            delta: m.delta,
+          };
+        })
+        .toSorted((left, right) => {
+          const absDiff = Math.abs(right.delta) - Math.abs(left.delta);
+          if (absDiff !== 0) return absDiff;
+          return (
+            compareCodePoints(left.id, right.id) ||
+            compareCodePoints(left.kind, right.kind)
+          );
+        })
+        .slice(0, topK);
+
+      const mergedComponents: TemporalClusterMergeEvent[] = rawMerges.map(
+        (m) => {
+          const comp = nodeMap.get(m.t2Comp) ?? { id: "", kind: "" };
+          return {
+            t2ComponentId: comp.id,
+            t2ComponentKind: comp.kind,
+            t2Size: m.t2Size,
+            sourceT1Components: m.t1Comps.map(
+              (c) => nodeMap.get(c) ?? { id: "", kind: "" },
+            ),
+          };
+        },
+      );
+
+      const splitComponents: TemporalClusterSplitEvent[] = rawSplits.map(
+        (s) => {
+          const comp = nodeMap.get(s.t1Comp) ?? { id: "", kind: "" };
+          return {
+            t1ComponentId: comp.id,
+            t1ComponentKind: comp.kind,
+            t1Size: s.t1Size,
+            resultingT2Components: s.t2Comps.map(
+              (c) => nodeMap.get(c) ?? { id: "", kind: "" },
+            ),
+          };
+        },
+      );
+
+      const timingMs = performance.now() - startMs;
+
+      return {
+        mode,
+        t1,
+        t2,
+        addedNodes: diff.addedNodesCount,
+        removedNodes: diff.removedNodesCount,
+        addedEdges: diff.addedEdgesCount,
+        removedEdges: diff.removedEdgesCount,
+        addedNodeSamples: diff.addedNodeSamples.map(
+          (index) => nodeMap.get(index) ?? { id: "", kind: "" },
+        ),
+        removedNodeSamples: diff.removedNodeSamples.map(
+          (index) => nodeMap.get(index) ?? { id: "", kind: "" },
+        ),
+        addedEdgeSamples: diff.addedEdgeSamples.map(
+          (slot) => edgeMap.get(slot) ?? { id: "", kind: "" },
+        ),
+        removedEdgeSamples: diff.removedEdgeSamples.map(
+          (slot) => edgeMap.get(slot) ?? { id: "", kind: "" },
+        ),
+        topMovers: sortedMovers,
+        clusterEvents: {
+          componentCountT1: nodesByCompT1.size,
+          componentCountT2: nodesByCompT2.size,
+          mergedComponents,
+          splitComponents,
+        },
+        timingMs,
+      };
     },
 
     async intersectSortedU32(a, b) {

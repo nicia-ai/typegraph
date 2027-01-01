@@ -127,8 +127,19 @@ pub struct SemanticCsr {
     // Columnar audited numeric edge weight sidecars (no raw propsJson!)
     pub weight_columns: Vec<WeightColumn>
 
-    // SIMD128 SQ8 quantized vector columns
+    // SIMD128 SQ8 + BQ1 quantized vector columns
     pub vector_columns: Vec<VectorColumn>
+
+    // Optional bitemporal valid-time half-open [valid_from, valid_to) microsecond columns
+    // (empty / 0 bytes when has_temporal == false).
+    pub has_temporal: bool
+    pub active_has_as_of: bool
+    pub active_as_of_us: i64
+    pub has_cross_kind_dup_ids: bool
+    pub node_valid_from: Vec<i64>
+    pub node_valid_to: Vec<i64>
+    pub edge_valid_from: Vec<i64>
+    pub edge_valid_to: Vec<i64>
 }
 
 pub fn word_count_for(bits: u32) -> u64 {
@@ -206,10 +217,18 @@ pub fn csr_empty() -> SemanticCsr {
         delta_rev: [],
         weight_columns: [],
         vector_columns: [],
+        has_temporal: false,
+        active_has_as_of: false,
+        active_as_of_us: 0i64,
+        has_cross_kind_dup_ids: false,
+        node_valid_from: [],
+        node_valid_to: [],
+        edge_valid_from: [],
+        edge_valid_to: [],
     }
 }
 
-pub fn is_node_alive(g: SemanticCsr, u: u32) -> bool {
+pub fn raw_node_alive(g: SemanticCsr, u: u32) -> bool {
     if u >= g.node_count {
         return false
     }
@@ -219,6 +238,23 @@ pub fn is_node_alive(g: SemanticCsr, u: u32) -> bool {
     }
     let bit = (u % 64u32).to_u64()
     ((g.alive_words[word_idx] >> bit) & 1u64) != 0u64
+}
+
+pub fn is_node_visible_at(g: SemanticCsr, u: u32, has_as_of: bool, as_of_us: i64) -> bool {
+    if !raw_node_alive(g, u) {
+        return false
+    }
+    if has_as_of && g.has_temporal {
+        let idx = u.to_u64()
+        if idx < g.node_valid_from.len() && idx < g.node_valid_to.len() {
+            return g.node_valid_from[idx] <= as_of_us && as_of_us < g.node_valid_to[idx]
+        }
+    }
+    true
+}
+
+pub fn is_node_alive(g: SemanticCsr, u: u32) -> bool {
+    is_node_visible_at(g, u, g.active_has_as_of, g.active_as_of_us)
 }
 
 pub fn set_node_alive(mut g: SemanticCsr, u: u32, alive: bool) {
@@ -240,7 +276,7 @@ pub fn set_node_alive(mut g: SemanticCsr, u: u32, alive: bool) {
     }
 }
 
-pub fn is_edge_tombstoned(g: SemanticCsr, eid: u32) -> bool {
+pub fn raw_edge_tombstoned(g: SemanticCsr, eid: u32) -> bool {
     if eid >= g.total_edge_slots {
         return true
     }
@@ -250,6 +286,23 @@ pub fn is_edge_tombstoned(g: SemanticCsr, eid: u32) -> bool {
     }
     let bit = (eid % 64u32).to_u64()
     ((g.tombstoned_edges[word_idx] >> bit) & 1u64) != 0u64
+}
+
+pub fn is_edge_visible_at(g: SemanticCsr, eid: u32, has_as_of: bool, as_of_us: i64) -> bool {
+    if raw_edge_tombstoned(g, eid) {
+        return false
+    }
+    if has_as_of && g.has_temporal {
+        let idx = eid.to_u64()
+        if idx < g.edge_valid_from.len() && idx < g.edge_valid_to.len() {
+            return g.edge_valid_from[idx] <= as_of_us && as_of_us < g.edge_valid_to[idx]
+        }
+    }
+    true
+}
+
+pub fn is_edge_tombstoned(g: SemanticCsr, eid: u32) -> bool {
+    !is_edge_visible_at(g, eid, g.active_has_as_of, g.active_as_of_us)
 }
 
 pub fn tombstone_edge(mut g: SemanticCsr, eid: u32) {
@@ -517,6 +570,14 @@ pub fn csr_build(
         delta_rev: delta_rev,
         weight_columns: [],
         vector_columns: [],
+        has_temporal: false,
+        active_has_as_of: false,
+        active_as_of_us: 0i64,
+        has_cross_kind_dup_ids: false,
+        node_valid_from: [],
+        node_valid_to: [],
+        edge_valid_from: [],
+        edge_valid_to: [],
     }
     rebuild_class_lists(mut g)
     .Some(g)
@@ -536,6 +597,10 @@ pub fn extend_vertex_capacity(mut g: SemanticCsr, target_count: u32) {
         g.rev_offsets.push(last_rev)
         g.delta_fwd.push([])
         g.delta_rev.push([])
+        if g.has_temporal {
+            g.node_valid_from.push(std.i64.MIN)
+            g.node_valid_to.push(std.i64.MAX)
+        }
         g.node_count += 1u32
 
         // Extend every vector column to stay aligned with node_count
@@ -615,6 +680,10 @@ pub fn add_delta_edge(
         wc.values.push(0.0f64)
         wc.status.push(WEIGHT_MISSING)
     }
+    if g.has_temporal {
+        g.edge_valid_from.push(std.i64.MIN)
+        g.edge_valid_to.push(std.i64.MAX)
+    }
     g.delta_fwd[from.to_u64()].push(DeltaEdge { target: to, edge_id: eid, kind: kind, weight: weight })
     g.delta_rev[to.to_u64()].push(DeltaEdge { target: from, edge_id: eid, kind: kind, weight: weight })
     g.delta_edge_count += 1u32
@@ -638,7 +707,7 @@ pub fn csr_compact(mut g: SemanticCsr) {
         let fe = g.fwd_offsets[u + 1u64].to_u64()
         for p in fs..fe {
             let eid = g.fwd_edge_ids[p]
-            if !is_edge_tombstoned(g, eid) {
+            if !raw_edge_tombstoned(g, eid) {
                 let v = g.fwd_targets[p].to_u64()
                 fwd_counts[u] = fwd_counts[u] + 1u32
                 rev_counts[v] = rev_counts[v] + 1u32
@@ -647,7 +716,7 @@ pub fn csr_compact(mut g: SemanticCsr) {
         let d_len = g.delta_fwd[u].len()
         for di in 0u64..d_len {
             let de = g.delta_fwd[u][di]
-            if !is_edge_tombstoned(g, de.edge_id) {
+            if !raw_edge_tombstoned(g, de.edge_id) {
                 let v = de.target.to_u64()
                 fwd_counts[u] = fwd_counts[u] + 1u32
                 rev_counts[v] = rev_counts[v] + 1u32
@@ -688,7 +757,7 @@ pub fn csr_compact(mut g: SemanticCsr) {
         let fe = g.fwd_offsets[u + 1u64].to_u64()
         for p in fs..fe {
             let eid = g.fwd_edge_ids[p]
-            if !is_edge_tombstoned(g, eid) {
+            if !raw_edge_tombstoned(g, eid) {
                 let v = g.fwd_targets[p]
                 let k = g.fwd_kinds[p]
                 let w = g.fwd_weights[p]
@@ -710,7 +779,7 @@ pub fn csr_compact(mut g: SemanticCsr) {
         let d_len = g.delta_fwd[u].len()
         for di in 0u64..d_len {
             let de = g.delta_fwd[u][di]
-            if !is_edge_tombstoned(g, de.edge_id) {
+            if !raw_edge_tombstoned(g, de.edge_id) {
                 let v = de.target
                 let fp = fwd_cursor[u].to_u64()
                 fwd_cursor[u] = fwd_cursor[u] + 1u32

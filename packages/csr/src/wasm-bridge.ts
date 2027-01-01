@@ -329,6 +329,30 @@ type CsrWasmExports = Readonly<{
     outCap: number,
     outLengthPtr: number,
   ) => number;
+  csr_set_temporal_window: (
+    handle: bigint,
+    hasAsOf: number,
+    asOfUs: bigint,
+  ) => number;
+  csr_temporal_diff_summary: (
+    handle: bigint,
+    t1Us: bigint,
+    t2Us: bigint,
+    nodeKindMask: bigint,
+    edgeKindMask: bigint,
+    sampleLimit: number,
+    outPtr: number,
+    outCap: number,
+    outLengthPtr: number,
+  ) => number;
+  csr_wcoj_match: (
+    handle: bigint,
+    specPtr: number,
+    specLength: number,
+    outPtr: number,
+    outCap: number,
+    outLengthPtr: number,
+  ) => number;
 }>;
 
 export type BatchTraverseQuerySpec = Readonly<{
@@ -353,6 +377,47 @@ export type RawBatchTraverseTuple = Readonly<{
 export type RawBatchTraverseResult =
   | Readonly<{ fallback: true }>
   | Readonly<{ fallback: false; tuples: readonly RawBatchTraverseTuple[] }>;
+
+export type RawTemporalDiffSummary = Readonly<{
+  addedNodesCount: number;
+  removedNodesCount: number;
+  addedEdgesCount: number;
+  removedEdgesCount: number;
+  addedNodeSamples: readonly number[];
+  removedNodeSamples: readonly number[];
+  addedEdgeSamples: readonly number[];
+  removedEdgeSamples: readonly number[];
+}>;
+
+export type WcojVariableSpec = Readonly<{
+  nodeKindMask: bigint;
+  distinctFromMask?: number | undefined;
+  pinnedIds?: readonly number[] | undefined;
+}>;
+
+export type WcojEdgeConstraint = Readonly<{
+  srcVar: number;
+  dstVar: number;
+  fwdMask: bigint;
+  invMask: bigint;
+}>;
+
+export type WcojMatchSpec = Readonly<{
+  vars: readonly WcojVariableSpec[];
+  edges: readonly WcojEdgeConstraint[];
+  asOfUs?: bigint | undefined;
+  resolveIdentity?: boolean | undefined;
+  maxTuples?: number | undefined;
+}>;
+
+export type RawWcojMatchResult =
+  | Readonly<{ fallback: true }>
+  | Readonly<{
+      fallback: false;
+      varCount: number;
+      tupleCount: number;
+      flatNodes: Uint32Array;
+    }>;
 export type WasmSource = Readonly<{
   /** Pre-compiled WebAssembly.Module (required in Cloudflare workerd). */
   wasmModule?: WebAssembly.Module | undefined;
@@ -380,6 +445,8 @@ export type RawGraphInfo = Readonly<{
   edgeKindNames: readonly string[];
   weightColumnNames: readonly string[];
   vectorColumns: readonly RawVectorColumnInfo[];
+  hasTemporal: boolean;
+  hasCrossKindDupIds: boolean;
 }>;
 
 export type RawReachableEntry = Readonly<{ node: number; depth: number }>;
@@ -740,6 +807,12 @@ export class CsrWasmEngine {
       vectorColumns.push({ field, dims, stride, defaultMetric });
     }
 
+    const hasTemporal =
+      offset < out.byteLength ? view.getUint8(offset) !== 0 : false;
+    offset += 1;
+    const hasCrossKindDupIds =
+      offset < out.byteLength ? view.getUint8(offset) !== 0 : false;
+
     return {
       revision,
       nodeCount,
@@ -751,6 +824,8 @@ export class CsrWasmEngine {
       edgeKindNames,
       weightColumnNames,
       vectorColumns,
+      hasTemporal,
+      hasCrossKindDupIds,
     };
   }
 
@@ -1780,6 +1855,164 @@ export class CsrWasmEngine {
         });
       }
       return { fallback: false, tuples };
+    } finally {
+      if (!this.#latched) this.#free(specBuf.ptr, specBuf.len);
+    }
+  }
+
+  setTemporalWindow(handle: bigint, asOfUs: bigint | undefined): void {
+    this.#runGuarded("csr_set_temporal_window", () => {
+      const status = this.#exports.csr_set_temporal_window(
+        handle,
+        asOfUs === undefined ? 0 : 1,
+        asOfUs ?? 0n,
+      );
+      if (status !== STATUS_OK) {
+        throw new CsrStatusError("csr_set_temporal_window", status);
+      }
+    });
+  }
+
+  temporalDiffSummary(
+    handle: bigint,
+    t1Us: bigint,
+    t2Us: bigint,
+    nodeKindMask: bigint,
+    edgeKindMask: bigint,
+    sampleLimit: number,
+  ): RawTemporalDiffSummary {
+    const bytes = this.#callIntoScratch(
+      "csr_temporal_diff_summary",
+      (ptr, cap, lengthPtr) =>
+        this.#exports.csr_temporal_diff_summary(
+          handle,
+          t1Us,
+          t2Us,
+          nodeKindMask,
+          edgeKindMask,
+          sampleLimit >>> 0,
+          ptr,
+          cap,
+          lengthPtr,
+        ),
+    );
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = 0;
+    const addedNodesCount = view.getUint32(offset, true);
+    const removedNodesCount = view.getUint32(offset + 4, true);
+    const addedEdgesCount = view.getUint32(offset + 8, true);
+    const removedEdgesCount = view.getUint32(offset + 12, true);
+    offset += 16;
+
+    const readU32List = (): number[] => {
+      const count = view.getUint32(offset, true);
+      offset += 4;
+      const items: number[] = [];
+      for (let index = 0; index < count; index++) {
+        items.push(view.getUint32(offset, true));
+        offset += 4;
+      }
+      return items;
+    };
+
+    const addedNodeSamples = readU32List();
+    const removedNodeSamples = readU32List();
+    const addedEdgeSamples = readU32List();
+    const removedEdgeSamples = readU32List();
+
+    return {
+      addedNodesCount,
+      removedNodesCount,
+      addedEdgesCount,
+      removedEdgesCount,
+      addedNodeSamples,
+      removedNodeSamples,
+      addedEdgeSamples,
+      removedEdgeSamples,
+    };
+  }
+
+  wcojMatch(handle: bigint, spec: WcojMatchSpec): RawWcojMatchResult {
+    let totalBytes = 20 + 4 + spec.edges.length * 20;
+    for (const v of spec.vars) {
+      totalBytes += 20 + (v.pinnedIds?.length ?? 0) * 4;
+    }
+    const payload = new Uint8Array(totalBytes);
+    const view = new DataView(payload.buffer);
+    let offset = 0;
+    view.setUint32(offset, spec.vars.length >>> 0, true);
+    view.setUint8(offset + 4, spec.asOfUs === undefined ? 0 : 1);
+    view.setUint8(offset + 5, spec.resolveIdentity === true ? 1 : 0);
+    view.setUint16(offset + 6, 0, true);
+    view.setBigInt64(offset + 8, spec.asOfUs ?? 0n, true);
+    view.setUint32(offset + 16, (spec.maxTuples ?? 100_000) >>> 0, true);
+    offset += 20;
+
+    for (const v of spec.vars) {
+      const pinned = v.pinnedIds ?? [];
+      view.setBigUint64(offset, v.nodeKindMask, true);
+      view.setUint32(offset + 8, (v.distinctFromMask ?? 0) >>> 0, true);
+      view.setUint8(offset + 12, v.pinnedIds === undefined ? 0 : 1);
+      view.setUint8(offset + 13, 0);
+      view.setUint16(offset + 14, 0, true);
+      view.setUint32(offset + 16, pinned.length >>> 0, true);
+      offset += 20;
+      for (const pid of pinned) {
+        view.setUint32(offset, pid >>> 0, true);
+        offset += 4;
+      }
+    }
+
+    view.setUint32(offset, spec.edges.length >>> 0, true);
+    offset += 4;
+    for (const edge of spec.edges) {
+      view.setUint8(offset, edge.srcVar & 0xff);
+      view.setUint8(offset + 1, edge.dstVar & 0xff);
+      view.setUint16(offset + 2, 0, true);
+      view.setBigUint64(offset + 4, edge.fwdMask, true);
+      view.setBigUint64(offset + 12, edge.invMask, true);
+      offset += 20;
+    }
+
+    const specBuf = this.#copyU8In(payload);
+    try {
+      const { status, bytes } = this.#callIntoScratchWithStatus(
+        "csr_wcoj_match",
+        STATUS_FALLBACK,
+        (ptr, cap, lengthPtr) =>
+          this.#exports.csr_wcoj_match(
+            handle,
+            specBuf.ptr,
+            specBuf.len,
+            ptr,
+            cap,
+            lengthPtr,
+          ),
+      );
+      if (status === STATUS_FALLBACK) {
+        return { fallback: true };
+      }
+      if (status !== STATUS_OK) {
+        throw new CsrStatusError("csr_wcoj_match", status);
+      }
+      const outView = new DataView(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength,
+      );
+      const variableCount = outView.getUint32(0, true);
+      const tupleCount = outView.getUint32(4, true);
+      const flatCount = variableCount * tupleCount;
+      const flatNodes = new Uint32Array(flatCount);
+      for (let index = 0; index < flatCount; index++) {
+        flatNodes[index] = outView.getUint32(8 + index * 4, true);
+      }
+      return {
+        fallback: false,
+        varCount: variableCount,
+        tupleCount,
+        flatNodes,
+      };
     } finally {
       if (!this.#latched) this.#free(specBuf.ptr, specBuf.len);
     }

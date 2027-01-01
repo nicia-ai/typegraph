@@ -755,3 +755,131 @@ test "csr_batch_traverse matches SQL simple-path multiplicity, cycles, inverseOf
     let fb_res = csr_batch_traverse_impl(g, tight.view_of())
     assert fb_res is .Err(STATUS_FALLBACK)
 }
+
+test "bitemporal half-open [valid_from, valid_to) visibility boundaries, snapshot round-trip, and temporal diff summary" {
+    let g = make_simple_graph()
+    g.has_temporal = true
+    // Nodes: n0 [100, 500), n1 [200, MAX), n2 [MIN, 400), n3 [100, MAX), n4 [MIN, MAX)
+    g.node_valid_from = [100i64, 200i64, std.i64.MIN, 100i64, std.i64.MIN]
+    g.node_valid_to = [500i64, std.i64.MAX, 400i64, std.i64.MAX, std.i64.MAX]
+    // Edges: e0 (0->1) [150, 350), e1 (1->2) [200, 400), e2 (2->0) [100, 500), e3 (3->4) [300, MAX)
+    g.edge_valid_from = [150i64, 200i64, 100i64, 300i64]
+    g.edge_valid_to = [350i64, 400i64, 500i64, std.i64.MAX]
+
+    // Exact boundary tests: valid_from is INCLUSIVE, valid_to is EXCLUSIVE!
+    assert !is_node_visible_at(g, 0u32, true, 99i64)
+    assert is_node_visible_at(g, 0u32, true, 100i64)
+    assert is_node_visible_at(g, 0u32, true, 499i64)
+    assert !is_node_visible_at(g, 0u32, true, 500i64)
+
+    assert !is_edge_visible_at(g, 0u32, true, 149i64)
+    assert is_edge_visible_at(g, 0u32, true, 150i64)
+    assert is_edge_visible_at(g, 0u32, true, 349i64)
+    assert !is_edge_visible_at(g, 0u32, true, 350i64)
+
+    // Snapshot round-trip preserves temporal flag and i64 intervals!
+    let snap = export_snapshot(mut g)
+    let .Some(g2) = import_snapshot(snap.view_of()) else { assert false; return }
+    assert g2.has_temporal
+    assert g2.node_valid_from[0u64] == 100i64
+    assert g2.node_valid_to[0u64] == 500i64
+    assert g2.edge_valid_from[0u64] == 150i64
+    assert g2.edge_valid_to[0u64] == 350i64
+
+    // Diff between t1=150 (n0, n2, n3, n4 alive; e2 active) and t2=350 (n0, n1, n2, n3, n4 alive; e1, e2, e3 active, e0 expired!)
+    let diff = csr_temporal_diff_summary_impl(g2, 150i64, 350i64, 3u64, 3u64, 10u32)
+    assert diff.added_nodes_count == 1u32 // n1 became valid at 200
+    assert diff.removed_nodes_count == 0u32
+    assert diff.added_edges_count == 2u32 // e1 (200) and e3 (300) became valid
+    assert diff.removed_edges_count == 0u32 // e0 wasn't active at 150 because n1 wasn't alive at 150!
+
+    // Diff between t1=250 (e0 active!) and t2=350 (e0 expired at 350!)
+    let diff2 = csr_temporal_diff_summary_impl(g2, 250i64, 350i64, 3u64, 3u64, 10u32)
+    assert diff2.added_edges_count == 1u32 // e3 appeared at 300
+    assert diff2.removed_edges_count == 1u32 // e0 expired at 350
+}
+
+test "property: half-open temporal visibility matches [valid_from, valid_to) predicate" (seed: u64, mut t: std.Tape) {
+    let g = make_simple_graph()
+    g.has_temporal = true
+    let vf = (t.pick(1000u64).to_i64())
+    let span = 1i64 + (t.pick(500u64).to_i64())
+    let vt = vf + span
+    g.node_valid_from = [vf, std.i64.MIN, std.i64.MIN, std.i64.MIN, std.i64.MIN]
+    g.node_valid_to = [vt, std.i64.MAX, std.i64.MAX, std.i64.MAX, std.i64.MAX]
+    g.edge_valid_from = [vf, std.i64.MIN, std.i64.MIN, std.i64.MIN]
+    g.edge_valid_to = [vt, std.i64.MAX, std.i64.MAX, std.i64.MAX]
+
+    let probe = t.pick(1600u64).to_i64()
+    let expected = vf <= probe && probe < vt
+    assert is_node_visible_at(g, 0u32, true, probe) == expected
+    assert is_edge_visible_at(g, 0u32, true, probe) == expected
+}
+
+test "csr_wcoj_match matches triangles, diamonds, parallel edges, inverseOf, and temporal asOf with exact SQL JOIN multiplicity" {
+    // Build graph:
+    //   Triangle: 0 -> 1, 1 -> 2, 2 -> 0 (plus parallel edge 0 -> 1 so triangle has multiplicity 2!)
+    //   Diamond:  0 -> 1 -> 3 and 0 -> 2 -> 3 (via inverseOf 3 -> 2 on kind 1!)
+    let g = make_simple_graph()
+    // make_simple_graph already has: 0->1 (k0), 1->2 (k0), 2->0 (k0), 3->4 (k1)
+    // Add parallel edge 0->1 (k0), plus 0->2 (k0), 1->3 (k0), and 3->2 (k1 = inverseOf k0 -> logical 2->3!)
+    let _ = add_delta_edge(mut g, 0u32, 1u32, 0u16, 1.0f32, 10u32)
+    let _ = add_delta_edge(mut g, 0u32, 2u32, 0u16, 1.0f32, 11u32)
+    let _ = add_delta_edge(mut g, 1u32, 3u32, 0u16, 1.0f32, 12u32)
+    let _ = add_delta_edge(mut g, 3u32, 2u32, 1u16, 1.0f32, 13u32)
+
+    // 1. Triangle pattern pinned at a=0: a -> b, b -> c, c -> a (fwd=1, inv=0)
+    //    Only triangle from 0 is (0, 1, 2), and 0->1 has 2 parallel edges => multiplicity 2!
+    let tri = std.bytes.Bytes.with_capacity(128u64)
+    tri.push_u32_le(3u32) // var_count = 3 (a, b, c)
+    tri.push_byte(0u8) // has_as_of
+    tri.push_byte(0u8) // resolve_identity
+    tri.push_u16_le(0u16)
+    push_i64_le(mut tri, 0i64)
+    tri.push_u32_le(1000u32) // max_tuples
+    // var 0 (a): pinned to [0]
+    tri.push_u64_le(3u64); tri.push_u32_le(0u32); tri.push_byte(1u8); tri.push_byte(0u8); tri.push_u16_le(0u16); tri.push_u32_le(1u32); tri.push_u32_le(0u32)
+    // var 1 (b): unpinned
+    tri.push_u64_le(3u64); tri.push_u32_le(0u32); tri.push_byte(0u8); tri.push_byte(0u8); tri.push_u16_le(0u16); tri.push_u32_le(0u32)
+    // var 2 (c): unpinned
+    tri.push_u64_le(3u64); tri.push_u32_le(0u32); tri.push_byte(0u8); tri.push_byte(0u8); tri.push_u16_le(0u16); tri.push_u32_le(0u32)
+    // 3 edge constraints: (0->1), (1->2), (2->0)
+    tri.push_u32_le(3u32)
+    tri.push_byte(0u8); tri.push_byte(1u8); tri.push_u16_le(0u16); tri.push_u64_le(1u64); tri.push_u64_le(0u64)
+    tri.push_byte(1u8); tri.push_byte(2u8); tri.push_u16_le(0u16); tri.push_u64_le(1u64); tri.push_u64_le(0u64)
+    tri.push_byte(2u8); tri.push_byte(0u8); tri.push_u16_le(0u16); tri.push_u64_le(1u64); tri.push_u64_le(0u64)
+
+    let tri_bytes = std.bytes.Bytes.into_vec(move tri)
+    let .Ok(tri_out) = csr_wcoj_match_impl(g, tri_bytes.view_of()) else { assert false; return }
+    assert tri_out.var_count == 3u32
+    assert tri_out.tuple_count == 2u32
+    assert tri_out.flat_nodes[0u64] == 0u32
+    assert tri_out.flat_nodes[1u64] == 1u32
+    assert tri_out.flat_nodes[2u64] == 2u32
+
+    // 2. Diamond pattern pinned at a=0 with inverseOf (fwd=1, inv=2) and b != c:
+    //    a -> b, a -> c (distinct_from a,b), b -> d, c -> d
+    //    Branches from 0: b=1 (2 edges), c=2 (1 edge) -> d=3 via 1->3 (k0) and 3->2 (k1 inverse!) => 2 tuples for (0,1,2,3) and 2 for (0,2,1,3) = 4 tuples!
+    let dia = std.bytes.Bytes.with_capacity(200u64)
+    dia.push_u32_le(4u32)
+    dia.push_byte(0u8); dia.push_byte(0u8); dia.push_u16_le(0u16); push_i64_le(mut dia, 0i64); dia.push_u32_le(1000u32)
+    // var 0 (a): pinned [0]
+    dia.push_u64_le(3u64); dia.push_u32_le(0u32); dia.push_byte(1u8); dia.push_byte(0u8); dia.push_u16_le(0u16); dia.push_u32_le(1u32); dia.push_u32_le(0u32)
+    // var 1 (b)
+    dia.push_u64_le(3u64); dia.push_u32_le(0u32); dia.push_byte(0u8); dia.push_byte(0u8); dia.push_u16_le(0u16); dia.push_u32_le(0u32)
+    // var 2 (c): distinct from var 1 (mask = 2)
+    dia.push_u64_le(3u64); dia.push_u32_le(2u32); dia.push_byte(0u8); dia.push_byte(0u8); dia.push_u16_le(0u16); dia.push_u32_le(0u32)
+    // var 3 (d)
+    dia.push_u64_le(3u64); dia.push_u32_le(0u32); dia.push_byte(0u8); dia.push_byte(0u8); dia.push_u16_le(0u16); dia.push_u32_le(0u32)
+    // 4 edge constraints: (0->1), (0->2), (1->3), (2->3) with fwd=1, inv=2
+    dia.push_u32_le(4u32)
+    dia.push_byte(0u8); dia.push_byte(1u8); dia.push_u16_le(0u16); dia.push_u64_le(1u64); dia.push_u64_le(2u64)
+    dia.push_byte(0u8); dia.push_byte(2u8); dia.push_u16_le(0u16); dia.push_u64_le(1u64); dia.push_u64_le(2u64)
+    dia.push_byte(1u8); dia.push_byte(3u8); dia.push_u16_le(0u16); dia.push_u64_le(1u64); dia.push_u64_le(2u64)
+    dia.push_byte(2u8); dia.push_byte(3u8); dia.push_u16_le(0u16); dia.push_u64_le(1u64); dia.push_u64_le(2u64)
+
+    let dia_bytes = std.bytes.Bytes.into_vec(move dia)
+    let .Ok(dia_out) = csr_wcoj_match_impl(g, dia_bytes.view_of()) else { assert false; return }
+    assert dia_out.var_count == 4u32
+    assert dia_out.tuple_count == 4u32
+}

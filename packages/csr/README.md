@@ -20,10 +20,17 @@ execute:
   and 8-bit quantized codes (`SQ8`, `4×` compression). Stage A scans `BQ1` via WASM SIMD128 `u64x2` popcount (zero
   `O(N)` allocations), and Stage B re-ranks the top candidates with exact `i8x16` dot-product — **0.80 ms** over
   100,000 × 384-dim vectors at **98.7% recall@10**.
-- **`store.query()` & `store.batchOnce()` Recursive Traversal Pushdown:** Executes variable-length
-  `.traverse(..., { recursive: ... })` inside WASM (`csr_batch_traverse`) with exact SQL `UNION ALL` simple-path
-  semantics and hydrates all distinct matched nodes in **one flat non-recursive SQL `SELECT`**, breaking PostgreSQL's
-  25-plan `maxRecursiveBatchPlans` ceiling (**200 recursive queries in 3.31 ms** with **0 recursive CTEs**).
+- **`store.query()` & `store.batchOnce()` Recursive & WCOJ Cyclic/Diamond Pushdown:** Executes variable-length
+  `.traverse(..., { recursive: ... })` via `csr_batch_traverse` (breaking PostgreSQL's 25-plan `maxRecursiveBatchPlans`
+  ceiling: **200 recursive queries in 3.31 ms** with **0 recursive CTEs**) AND executes cyclic/diamond multi-hop
+  patterns (triangles, diamonds, ReBAC permission joins) via **Worst-Case Optimal Join (WCOJ / Leapfrog Triejoin)**
+  SIMD128 sorted intersections (`csr_wcoj_match`) in $O(E^{1.5})$ — hydrating all distinct matched nodes in **1 flat
+  SQL `SELECT`**.
+- **Bitemporal Valid-Time Time-Travel (`temporalIndex: true`) & `compareAt(t1, t2)`:** Indexes lossless half-open
+  `[validFrom, validTo)` `i64` microsecond columns inside WASM (0 bytes when disabled), running all 12 graph
+  algorithms, `vectorSearch`, `hybridGraphRag`, and `store.query().temporal("asOf", t)` at any timestamp in
+  milliseconds — plus zero-SQL `accelerator.compareAt(t1, t2)` structural attribution (`addedNodes`/`removedNodes`,
+  `addedEdges`/`removedEdges`, `topMovers`, and WCC `mergedComponents`/`splitComponents`).
 - **Fused Single-Call Hybrid GraphRAG (`accelerator.hybridGraphRag`):** Runs Stage 1 multi-modal seed fusion (BQ1+SQ8
   vector search + explicit/lexical seeds via RRF or weighted sum), Stage 2 $O(1/\epsilon)$ Local PPR, and Stage 3 single
   multi-source sparse BFS witness-path extraction + induced subgraph in **one WASM invocation**, with optional
@@ -120,6 +127,41 @@ const similar = await accelerator.vectorSearch({ query, k: 10, nodeKinds: ["Docu
 const rag = await accelerator.hybridGraphRag({ query, edges: ["cites"], expandOntology: true, topK: 10, hydrate: true });
 ```
 
+### Bitemporal `asOf` Time-Travel & `compareAt(t1, t2)` Structural Attribution
+
+```typescript
+const { store, accelerator } = withCsr(baseStore, { temporalIndex: true });
+
+// Query any historical valid-time instant across algorithms, vectors, GraphRAG, and store.query():
+const ranks2024 = await store.algorithms.pageRank({
+  edges: ["knows"],
+  temporalMode: "asOf",
+  asOf: "2024-06-01T00:00:00.000Z",
+});
+const diff = await accelerator.compareAt("2024-06-01T00:00:00.000Z", "2025-01-01T00:00:00.000Z", {
+  mode: "pagerank",
+  edges: ["knows"],
+  topK: 10,
+});
+// diff.addedNodes, diff.removedEdges, diff.topMovers, diff.clusterEvents.{mergedComponents, splitComponents}
+```
+
+### WCOJ Cyclic & Diamond Pattern Pushdown (`store.query()`)
+
+```typescript
+import { expr } from "@nicia-ai/typegraph";
+
+// Automatically executes via SIMD128 Leapfrog Triejoin in WASM + 1 flat SQL SELECT:
+const triangles = await store.query()
+  .from("Person", "a").whereNode("a", (a) => a.id.eq("hub_0"))
+  .traverse("knows", "e1").to("Person", "b")
+  .traverse("knows", "e2").to("Person", "c")
+  .traverse("knows", "e3").to("Person", "a2")
+  .where((ctx) => expr.eq(ctx.a2.id, ctx.a.id))
+  .select((ctx) => ({ a: ctx.a.id, b: ctx.b.id, c: ctx.c.id }))
+  .execute();
+```
+
 ## Architecture
 
 ### 1. Zero-V8-Heap WASM String Interning & Columnar Edge Weights (`blood/dict.blood`)
@@ -182,24 +224,29 @@ All per-node and per-edge state lives strictly inside Blood's WASM linear memory
   multi-source sparse forward BFS witness-path extraction (`maxBridgeHops`) + induced subgraph inside one WASM call,
   followed by optional **single-statement `UNION ALL` SQL entity hydration** (`hydrate: true`, 1 RTT on D1 / Postgres).
 
-### 5. `store.query()` & `store.batchOnce()` Recursive Pushdown (`blood/traversals.blood`, `src/query-pushdown.ts`)
+### 5. `store.query()` & `store.batchOnce()` Recursive & WCOJ Pushdown (`src/query-pushdown.ts`)
 
-- `csr_batch_traverse` evaluates arbitrary batches of variable-length traversals inside one WASM call using iterative
-  zero-allocation DFS matching TypeGraph's exact SQL `WITH RECURSIVE` `UNION ALL` simple-path multiplicity,
-  `cyclePolicy: "prevent" | "allow"`, `inverseOf` self-loop duplicate guard, and `includeIdentityMembers` frontier
-  widening (falling back via `STATUS_FALLBACK` if output exceeds the safety tuple cap).
-- All distinct matched start and target nodes across the entire batch hydrate in **1 flat non-recursive SQL `SELECT`**
+- **Recursive Pushdown (`csr_batch_traverse`):** Evaluates arbitrary batches of variable-length traversals inside one
+  WASM call using iterative zero-allocation DFS matching TypeGraph's exact SQL `WITH RECURSIVE` `UNION ALL` simple-path
+  multiplicity, `cyclePolicy: "prevent" | "allow"`, `inverseOf` self-loop duplicate guard, and `includeIdentityMembers`
+  frontier widening (falling back via `STATUS_FALLBACK` if output exceeds the safety tuple cap).
+- **WCOJ Cyclic & Diamond Pushdown (`csr_wcoj_match`):** Detects cyclic/diamond multi-traversal patterns (triangles,
+  diamonds, ReBAC joins via `.where((ctx) => expr.eq(...))` / `expr.neq(...)`) and intersects 2+ bound sorted adjacency
+  lists via 4-wide SIMD128 `u32x4` galloping (`intersect_sorted_u32`) while preserving exact SQL `JOIN` parallel-edge
+  multiplicity.
+- All distinct matched nodes across the entire query or `batchOnce()` hydrate in **1 flat non-recursive SQL `SELECT`**
   (`= ANY($1)` on Postgres / `json_each` on SQLite), with `compareCodePoints` ordering (`NULLS FIRST|LAST`), `limit`,
-  `offset`, and exact `ExecutableQuery` row mapping. `store.batchOnce()` is strictly all-or-nothing so mixed batches
-  always preserve the exact-one-statement snapshot contract.
+  `offset`, and exact `ExecutableQuery` row mapping. `store.batchOnce()` is strictly all-or-nothing.
 
-### 6. Trap-Proof ABI, Circuit Breaker & SIMD128 Graph Primitives
+### 6. Bitemporal Valid-Time Index (`temporalIndex: true`) & Trap-Proof ABI
 
+- When `temporalIndex: true` is enabled, parallel `i64` microsecond `[valid_from, valid_to)` columns are stored for
+  every non-deleted node and edge (persisted in `.tgcsr` v2 via `SNAPSHOT_FLAG_HAS_TEMPORAL` and updated incrementally
+  in `csr_apply_delta`; 0 bytes when disabled). Lossy sub-microsecond timestamps cleanly fall back to SQL, and
+  `resolveIdentity: true` remains strictly refused on `asOf` reads.
 - Every `@export` validates buffer bounds explicitly and runs behind a latch circuit breaker that discards a trapped
   WASM instance and falls back to SQL (or re-instantiates once on backends without `graphAnalytics`, such as DO SQLite
   or `neon-http`).
-- `csr_intersect_sorted_u32` and `csr_triangle_count` use 4-wide `std.simd.u32x4` probing + galloping binary search;
-  `f64_max_abs_diff` uses 2-wide `std.simd.f64x2` for PageRank convergence checks.
 
 ## Measured Performance & Footprint
 
@@ -207,9 +254,26 @@ All per-node and per-edge state lives strictly inside Blood's WASM linear memory
 
 | Artifact | Size |
 |---|---|
-| `wasm/semantic_csr.wasm` (raw) | **392,016 bytes (382.8 KiB)** |
-| `wasm/semantic_csr.wasm` (`gzip`) | **106,917 bytes (104.4 KiB)** |
+| `wasm/semantic_csr.wasm` (raw) | **443,077 bytes (432.7 KiB)** |
+| `wasm/semantic_csr.wasm` (`gzip`) | **120,062 bytes (117.2 KiB)** |
 | Host WASM imports | **0** |
+
+### WCOJ Cyclic & Diamond Pushdown: SQLite & PGlite vs. WASM Leapfrog Triejoin
+
+Measured on a 2,000-node / 7,747-edge skewed hub graph (10 hubs with degree ~350, Apple Silicon, Node.js 24):
+
+| Pattern (`store.query()`, exact row-for-row SQL parity) | SQLite SQL | PGlite SQL (`ANALYZE`) | CSR WCOJ (SQLite / PGlite) | Speedup |
+|---|---:|---:|---:|---:|
+| Hub-pinned triangle (`deg=350`, 37 rows) | 9.09 ms | 14.12 ms | **0.64 ms / 1.23 ms** | **14.2× / 11.5×** |
+| Full-graph triangles (all `a`, 630 rows) | 43.88 ms | 47.16 ms | **6.06 ms / 7.25 ms** | **7.2× / 6.5×** |
+| Hub-pinned diamond (`b != c`, 3,724 rows) | 379.19 ms | 25.37 ms | **19.29 ms / 19.53 ms** | **19.7× / 1.3×** |
+
+### Bitemporal Time-Travel & `compareAt(t1, t2)` (5,000 nodes / 25,000 edges)
+
+| Operation (Temporal `.tgcsr` v2: 1.74 MiB, cold-load: 3.19 ms) | Raw SQLite (SQL) | Temporal WASM CSR | Speedup |
+|---|---:|---:|---:|
+| `pageRank({ temporalMode: "asOf", asOf: t1 })` | 360.60 ms | **2.70 ms** | **133.4×** |
+| `compareAt(t1, t2)` (dual PageRank + dual WCC + structural diff, **0 SQL**) | Unavailable | **12.09 ms** | **Unlocked** |
 
 ### 100,000 × 384-Dim Vector Search: Exact SQ8 vs. Two-Stage BQ1 + SQ8 (Apple Silicon, Node.js 24)
 

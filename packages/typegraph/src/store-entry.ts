@@ -147,6 +147,7 @@ export {
   type AcceleratorRevisionChange,
   type AcceleratorRevisionDelta,
   type AcceleratorSnapshotReadOptions,
+  type AcceleratorTemporalReadWindow,
   type AcceleratorVectorSlot,
   type AlgorithmContext,
   type AlgorithmCyclePolicy,

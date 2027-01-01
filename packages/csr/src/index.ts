@@ -10,6 +10,13 @@ export {
   type HybridGraphRagSubgraphEdgeRef,
   type HybridGraphRagWitnessPath,
   type LocalPersonalizedPageRankOptions,
+  type TemporalClusterEvents,
+  type TemporalClusterMergeEvent,
+  type TemporalClusterSplitEvent,
+  type TemporalCompareMode,
+  type TemporalCompareMover,
+  type TemporalCompareOptions,
+  type TemporalCompareResult,
   type VectorPrefilterMode,
   type VectorSearchOptions,
   type VectorSearchResult,
@@ -52,6 +59,12 @@ export {
   type SemanticCsrSyncManagerOptions,
 } from "./sync-manager";
 export {
+  I64_MAX,
+  I64_MIN,
+  parseIsoUtcToMicros,
+  parseRequiredAsOfMicros,
+} from "./temporal";
+export {
   type BatchTraverseQuerySpec,
   CsrStatusError,
   CsrWasmEngine,
@@ -60,6 +73,8 @@ export {
   PREFILTER_NONE,
   type RawBatchTraverseResult,
   type RawBatchTraverseTuple,
+  type RawTemporalDiffSummary,
+  type RawWcojMatchResult,
   STATUS_BUFFER_TOO_SMALL,
   STATUS_FALLBACK,
   STATUS_INVALID_ARG,
@@ -73,4 +88,7 @@ export {
   STATUS_SEARCH_LIMIT,
   type WasmSource,
   WasmTrappedError,
+  type WcojEdgeConstraint,
+  type WcojMatchSpec,
+  type WcojVariableSpec,
 } from "./wasm-bridge";

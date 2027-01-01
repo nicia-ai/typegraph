@@ -157,6 +157,7 @@ export type AcceleratorQueryInspection<R = unknown> = Readonly<{
   ast: QueryAst;
   hasParameterReferences: boolean;
   isCheckedRead: boolean;
+  readsEdgeAlias: boolean;
   graphId: string;
   executionTarget: object | undefined;
   mapRows: (rows: readonly Record<string, unknown>[]) => readonly R[];
@@ -273,12 +274,80 @@ export class ExecutableQuery<
 
   /** @internal Metadata and row mapper for experimental query-pushdown accelerators. */
   [ACCELERATOR_QUERY_META](): AcceleratorQueryInspection<R> {
+    const ast = this.toAst();
+    let readsEdgeAlias = false;
+    if (this.#state.traversals.length > 0) {
+      const edgeAliases = new Set(
+        this.#state.traversals.map((traversal) => traversal.edgeAlias),
+      );
+      const dummyNode = new Proxy<Record<string, unknown>>(
+        {},
+        {
+          get(_target, property) {
+            if (property === "id" || property === "kind") return "";
+            if (property === "meta") {
+              return {
+                version: 1,
+                createdAt: "",
+                updatedAt: "",
+                validFrom: undefined,
+                validTo: undefined,
+                deletedAt: undefined,
+              };
+            }
+            return;
+          },
+        },
+      );
+      const dummyEdge = new Proxy<Record<string, unknown>>(
+        {},
+        {
+          get() {
+            readsEdgeAlias = true;
+            return "";
+          },
+        },
+      );
+      const probeContext: Record<string, unknown> = {
+        [this.#state.startAlias]: dummyNode,
+      };
+      for (const traversal of this.#state.traversals) {
+        probeContext[traversal.nodeAlias] = dummyNode;
+        probeContext[traversal.edgeAlias] = dummyEdge;
+        if (traversal.variableLength?.depthAlias !== undefined) {
+          probeContext[traversal.variableLength.depthAlias] = 1;
+        }
+        if (traversal.variableLength?.pathAlias !== undefined) {
+          probeContext[traversal.variableLength.pathAlias] = [];
+        }
+      }
+      const wrappedContext = new Proxy(probeContext, {
+        get(target, property): unknown {
+          if (typeof property === "string" && edgeAliases.has(property)) {
+            readsEdgeAlias = true;
+          }
+          return Reflect.get(target, property, target);
+        },
+      });
+      try {
+        this.#selectFn(
+          wrappedContext as SelectContext<
+            Aliases,
+            EdgeAliases,
+            RecursiveAliases
+          >,
+        );
+      } catch {
+        readsEdgeAlias = true;
+      }
+    }
     return {
-      ast: this.toAst(),
+      ast,
       hasParameterReferences: this.#hasParameterReferences(),
       isCheckedRead:
         getQueryBuilderInternalContext(this.#config).expectedSchemaVersion !==
         undefined,
+      readsEdgeAlias,
       graphId: this.#config.graphId,
       executionTarget:
         this.#config.backend === undefined ?

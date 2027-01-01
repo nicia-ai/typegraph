@@ -6,6 +6,7 @@ pub const SNAPSHOT_V2_HEADER_BYTES: u64 = 64u64
 pub const SNAPSHOT_V2_SECTION_COUNT: u64 = 8u64
 pub const SNAPSHOT_V2_DIR_ENTRY_BYTES: u64 = 16u64
 pub const SNAPSHOT_FLAG_HAS_BQ1: u32 = 1u32
+pub const SNAPSHOT_FLAG_HAS_TEMPORAL: u32 = 2u32
 
 pub const TAG_STR_ARENA: u32 = 1u32
 pub const TAG_KINDS: u32 = 2u32
@@ -55,6 +56,15 @@ pub fn read_u64_le(data: [u8], at: u64) -> Option<u64> {
     let .Some(l) = read_u32_le(data, at) else { return .None }
     let .Some(h) = read_u32_le(data, at + 4u64) else { return .None }
     .Some(l.to_u64() | (h.to_u64() << 32u64))
+}
+
+pub fn read_i64_le(data: [u8], at: u64) -> Option<i64> {
+    let .Some(bits) = read_u64_le(data, at) else { return .None }
+    .Some(std.u64.cast_signed(bits))
+}
+
+pub fn push_i64_le(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_le(std.i64.cast_unsigned(v))
 }
 
 pub fn read_f32_le(data: [u8], at: u64) -> Option<f32> {
@@ -181,6 +191,28 @@ priv fn bulk_read_u64_vec(data: [u8], start: u64, count: u64, limit: u64) -> Opt
     .Some(out)
 }
 
+priv fn bulk_read_i64_vec(data: [u8], start: u64, count: u64, limit: u64) -> Option<Vec<i64>> {
+    let bytes = count * 8u64
+    if start > limit || bytes > limit - start {
+        return .None
+    }
+    let out = Vec.filled<i64>(count, 0i64)
+    let i: u64 = 0u64
+    while i + 2u64 <= count {
+        let v = std.simd.u64x2.load(data, start + i * 8u64)
+        let lanes = std.simd.u64x2.to_array(v)
+        out[i] = std.u64.cast_signed(lanes[0u64])
+        out[i + 1u64] = std.u64.cast_signed(lanes[1u64])
+        i += 2u64
+    }
+    while i < count {
+        let .Some(v) = read_i64_le(data, start + i * 8u64) else { return .None }
+        out[i] = v
+        i += 1u64
+    }
+    .Some(out)
+}
+
 priv fn bulk_read_i8_vec(data: [u8], start: u64, count: u64, limit: u64) -> Option<Vec<i8>> {
     if start > limit || count > limit - start {
         return .None
@@ -249,7 +281,8 @@ pub fn export_snapshot(mut g: SemanticCsr) -> Vec<u8> {
     buf.push_u32_le(g.graph_id_off)
     buf.push_u32_le(g.graph_id_len)
     buf.push_u32_le(SNAPSHOT_V2_SECTION_COUNT.to_u32())
-    buf.push_u32_le(SNAPSHOT_FLAG_HAS_BQ1)
+    let snap_flags = SNAPSHOT_FLAG_HAS_BQ1 | (if g.has_temporal { SNAPSHOT_FLAG_HAS_TEMPORAL } else { 0u32 })
+    buf.push_u32_le(snap_flags)
 
     // Placeholder section directory (8 * 16 = 128 bytes -> offset 192, 16-byte aligned)
     let tags: Vec<u32> = [
@@ -319,6 +352,18 @@ pub fn export_snapshot(mut g: SemanticCsr) -> Vec<u8> {
     pad_bytes_to_16(mut buf)
     for i in 0u64..n {
         buf.push_u32_le(g.node_id_lens[i])
+    }
+    if g.has_temporal {
+        pad_bytes_to_16(mut buf)
+        for i in 0u64..n {
+            let vf = if i < g.node_valid_from.len() { g.node_valid_from[i] } else { std.i64.MIN }
+            push_i64_le(mut buf, vf)
+        }
+        pad_bytes_to_16(mut buf)
+        for i in 0u64..n {
+            let vt = if i < g.node_valid_to.len() { g.node_valid_to[i] } else { std.i64.MAX }
+            push_i64_le(mut buf, vt)
+        }
     }
     sec_lens[2u64] = (buf.len() - sec_offs[2u64].to_u64()).to_u32()
 
@@ -392,6 +437,18 @@ pub fn export_snapshot(mut g: SemanticCsr) -> Vec<u8> {
     pad_bytes_to_16(mut buf)
     for i in 0u64..slots {
         buf.push_u16_le(g.edge_slot_kinds[i])
+    }
+    if g.has_temporal {
+        pad_bytes_to_16(mut buf)
+        for i in 0u64..slots {
+            let vf = if i < g.edge_valid_from.len() { g.edge_valid_from[i] } else { std.i64.MIN }
+            push_i64_le(mut buf, vf)
+        }
+        pad_bytes_to_16(mut buf)
+        for i in 0u64..slots {
+            let vt = if i < g.edge_valid_to.len() { g.edge_valid_to[i] } else { std.i64.MAX }
+            push_i64_le(mut buf, vt)
+        }
     }
     sec_lens[5u64] = (buf.len() - sec_offs[5u64].to_u64()).to_u32()
 
@@ -504,6 +561,7 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
     let .Some(sec_cnt_u32) = read_u32_le(data, 56u64) else { return .None }
     let .Some(header_flags) = read_u32_le(data, 60u64) else { return .None }
     let has_bq1_section = (header_flags & SNAPSHOT_FLAG_HAS_BQ1) != 0u32
+    let has_temporal = (header_flags & SNAPSHOT_FLAG_HAS_TEMPORAL) != 0u32
 
     if sec_cnt_u32.to_u64() != SNAPSHOT_V2_SECTION_COUNT {
         return .None
@@ -622,6 +680,17 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
         }
     }
     pos2 += n * 4u64
+    let node_valid_from: Vec<i64> = []
+    let node_valid_to: Vec<i64> = []
+    if has_temporal {
+        pos2 = align_up_16(pos2)
+        let .Some(nvf) = bulk_read_i64_vec(data, pos2, n, end2) else { return .None }
+        node_valid_from = nvf
+        pos2 = align_up_16(pos2 + n * 8u64)
+        let .Some(nvt) = bulk_read_i64_vec(data, pos2, n, end2) else { return .None }
+        node_valid_to = nvt
+        pos2 += n * 8u64
+    }
     if pos2 > end2 {
         return .None
     }
@@ -732,6 +801,17 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
     pos5 = align_up_16(pos5 + slots * 4u64)
     let .Some(edge_slot_kinds) = bulk_read_u16_vec(data, pos5, slots, end5) else { return .None }
     pos5 += slots * 2u64
+    let edge_valid_from: Vec<i64> = []
+    let edge_valid_to: Vec<i64> = []
+    if has_temporal {
+        pos5 = align_up_16(pos5)
+        let .Some(evf) = bulk_read_i64_vec(data, pos5, slots, end5) else { return .None }
+        edge_valid_from = evf
+        pos5 = align_up_16(pos5 + slots * 8u64)
+        let .Some(evt) = bulk_read_i64_vec(data, pos5, slots, end5) else { return .None }
+        edge_valid_to = evt
+        pos5 += slots * 8u64
+    }
     if pos5 > end5 {
         return .None
     }
@@ -877,6 +957,14 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
         delta_rev: delta_rev,
         weight_columns: weight_columns,
         vector_columns: vector_columns,
+        has_temporal: has_temporal,
+        active_has_as_of: false,
+        active_as_of_us: 0i64,
+        has_cross_kind_dup_ids: false,
+        node_valid_from: node_valid_from,
+        node_valid_to: node_valid_to,
+        edge_valid_from: edge_valid_from,
+        edge_valid_to: edge_valid_to,
     }
     rebuild_class_lists(mut g)
     // Only build node lookup tables on cold load; edge_key_table is built lazily on first mutation!

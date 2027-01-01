@@ -122,6 +122,7 @@ pub fn rebuild_node_dict_tables(mut g: SemanticCsr) {
     let nk_table = Vec.filled<u32>(node_cap, INVALID_U32)
     let id_table = Vec.filled<u32>(node_cap, INVALID_U32)
     let id_next = Vec.filled<u32>(n, INVALID_U32)
+    let has_dup_ids = false
 
     let arena = g.str_arena.view_of()
 
@@ -165,6 +166,7 @@ pub fn rebuild_node_dict_tables(mut g: SemanticCsr) {
             if arena_ranges_eq(arena, g.node_id_offs[c_idx], g.node_id_lens[c_idx], off, len) {
                 id_next[u_rev] = cur
                 id_table[islot] = u
+                has_dup_ids = true
                 break
             }
             islot = (islot + 1u64) & node_mask
@@ -174,6 +176,7 @@ pub fn rebuild_node_dict_tables(mut g: SemanticCsr) {
     g.node_key_table = nk_table
     g.node_id_table = id_table
     g.node_id_next = id_next
+    g.has_cross_kind_dup_ids = has_dup_ids
 }
 
 // Rebuilds edge_key_table over live (non-tombstoned) edge slots in O(E).
@@ -184,7 +187,7 @@ pub fn rebuild_edge_dict_table(mut g: SemanticCsr) {
     let live_edges: u64 = 0u64
     let slots = g.total_edge_slots.to_u64()
     for e in 0u64..slots {
-        if !is_edge_tombstoned(g, e.to_u32()) {
+        if !raw_edge_tombstoned(g, e.to_u32()) {
             live_edges += 1u64
         }
     }
@@ -194,7 +197,7 @@ pub fn rebuild_edge_dict_table(mut g: SemanticCsr) {
 
     for e in 0u64..slots {
         let eid = e.to_u32()
-        if is_edge_tombstoned(g, eid) {
+        if raw_edge_tombstoned(g, eid) {
             continue
         }
         let off = g.edge_id_offs[e]
@@ -294,7 +297,7 @@ pub fn dict_lookup_nodes_by_id(g: SemanticCsr, id_bytes: [u8]) -> Vec<u32> {
 }
 
 // O(1) lookup of live edge slot by (edge_kind, edge_id_utf8).
-pub fn dict_lookup_edge(g: SemanticCsr, kind: u16, id_bytes: [u8]) -> u32 {
+pub fn dict_lookup_edge_raw(g: SemanticCsr, kind: u16, id_bytes: [u8], include_temporal_hidden: bool) -> u32 {
     let cap = g.edge_key_table.len()
     if cap == 0u64 {
         return INVALID_U32
@@ -311,7 +314,8 @@ pub fn dict_lookup_edge(g: SemanticCsr, kind: u16, id_bytes: [u8]) -> u32 {
         }
         let c_idx = cur.to_u64()
         if g.edge_slot_kinds[c_idx] == kind && arena_bytes_eq(arena, g.edge_id_offs[c_idx], g.edge_id_lens[c_idx], id_bytes) {
-            if !is_edge_tombstoned(g, cur) {
+            let hidden = if include_temporal_hidden { raw_edge_tombstoned(g, cur) } else { is_edge_tombstoned(g, cur) }
+            if !hidden {
                 return cur
             }
             return INVALID_U32
@@ -320,6 +324,10 @@ pub fn dict_lookup_edge(g: SemanticCsr, kind: u16, id_bytes: [u8]) -> u32 {
         probes += 1u64
     }
     INVALID_U32
+}
+
+pub fn dict_lookup_edge(g: SemanticCsr, kind: u16, id_bytes: [u8]) -> u32 {
+    dict_lookup_edge_raw(g, kind, id_bytes, false)
 }
 
 // Batch-decodes vertex indices into compact binary:

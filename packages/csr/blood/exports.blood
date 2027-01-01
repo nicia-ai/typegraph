@@ -50,7 +50,7 @@ priv fn write_bytes_to_out(src: [u8], mut out: [u8], mut out_len: u32) -> i32 {
 //       sq8_codes: node_count * stride * i8, vec_scale: node_count * f32, vec_norm_sq: node_count * f32, has_vec_words: alive_w * u64)
 @export("csr_create")
 pub fn csr_create(payload: [u8]) -> u64 {
-    if payload.len() < 44u64 {
+    if payload.len() < 48u64 {
         return 0u64
     }
     let .Some(revision) = read_u64_le(payload, 0u64) else { return 0u64 }
@@ -63,6 +63,8 @@ pub fn csr_create(payload: [u8]) -> u64 {
     let .Some(arena_len_u32) = read_u32_le(payload, 32u64) else { return 0u64 }
     let .Some(graph_id_off) = read_u32_le(payload, 36u64) else { return 0u64 }
     let .Some(graph_id_len) = read_u32_le(payload, 40u64) else { return 0u64 }
+    let .Some(create_flags) = read_u32_le(payload, 44u64) else { return 0u64 }
+    let has_temporal = (create_flags & 1u32) != 0u32
 
     let n = node_count.to_u64()
     let m = edge_count.to_u64()
@@ -73,7 +75,7 @@ pub fn csr_create(payload: [u8]) -> u64 {
     let arena_len = arena_len_u32.to_u64()
     let alive_w = word_count_for(node_count)
 
-    let pos: u64 = 44u64
+    let pos: u64 = 48u64
     if pos + arena_len > payload.len() {
         return 0u64
     }
@@ -283,6 +285,37 @@ pub fn csr_create(payload: [u8]) -> u64 {
         })
     }
 
+    let node_valid_from: Vec<i64> = []
+    let node_valid_to: Vec<i64> = []
+    let edge_valid_from: Vec<i64> = []
+    let edge_valid_to: Vec<i64> = []
+    if has_temporal {
+        node_valid_from.reserve(n)
+        for _ in 0u64..n {
+            let .Some(v) = read_i64_le(payload, pos) else { return 0u64 }
+            node_valid_from.push(v)
+            pos += 8u64
+        }
+        node_valid_to.reserve(n)
+        for _ in 0u64..n {
+            let .Some(v) = read_i64_le(payload, pos) else { return 0u64 }
+            node_valid_to.push(v)
+            pos += 8u64
+        }
+        edge_valid_from.reserve(m)
+        for _ in 0u64..m {
+            let .Some(v) = read_i64_le(payload, pos) else { return 0u64 }
+            edge_valid_from.push(v)
+            pos += 8u64
+        }
+        edge_valid_to.reserve(m)
+        for _ in 0u64..m {
+            let .Some(v) = read_i64_le(payload, pos) else { return 0u64 }
+            edge_valid_to.push(v)
+            pos += 8u64
+        }
+    }
+
     if pos != payload.len() {
         return 0u64
     }
@@ -313,6 +346,11 @@ pub fn csr_create(payload: [u8]) -> u64 {
     g.edge_id_lens = edge_id_lens
     g.weight_columns = weight_columns
     g.vector_columns = vector_columns
+    g.has_temporal = has_temporal
+    g.node_valid_from = node_valid_from
+    g.node_valid_to = node_valid_to
+    g.edge_valid_from = edge_valid_from
+    g.edge_valid_to = edge_valid_to
     // Build only node lookup tables eagerly; edge_key_table builds lazily on first delta/lookup.
     rebuild_node_dict_tables(mut g)
 
@@ -421,6 +459,8 @@ pub fn csr_graph_info(handle: u64, mut out: [u8], mut out_len: u32) -> i32 {
                 buf.push_bytes(arena[o..(o + l)])
             }
         }
+        buf.push_byte(if g.has_temporal { 1u8 } else { 0u8 })
+        buf.push_byte(if g.has_cross_kind_dup_ids { 1u8 } else { 0u8 })
         std.bytes.Bytes.into_vec(move buf)
     }
     let .Some(bytes) = info_opt else { return STATUS_INVALID_HANDLE }
@@ -515,6 +555,8 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
     let .Some(id_pair_cnt) = read_u32_le(delta_bytes, 24u64) else { return STATUS_INVALID_ARG }
 
     let status_opt = std.hot.try_with_box_mut<SemanticCsr, i32>(handle) { mut g =>
+        // Ensure deltas always inspect raw structural liveness regardless of active query window.
+        g.active_has_as_of = false
         let pos: u64 = 28u64
         let added_node = false
         let added_edge = false
@@ -560,6 +602,17 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
                 new_u
             } else {
                 INVALID_U32
+            }
+
+            if g.has_temporal {
+                let .Some(nvf) = read_i64_le(delta_bytes, pos) else { return STATUS_INVALID_ARG }
+                let .Some(nvt) = read_i64_le(delta_bytes, pos + 8u64) else { return STATUS_INVALID_ARG }
+                pos += 16u64
+                if u != INVALID_U32 {
+                    let ui = u.to_u64()
+                    g.node_valid_from[ui] = nvf
+                    g.node_valid_to[ui] = nvt
+                }
             }
 
             if has_vec_upd {
@@ -623,7 +676,7 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
             }
             let eid_slice = delta_bytes[pos..(pos + elen)]
             pos += elen
-            let slot = dict_lookup_edge(g, ekind, eid_slice)
+            let slot = dict_lookup_edge_raw(g, ekind, eid_slice, true)
             if slot != INVALID_U32 {
                 tombstone_edge(mut g, slot)
                 touched_edge_dict = true
@@ -643,7 +696,8 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
             let elen = elen_u16.to_u64()
             let flen = flen_u16.to_u64()
             let tlen = tlen_u16.to_u64()
-            if pos + elen + flen + tlen + wc_cnt * 9u64 > delta_bytes.len() {
+            let edge_temp_bytes: u64 = if g.has_temporal { 16u64 } else { 0u64 }
+            if pos + elen + flen + tlen + wc_cnt * 9u64 + edge_temp_bytes > delta_bytes.len() {
                 return STATUS_INVALID_ARG
             }
             let eid_slice = delta_bytes[pos..(pos + elen)]
@@ -654,7 +708,7 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
             pos += tlen
 
             // Tombstone any prior slot for this (ekind, eid)
-            let prev_slot = dict_lookup_edge(g, ekind, eid_slice)
+            let prev_slot = dict_lookup_edge_raw(g, ekind, eid_slice, true)
             if prev_slot != INVALID_U32 {
                 tombstone_edge(mut g, prev_slot)
                 touched_edge_dict = true
@@ -677,10 +731,17 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
                     g.weight_columns[ci].status[ns_u64] = st
                     g.weight_columns[ci].values[ns_u64] = val
                 }
+                if g.has_temporal {
+                    let .Some(evf) = read_i64_le(delta_bytes, pos) else { return STATUS_INVALID_ARG }
+                    let .Some(evt) = read_i64_le(delta_bytes, pos + 8u64) else { return STATUS_INVALID_ARG }
+                    pos += 16u64
+                    g.edge_valid_from[ns_u64] = evf
+                    g.edge_valid_to[ns_u64] = evt
+                }
                 added_edge = true
                 touched_edge_dict = true
             } else {
-                pos += wc_cnt * 9u64
+                pos += wc_cnt * 9u64 + (if g.has_temporal { 16u64 } else { 0u64 })
             }
         }
 
@@ -1393,6 +1454,87 @@ pub fn csr_batch_traverse(
         buf.push_u32_le(t.source)
         buf.push_u32_le(t.target)
         buf.push_u32_le(t.depth)
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
+// Sets the active valid-time half-open window [valid_from <= as_of_us < valid_to]
+// evaluated by all graph, vector, RAG, and traversal kernels on this handle.
+@export("csr_set_temporal_window")
+pub fn csr_set_temporal_window(handle: u64, has_as_of: u32, as_of_us: i64) -> i32 {
+    let ok_opt = std.hot.try_with_box_mut<SemanticCsr, bool>(handle) { mut g =>
+        g.active_has_as_of = has_as_of != 0u32
+        g.active_as_of_us = as_of_us
+        true
+    }
+    if ok_opt is .Some(_) { STATUS_OK } else { STATUS_INVALID_HANDLE }
+}
+
+// Single-pass structural diff between valid-time instants t1_us and t2_us.
+@export("csr_temporal_diff_summary")
+pub fn csr_temporal_diff_summary(
+    handle: u64,
+    t1_us: i64,
+    t2_us: i64,
+    node_kind_mask: u64,
+    edge_kind_mask: u64,
+    sample_limit: u32,
+    mut out: [u8],
+    mut out_len: u32
+) -> i32 {
+    let res_opt = std.hot.try_with_box<SemanticCsr, TemporalDiffSummary>(handle) { g =>
+        csr_temporal_diff_summary_impl(g, t1_us, t2_us, node_kind_mask, edge_kind_mask, sample_limit)
+    }
+    let .Some(diff) = res_opt else { return STATUS_INVALID_HANDLE }
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_u32_le(diff.added_nodes_count)
+    buf.push_u32_le(diff.removed_nodes_count)
+    buf.push_u32_le(diff.added_edges_count)
+    buf.push_u32_le(diff.removed_edges_count)
+
+    buf.push_u32_le(diff.added_node_samples.len().to_u32())
+    for i in 0u64..diff.added_node_samples.len() {
+        buf.push_u32_le(diff.added_node_samples[i])
+    }
+    buf.push_u32_le(diff.removed_node_samples.len().to_u32())
+    for i in 0u64..diff.removed_node_samples.len() {
+        buf.push_u32_le(diff.removed_node_samples[i])
+    }
+    buf.push_u32_le(diff.added_edge_samples.len().to_u32())
+    for i in 0u64..diff.added_edge_samples.len() {
+        buf.push_u32_le(diff.added_edge_samples[i])
+    }
+    buf.push_u32_le(diff.removed_edge_samples.len().to_u32())
+    for i in 0u64..diff.removed_edge_samples.len() {
+        buf.push_u32_le(diff.removed_edge_samples[i])
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
+// Worst-Case Optimal Join (WCOJ / Leapfrog Triejoin) cyclic & diamond pattern matcher.
+// Output format: var_count: u32, tuple_count: u32, followed by (tuple_count * var_count) u32 vertex indices.
+@export("csr_wcoj_match")
+pub fn csr_wcoj_match(
+    handle: u64,
+    spec_bytes: [u8],
+    mut out: [u8],
+    mut out_len: u32
+) -> i32 {
+    let res_opt = std.hot.try_with_box<SemanticCsr, Result<WcojMatchOut, i32>>(handle) { g =>
+        csr_wcoj_match_impl(g, spec_bytes)
+    }
+    let .Some(match_res) = res_opt else { return STATUS_INVALID_HANDLE }
+    let matched = match move match_res {
+        .Ok(v) => v
+        .Err(code) => { return code }
+    }
+    let buf = std.bytes.Bytes.with_capacity(8u64 + matched.flat_nodes.len() * 4u64)
+    buf.push_u32_le(matched.var_count)
+    buf.push_u32_le(matched.tuple_count)
+    for i in 0u64..matched.flat_nodes.len() {
+        buf.push_u32_le(matched.flat_nodes[i])
     }
     let bytes = std.bytes.Bytes.into_vec(move buf)
     write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
