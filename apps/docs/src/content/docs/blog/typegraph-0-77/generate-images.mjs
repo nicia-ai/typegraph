@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// PATTERN: the wider gate (see .claude/skills/blog-cover/SKILL.md).
+// PATTERN: held across the distance (see .claude/skills/blog-cover/SKILL.md).
 //
-// A crowd of writes waits at one wall. Through the slit goes what one history
-// graph took per second on 0.76, through the opening what it takes on 0.77.
-// Every row of dots is the same rate, so the two gaps are to scale.
+// The same padlock twice. On 0.76 its shackle has to reach across the canvas,
+// one length for every message a history create sent; on 0.77 it sends one, and
+// the lock snaps shut. The two reaches are to scale.
 //
 // Usage:
 //   node generate-images.mjs [--out-dir dir]
@@ -11,10 +11,7 @@
 import process from "node:process";
 
 import {
-  CANVAS_HEIGHT,
-  CANVAS_WIDTH,
   INK,
-  PAPER,
   parseOutDirArgument,
   printDocument,
   renderPrintMark,
@@ -25,54 +22,42 @@ import {
 
 const SLUG = "typegraph-0-77";
 
-/** Node creates per second on one history graph, 32 clients. */
-const CREATES_PER_SECOND = { before: 243, after: 2436 };
-const OPEN_ROWS = Math.round(
-  CREATES_PER_SECOND.after / CREATES_PER_SECOND.before,
-);
+/** Messages between client and server for one node create with history on. */
+const MESSAGES_PER_CREATE = { before: 11, after: 1 };
 
 /**
- * @param {{ top: number; pitch: number; radius: number; wallLeft: number; wallRight: number; slitRow: number; openRow: number }} options
+ * A padlock lying on its side, its body bleeding off the left edge.
+ * @param {{ top: number; height: number; bodyWidth: number; stroke: number; reach: number; fill: string }} options
  * @returns {string}
  */
-function renderGate({
-  top,
-  pitch,
-  radius,
-  wallLeft,
-  wallRight,
-  slitRow,
-  openRow,
-}) {
-  const rows = Math.ceil((CANVAS_HEIGHT - top) / pitch) + 1;
-  // Dots sit on one grid whose first column behind the wall touches it.
-  const waiting = Math.ceil(wallLeft / pitch);
-  const columns = Math.ceil(CANVAS_WIDTH / pitch) + 1;
-  const passes = (/** @type {number} */ row) =>
-    row === slitRow || (row >= openRow && row < openRow + OPEN_ROWS);
-  const rowTop = (/** @type {number} */ row) => top + row * pitch;
+function renderPadlock({ top, height, bodyWidth, stroke, reach, fill }) {
+  const inset = height * 0.1 + stroke / 2;
+  const radius = height / 2 - inset;
+  const upper = top + inset;
+  const bend = bodyWidth + reach;
+  return `<rect x="0" y="${top}" width="${bodyWidth}" height="${height}" fill="${fill}"/>
+  <path d="M${bodyWidth - 1} ${upper}H${bend}a${radius} ${radius} 0 0 1 0 ${radius * 2}H${bodyWidth - 1}" fill="none" stroke="${fill}" stroke-width="${stroke}"/>`;
+}
 
-  const dots = Array.from({ length: rows }, (_, row) => {
-    const y = rowTop(row) + pitch / 2;
-    return Array.from(
-      { length: passes(row) ? columns : waiting },
-      (_, column) => {
-        const x = wallLeft + (column - waiting + 0.5) * pitch;
-        return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${radius}"/>`;
-      },
-    ).join("");
-  }).join("\n  ");
-
-  const wall = Array.from({ length: rows }, (_, row) => row)
-    .filter((row) => !passes(row))
-    .map(
-      (row) =>
-        `<rect x="${wallLeft}" y="${rowTop(row)}" width="${wallRight - wallLeft}" height="${pitch + 1}"/>`,
-    )
-    .join("");
-
-  return `<g fill="${INK}">${dots}</g>
-  <g fill="${SPOT.performance}">${wall}</g>`;
+/**
+ * @param {{ top: number; height: number; gap: number; bodyWidth: number; stroke: number; reachPerMessage: number }} options
+ * @returns {string}
+ */
+function renderPadlocks({ top, height, gap, reachPerMessage, ...lock }) {
+  return `${renderPadlock({
+    ...lock,
+    top,
+    height,
+    reach: MESSAGES_PER_CREATE.before * reachPerMessage,
+    fill: INK,
+  })}
+  ${renderPadlock({
+    ...lock,
+    top: top + height + gap,
+    height,
+    reach: MESSAGES_PER_CREATE.after * reachPerMessage,
+    fill: SPOT.correctness,
+  })}`;
 }
 
 /**
@@ -80,15 +65,14 @@ function renderGate({
  */
 function generateCoverSvg() {
   return printDocument({
-    ground: PAPER,
-    body: renderGate({
-      top: 0,
-      pitch: 42,
-      radius: 14,
-      wallLeft: 462,
-      wallRight: 798,
-      slitRow: 1,
-      openRow: 4,
+    ground: SPOT.performance,
+    body: renderPadlocks({
+      top: 30,
+      height: 270,
+      gap: 30,
+      bodyWidth: 270,
+      stroke: 58,
+      reachPerMessage: 72,
     }),
   });
 }
@@ -98,17 +82,16 @@ function generateCoverSvg() {
  */
 function generateSocialSvg() {
   return printDocument({
-    ground: PAPER,
-    body: `${renderPrintTitle({ lines: ["TypeGraph 0.77: History", "Without the Queue"], x: 56, y: 118, size: 92 })}
-  ${renderPrintMark({ x: 1010, y: 160 })}
-  ${renderGate({
-    top: 246,
-    pitch: 27.5,
-    radius: 9,
-    wallLeft: 440,
-    wallRight: 720,
-    slitRow: 1,
-    openRow: 3,
+    ground: SPOT.performance,
+    body: `${renderPrintTitle({ lines: ["TypeGraph 0.77: The Lock No", "Longer Waits for the Network"], x: 56, y: 112, size: 82 })}
+  ${renderPrintMark({ x: 1010, y: 560 })}
+  ${renderPadlocks({
+    top: 236,
+    height: 180,
+    gap: 24,
+    bodyWidth: 190,
+    stroke: 40,
+    reachPerMessage: 80,
   })}`,
   });
 }
