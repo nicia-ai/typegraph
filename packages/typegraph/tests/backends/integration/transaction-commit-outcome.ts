@@ -314,6 +314,8 @@ type Outcome =
       engineCode: string | undefined;
       /** `details.reason` of an unknown outcome. */
       reason?: unknown;
+      /** `details.conflict` of an unknown outcome. */
+      conflict?: boolean;
     }>;
 
 async function outcomeOf(promise: Promise<unknown>): Promise<Outcome> {
@@ -325,7 +327,7 @@ async function outcomeOf(promise: Promise<unknown>): Promise<Outcome> {
       errorName: error instanceof Error ? error.name : undefined,
       engineCode: engineCodeOf(error),
       ...(error instanceof TransactionOutcomeUnknownError ?
-        { reason: error.details.reason }
+        { reason: error.details.reason, conflict: error.details.conflict }
       : {}),
     };
   }
@@ -348,6 +350,9 @@ function outcomeUnknown(
     errorName: TransactionOutcomeUnknownError.name,
     engineCode,
     reason,
+    // Only an attempt that failed by itself can be reported as a conflict: one
+    // the callback ended through the handle may have saved its writes.
+    conflict: reason === "native-handle-released" && engineCode === "40001",
   };
 }
 

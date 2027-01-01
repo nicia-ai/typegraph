@@ -517,6 +517,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
           if (!(outcome instanceof TransactionOutcomeUnknownError))
             throw outcome;
           expect(outcome.details.reason).toBe("native-handle-released");
+          expect(outcome.details.conflict).toBe(true);
           expectStaleSnapshotConflict(outcome.cause);
           expect(await writerStore.edges.dependsOn.find({})).toHaveLength(1);
           expect(await cycleViolations(writerStore)).toEqual([]);

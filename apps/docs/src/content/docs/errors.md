@@ -2844,10 +2844,12 @@ outside the transaction. The error is never retried under
 serialization failure or deadlock is its `cause`, because re-running the
 callback could repeat writes that were already committed. A transaction that
 reads `tx.sql` and then hits a conflict therefore rejects on its first attempt
-with this error, `details.reason` `"native-handle-released"` and the conflict
-(SQLSTATE `40001` or `40P01`) as its `cause`. If your callback never sends
-transaction control through `tx.sql`, nothing was saved and you can re-run it
-yourself; see
+with this error, `details.reason` `"native-handle-released"`,
+`details.conflict` `true`, and the conflict (SQLSTATE `40001` or `40P01`, or
+TypeGraph's own `TransactionConflictError`) as its `cause`. A handler that
+checks only `instanceof TransactionConflictError` does not see it. If your
+callback never sends transaction control through `tx.sql`, nothing was saved and
+you can re-run it yourself; see
 [Retrying by hand after reading `tx.sql`](/schemas-stores#retrying-by-hand-after-reading-txsql).
 Otherwise, check what was saved before running the work again.
 

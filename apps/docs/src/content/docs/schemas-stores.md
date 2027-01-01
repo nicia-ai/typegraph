@@ -3055,19 +3055,24 @@ the conflict as its `cause`: the very error the callback threw, or, when the
 callback caught it, the first error the database reported. A transaction whose
 `tx.sql` was never read keeps retrying as before.
 
-If your callback never ends the transaction through `tx.sql`, a conflict means
-nothing was saved, and you can retry it yourself:
+`details.conflict` is `true` when the attempt failed on a conflict. If your
+callback never ends the transaction through `tx.sql`, a conflict means nothing
+was saved, and you can retry it yourself. The same applies to
+`transactionWithNative()`. Code that catches only `TransactionConflictError`
+misses these conflicts, because that error is now the `cause`; check both:
 
 ```typescript
-import { TransactionOutcomeUnknownError } from "@nicia-ai/typegraph";
+import {
+  TransactionConflictError,
+  TransactionOutcomeUnknownError,
+} from "@nicia-ai/typegraph";
 
-/** The SQLSTATE of the first database error in `error`'s cause chain. */
-function sqlStateOf(error: unknown): string | undefined {
-  for (let link: unknown = error; link instanceof Error; link = link.cause) {
-    const code: unknown = Reflect.get(link, "code");
-    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
-  }
-  return undefined;
+/** Whether the transaction failed on a conflict, and so has to run again. */
+function isConflict(error: unknown): boolean {
+  return (
+    error instanceof TransactionConflictError ||
+    (error instanceof TransactionOutcomeUnknownError && error.details.conflict)
+  );
 }
 
 async function transferWithRawSql(attempts: number): Promise<void> {
@@ -3080,12 +3085,7 @@ async function transferWithRawSql(attempts: number): Promise<void> {
       return;
     } catch (error) {
       // Safe only because this callback never sends COMMIT, ROLLBACK or BEGIN through tx.sql.
-      // 40001: serialization failure. 40P01: deadlock.
-      const conflict =
-        error instanceof TransactionOutcomeUnknownError &&
-        error.details.reason === "native-handle-released" &&
-        ["40001", "40P01"].includes(sqlStateOf(error.cause) ?? "");
-      if (!conflict || attempt === attempts) throw error;
+      if (!isConflict(error) || attempt === attempts) throw error;
     }
   }
 }

@@ -750,11 +750,16 @@ function rollbackFromCommitReply(
 
 /**
  * The outcome of an attempt that failed after a raw-SQL port was handed out:
- * unknown, and never retried. `cause` is the failure.
+ * unknown, and never retried. `cause` is the failure; `conflict` tells a
+ * caller who knows that the callback sent no transaction control that the
+ * attempt is one to run again.
  */
-function releasedAttemptFailed(cause: unknown): TransactionOutcomeUnknownError {
+function releasedAttemptFailed(
+  cause: unknown,
+  conflict: boolean,
+): TransactionOutcomeUnknownError {
   return new TransactionOutcomeUnknownError(
-    { reason: "native-handle-released" },
+    { reason: "native-handle-released", conflict },
     { cause },
   );
 }
@@ -764,7 +769,7 @@ function transactionEnded(
   evidence: AttemptEvidence,
 ): TransactionOutcomeUnknownError {
   return new TransactionOutcomeUnknownError(
-    { reason: "transaction-ended" },
+    { reason: "transaction-ended", conflict: false },
     { cause: evidence.firstEngineError },
   );
 }
@@ -978,7 +983,10 @@ async function createTransactionEvidence(
       if (!evidence.released && isPostgresFailedTransactionError(error)) {
         throw rolledBack(evidence, "refused-statement");
       }
-      throw releasedAttemptFailed(evidence.firstEngineError ?? error);
+      throw releasedAttemptFailed(
+        evidence.firstEngineError ?? error,
+        evidence.conflict,
+      );
     }
     if (markerValue === undefined || rows[0]?.marker !== markerValue) {
       throw transactionEnded(evidence);
@@ -1080,11 +1088,15 @@ function attemptFailure(
     isPostgresFailedTransactionError(error) ||
     isOwnEngineAbortRefusal(evidence, error);
   if (evidence.released) {
+    const conflict = isConflict(error);
     if (refusedAsAborted) {
-      return releasedAttemptFailed(evidence.firstEngineError ?? error);
+      return releasedAttemptFailed(
+        evidence.firstEngineError ?? error,
+        evidence.conflict || conflict,
+      );
     }
-    return substitutedByDriver || reportedByDriver || isConflict(error) ?
-        releasedAttemptFailed(error)
+    return substitutedByDriver || reportedByDriver || conflict ?
+        releasedAttemptFailed(error, evidence.conflict || conflict)
       : error;
   }
   if (substitutedByDriver) return rolledBack(evidence, "driver");
@@ -1134,7 +1146,7 @@ function assertCommitReplied(
   const rollback = rollbackFromCommitReply(evidence);
   if (rollback !== undefined) throw rollback;
   throw new TransactionOutcomeUnknownError(
-    { reason: "commit-reply-unread" },
+    { reason: "commit-reply-unread", conflict: false },
     { cause: evidence.firstEngineError },
   );
 }

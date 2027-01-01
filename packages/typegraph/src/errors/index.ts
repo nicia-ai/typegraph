@@ -2049,6 +2049,17 @@ export type TransactionOutcomeUnknownErrorDetails = Readonly<{
    */
   reason:
     "transaction-ended" | "native-handle-released" | "commit-reply-unread";
+  /**
+   * Whether the attempt failed on a conflict: a serialization failure, a
+   * deadlock, or a `TransactionConflictError` (which is then the `cause`, no
+   * longer the error the transaction rejects with). Re-run the whole
+   * transaction when this is `true` and its callback sends no `COMMIT`,
+   * `ROLLBACK` or `BEGIN` through the native handle: nothing was saved.
+   * TypeGraph cannot check that second condition, so it never re-runs such a
+   * transaction itself. Always `false` unless `reason` is
+   * `"native-handle-released"`.
+   */
+  conflict: boolean;
 }>;
 
 /** The message of each {@link TransactionOutcomeUnknownErrorDetails.reason}. */
@@ -2083,7 +2094,8 @@ const TRANSACTION_OUTCOME_UNKNOWN_MESSAGES: Readonly<
  * This error is never retried automatically, `retry: { attempts }`
  * included, even when its `cause` is a serialization failure or a deadlock:
  * re-running the callback could repeat writes that were already committed.
- * A caller that knows its callback is safe to re-run retries it itself.
+ * A caller that knows its callback sends no transaction control re-runs it
+ * itself when `details.conflict` is `true`.
  * `details.reason` says what TypeGraph found; `cause` is the failure when
  * the attempt failed, or the first engine error it observed.
  */
@@ -2101,7 +2113,7 @@ export class TransactionOutcomeUnknownError extends TypeGraphError {
         details,
         category: "system",
         suggestion:
-          "Do not send COMMIT, ROLLBACK or BEGIN through tx.sql or any other raw-SQL port inside a TypeGraph transaction: it is unsupported; use savepoints for a partial rollback. A transaction that read tx.sql is never retried automatically: check what it wrote, or catch this error and re-run the transaction yourself when you know the callback is safe to repeat (the original failure is the cause).",
+          "Do not send COMMIT, ROLLBACK or BEGIN through tx.sql or any other raw-SQL port inside a TypeGraph transaction: it is unsupported; use savepoints for a partial rollback. A transaction that read tx.sql is never retried automatically: check what it wrote, or, when details.conflict is true and the callback sends no transaction control, re-run the transaction yourself (the original failure is the cause).",
         cause: options?.cause,
       },
     );

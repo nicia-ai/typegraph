@@ -285,7 +285,7 @@ describe("runRetriedUnit", () => {
     // TransactionOutcomeUnknownError wrapping a marked conflict is NEVER retried.
     let unknownOutcomeAttempts = 0;
     const unknownOutcome = new TransactionOutcomeUnknownError(
-      { reason: "transaction-ended" },
+      { reason: "transaction-ended", conflict: false },
       {
         cause: markRetryableConflictError(
           new TransactionConflictError({
