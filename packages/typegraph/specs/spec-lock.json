@@ -43,9 +43,9 @@
       "files": {
         "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
         "src/backend/drizzle/contribution-materializations.ts": "b992e6c78e1378ec46822f0f8912825dabe61c33a273210bb05e8f8d7b6769b1",
-        "src/backend/drizzle/operation-backend-core.ts": "8e9eaba36ead0093dedd74f14f3a26d075892287c60c9374aceeb1f2cad5a3c8",
-        "src/backend/drizzle/operations/atomic-node-claims.ts": "f1fd9c4030bf11bf75d60fe6c44f7d5a255b8ae431889e008be9fd1c3ffe19a0",
-        "src/backend/drizzle/operations/edges.ts": "16b24041e1b1a45b44ce7182abaa32b36efccbbdac0c4c9d288f99e93321a9e8",
+        "src/backend/drizzle/operation-backend-core.ts": "2d8533222b062e823c78c770f4709f166c050b13e10e72a9febd3549ad98b63b",
+        "src/backend/drizzle/operations/atomic-node-claims.ts": "60b9617e63d08e8c60534972cf73c117b0f40a24f885d538a130f4f921d5a751",
+        "src/backend/drizzle/operations/edges.ts": "3d9c0ea319cb91c2b33b6e27042eacae71af1faa5a3ca60994f71ad7a9cddb1b",
         "src/backend/drizzle/operations/node-projections.ts": "1fa31701778e1d4bb4c24b0b41c80f00a22e33fc4f827fe732ca6fc41faac429",
         "src/backend/drizzle/operations/precompiled-edge-write.ts": "be569ce46d1aba1eb75d5dea6cd1c56ed6f2e282ed68b3b83231c4230a6ddfda",
         "src/backend/drizzle/operations/precompiled-read.ts": "786867b10f1b1ba2b2d9c4932ff847cfa75e04ccbbf3aeb75c77acbb04c6bdcc",
@@ -71,7 +71,7 @@
     "NodeDelete": {
       "files": {
         "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
-        "src/backend/drizzle/operations/node-delete-program.ts": "542b38730da6397f50ab25f7b24d432e171fcb72d0126b2b153ab87a77918c89"
+        "src/backend/drizzle/operations/node-delete-program.ts": "cf2db4f615da912aea02319bfbea4928d84441c317d1df1d9f5ba7a21cb5b0e9"
       }
     },
     "RecordedAutocommit": {

@@ -96,6 +96,7 @@ import { type GraphWriteLock } from "../recorded-capture/clock";
 import { type NodeDeletePlan } from "../types";
 import { resolveUpdateImage } from "../update-image";
 import { hardDeleteEdgeRows, softDeleteEdgeRows } from "./edge-write-pipeline";
+import { refusePartialNodeUpdateBatch } from "./node-row-locks";
 import {
   assertRowVersionHonored,
   nodeRowPrecondition,
@@ -887,12 +888,8 @@ export async function applyResolvedNodeUpdateBatch(
     return;
   const rows = await updateResolvedNodesBatch({ entries: args.entries });
   if (rows.length === 0) return;
-  if (rows.length !== args.entries.length) {
-    throw new ConfigurationError(
-      "Resolved node update batch returned a partial result",
-      { operation: "updateResolvedNodesBatch" },
-    );
-  }
+  if (rows.length !== args.entries.length)
+    refusePartialNodeUpdateBatch(backend);
   const entriesById = new Map(
     args.entries.map((entry) => [entry.id, entry] as const),
   );

@@ -281,6 +281,8 @@ type BackendCapabilities = Readonly<{
     recordedAnchorLookup?: boolean;
     recordedAnchorPruning?: boolean;
     recordedCommit?: RecordedCommitExecution;
+    writesInWith?: boolean;
+    rowsFromJson?: boolean;
     durableStoreOperations?: boolean;
     execution: Readonly<{
         interactiveTransactions: boolean;

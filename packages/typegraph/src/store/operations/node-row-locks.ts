@@ -26,6 +26,7 @@ import {
   type NodeRow,
   type NodeRowLock,
 } from "../../backend/types";
+import { ConfigurationError } from "../../errors";
 import { compareCodePoints } from "../../utils/compare";
 import { resolveNativeTransactionState } from "../native-transaction-state";
 import { getNodeRowsByIds } from "../node-fetch";
@@ -116,6 +117,29 @@ export async function lockNodeRows(
   return [...rows, ...(await backend.lockNodes(graphId, kind, retry, lock))];
 }
 
+/**
+ * Refuses a batch update that wrote only some of its rows.
+ *
+ * With row locks the statement holds every row before it counts them, so this
+ * cannot happen and is reported as the broken contract it is. Where fence rows
+ * stand in for them, an update that takes no fence row (the one-statement root
+ * program) can commit while the batch waits, and its row then drops out of the
+ * batch alone. The transaction is discarded and runs again.
+ */
+export function refusePartialNodeUpdateBatch(target: WriteFenceTarget): never {
+  if (rowLockPlanFor(target).kind === "fence-row") {
+    refuseUntilReplayed(
+      target,
+      "resolved node batch update",
+      "Another writer committed one of the batch's nodes while it was being written. Retry from a fresh transaction.",
+    );
+  }
+  throw new ConfigurationError(
+    "Resolved node update batch returned a partial result",
+    { operation: "updateResolvedNodesBatch" },
+  );
+}
+
 /** Never wait for a row that sorts behind a lock this transaction holds. */
 async function forwardRowLockMisses(
   backend: NodeRowLockMembers,
@@ -139,10 +163,23 @@ async function forwardRowLockMisses(
       })
     : await getNodeRowsByIds(backend, batchPointRead, graphId, kind, lower);
   if (visible.size === 0) return higher;
-  const error = transactionReplayRequired(
+  return refuseUntilReplayed(
+    backend,
     "ordered node-row planning read",
     `A ${kind} row reappeared below held row "${highestHeld}". Retry from a fresh transaction to lock it in the correct order.`,
   );
+}
+
+/**
+ * Settles `backend`'s transaction as one that has to run again from the start,
+ * and throws the error its retry owner replays on.
+ */
+function refuseUntilReplayed(
+  backend: object,
+  operation: string,
+  message: string,
+): never {
+  const error = transactionReplayRequired(operation, message);
   settleMember(
     resolveNativeTransactionState(backend),
     "node-row-lock",

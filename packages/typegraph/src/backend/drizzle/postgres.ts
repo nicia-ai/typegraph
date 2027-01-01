@@ -179,6 +179,7 @@ import {
   runRetriedUnit,
 } from "../capabilities/retried-unit";
 import { markSchemaFencedInsertEligibleUnderFence } from "../capabilities/schema-fenced-insert";
+import { resolveStatementForms } from "../capabilities/statement-forms";
 import {
   fenceRowKey,
   isFirstPartyFactory,
@@ -403,7 +404,10 @@ import {
   runMarkedPostgresTransaction,
   toDrizzleSql,
 } from "./execution";
-import { postgresInstantiateGraphTemplateStatement } from "./graph-template-sql";
+import {
+  postgresInstantiateGraphTemplateStatement,
+  postgresInstantiateGraphTemplateStatements,
+} from "./graph-template-sql";
 import {
   buildMaterializationInsertValues,
   buildMaterializationOnConflictSet,
@@ -1926,6 +1930,10 @@ function buildPostgresEngineProfileInternal(
     fulltextStrategy,
     vectorStrategy,
     compileStatement,
+    resolveStatementForms({
+      dialect: "postgres",
+      capabilities: declaredCapabilities,
+    }),
   );
 
   // Whether `tableName` currently exists, via the same catalog probe `clear()`
@@ -2220,6 +2228,33 @@ function buildPostgresEngineProfileInternal(
   };
 
   /**
+   * The builders for the statement forms `capabilities` leaves this backend. A
+   * derived profile may declare other forms than this builder was given; its
+   * finalized declaration is the one that counts.
+   */
+  function operationStrategyFor(
+    capabilities: BackendCapabilities,
+  ): typeof operationStrategy {
+    const declared = resolveStatementForms({
+      dialect: "postgres",
+      capabilities: declaredCapabilities,
+    });
+    const forms = resolveStatementForms({ dialect: "postgres", capabilities });
+    return (
+        forms.writesInWith === declared.writesInWith &&
+          forms.rowsFromJson === declared.rowsFromJson
+      ) ?
+        operationStrategy
+      : createPostgresOperationStrategy(
+          tables,
+          fulltextStrategy,
+          vectorStrategy,
+          compileStatement,
+          forms,
+        );
+  }
+
+  /**
    * Builds this profile's top-level `InternalOperationBackend`, deferred
    * until `createSqlBackend` has resolved the assembled pipeline's
    * capabilities, fence target, and contribution materializer (`ctx` — its
@@ -2231,6 +2266,7 @@ function buildPostgresEngineProfileInternal(
   function buildOperations(
     ctx: EngineOperationsContext,
   ): InternalOperationBackend {
+    const operationStrategy = operationStrategyFor(ctx.capabilities);
     return createPostgresOperationBackend({
       db,
       executionAdapter,
@@ -2389,7 +2425,8 @@ function buildPostgresEngineProfileInternal(
       ),
     },
     async instantiateStatement(params, execute, fencePlan, fenceTarget) {
-      if (fencePlan.kind !== "row") {
+      const { writesInWith } = resolveStatementForms(fenceTarget);
+      if (fencePlan.kind !== "row" && writesInWith) {
         return execute<Record<string, unknown>>(
           asCompiledRowsSql(
             postgresInstantiateGraphTemplateStatement(params, fencePlan),
@@ -2401,10 +2438,15 @@ function buildPostgresEngineProfileInternal(
       // comes from taking the SAME fence row `acquireSchemaWriteFence`'s row
       // arm takes, as a preceding statement in an explicit transaction, so
       // the acquisition and the CTE commit or roll back together the way the
-      // single fused statement always has under `mechanism: "lock"`.
+      // single fused statement always has under `mechanism: "lock"`. An engine
+      // without writes inside a `WITH` needs the transaction for the marker
+      // copy, which is then a statement of its own.
       if (!declaredCapabilities.execution.interactiveTransactions) {
         throw new ConfigurationError(
-          "Graph-template instantiation under a row-mechanism write fence " +
+          "Graph-template instantiation " +
+            (fencePlan.kind === "row" ?
+              "under a row-mechanism write fence "
+            : "without writes inside WITH (capabilities.writesInWith: false) ") +
             "requires atomic transactions, but this Postgres backend does " +
             "not provide them. The drizzle-orm/neon-http driver communicates " +
             "over HTTP and cannot hold a session across statements; use " +
@@ -2423,17 +2465,30 @@ function buildPostgresEngineProfileInternal(
       const attempt = (): Promise<readonly Record<string, unknown>[]> =>
         openPostgresEngineTransaction(db, async (tx) => {
           const txAdapter = createTransactionHandleAdapter(tx, adapterOptions);
-          await txAdapter.execute(
-            fencePlan.sql.acquireKeyed(
-              SCHEMA_COMMIT_FENCE_NAMESPACE,
-              params.graphId,
-            ),
+          if (fencePlan.kind === "row") {
+            await txAdapter.execute(
+              fencePlan.sql.acquireKeyed(
+                SCHEMA_COMMIT_FENCE_NAMESPACE,
+                params.graphId,
+              ),
+            );
+          }
+          if (writesInWith) {
+            return txAdapter.execute<Record<string, unknown>>(
+              asCompiledRowsSql(
+                postgresInstantiateGraphTemplateStatement(params, fencePlan),
+              ),
+            );
+          }
+          const { insertSchema, copyMarkers } =
+            postgresInstantiateGraphTemplateStatements(params, fencePlan);
+          const rows = await txAdapter.execute<Record<string, unknown>>(
+            asCompiledRowsSql(insertSchema),
           );
-          return txAdapter.execute<Record<string, unknown>>(
-            asCompiledRowsSql(
-              postgresInstantiateGraphTemplateStatement(params, fencePlan),
-            ),
-          );
+          if (rows.length > 0) {
+            await txAdapter.execute(asCompiledRowsSql(copyMarkers));
+          }
+          return rows;
         });
       // Under `conflict: "commit-time"` (the `"optimistic-retry"` tier) two
       // concurrent instantiations can both acquire the fence row and only one
@@ -2482,8 +2537,8 @@ function buildPostgresEngineProfileInternal(
         };
       },
     },
-    // PostgreSQL's own statement already copies the template's
-    // contribution markers inside its CTE (see `graph-template-sql.ts`),
+    // `instantiateStatement` above copies the template's contribution markers
+    // itself, in its statement or its transaction (`graph-template-sql.ts`),
     // so this profile supplies no `copyContributionMarkers` dep.
   };
 
@@ -2683,6 +2738,7 @@ function buildPostgresEngineProfileInternal(
     // capabilities/fence-gated call below reads exactly as it did when this
     // dialect built its own (stale-prone) copies.
     const { capabilities, fencePlan, fenceTarget, isFirstParty } = ctx;
+    const operationStrategy = operationStrategyFor(capabilities);
 
     /**
      * The connection a transaction this backend opens runs on, when that
@@ -5456,6 +5512,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
    * same answer both times.
    */
   const schemaFenceFusionPlan = resolveWriteFencePlan(fenceTarget);
+  const { writesInWith } = resolveStatementForms(fenceTarget);
   const schemaFenceInsertLockClause: SQL =
     schemaFenceFusionPlan.kind === "lock" ? sql.raw("FOR SHARE") : sql.raw("");
 
@@ -5497,7 +5554,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
           fusion: {
             atomicProgramsAtTransactionScope: true,
             nodeProjectionInsertFusion: true,
-            dynamicEdgeConvergence: true,
+            ...(writesInWith ? { dynamicEdgeConvergence: true } : {}),
             ...((
               schemaFenceFusionPlan.kind === "lock" &&
               fenceTarget.fenceSql !== undefined
@@ -5787,7 +5844,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
             }
             return executionAdapter.execute<T>(query);
           },
-          ...(transactionScoped ?
+          ...(transactionScoped && writesInWith ?
             {
               async upsertHeterogeneousNodes(
                 params: HeterogeneousNodeUpsertParams,
@@ -5816,7 +5873,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
                     WHERE graph_id = ${params.schemaFence.graphId}
                       AND version = ${params.schemaFence.expectedVersion}
                       AND is_active = TRUE
-                    FOR SHARE
+                    ${schemaFenceInsertLockClause}
                   ), "input_rows" (graph_id, kind, id, create_props, update_props, ord) AS (
                     VALUES ${inputRows}
                   ), "upserted" AS (
