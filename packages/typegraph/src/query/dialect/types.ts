@@ -971,6 +971,14 @@ type BuiltinDialectMembers = Readonly<{
   ) => SqlFragment;
 
   /**
+   * A query of two text columns, one row per pair, over a JSON array of
+   * `[text, text]` pairs bound as one parameter: the same rows as a `VALUES`
+   * list of the pairs, whatever their number. The caller packs only text JSON
+   * carries unchanged, and bounds the size of `packedPairs`.
+   */
+  textPairRows: (this: void, packedPairs: string) => SqlFragment;
+
+  /**
    * Extracts the same value as {@link DialectAdapter.jsonExtractDate}, in a
    * form the engine accepts in an index. The declared index and every query
    * that should use it must both be built from this one expression.
