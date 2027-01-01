@@ -265,6 +265,7 @@ const SAME_OPTION = {
   identitySameIdAcrossKinds: Object.is,
   identityRegisteredKinds: Object.is,
   recursiveTraversal: sameJson,
+  indexedDatePointers: Object.is,
 } as const satisfies Record<keyof CompileQueryOptions, OptionComparator>;
 
 const OPTION_COMPARATORS = Object.entries(SAME_OPTION) as readonly (readonly [

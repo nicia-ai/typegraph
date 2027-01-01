@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { createStore, defineEdge, defineGraph, defineNode } from "../../../src";
 import { deriveBackend } from "../../../src/backend/derive-backend";
+import { type AdapterBackend } from "../../../src/backend/types";
 import { UnsupportedBackendCapabilityError } from "../../../src/errors";
 import { defineGraphExtension } from "../../../src/graph-extension";
 import { defineEdgeIndex, defineNodeIndex } from "../../../src/indexes";
@@ -12,20 +13,16 @@ import { createAdapterStoreWithSchema } from "../../../src/store/store";
 import { type StoreRef } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
 import { prefixedTableNames } from "../../helpers/traced-connection";
-import {
-  type IntegrationLaneDriver,
-  type IntegrationTestContext,
-} from "./test-context";
+import { type IntegrationTestContext } from "./test-context";
 
 /**
  * Cross-backend coverage for the `dateIndexExpressions` capability (#927).
  *
- * A declared index whose key, covering column or partial-index predicate
- * reads a date-typed property compiles to a text-to-timestamptz cast on
- * PostgreSQL, which the engine refuses in an index (42P17: not immutable).
- * Every PostgreSQL lane declares the gap and `materializeIndexes()` refuses
- * the declaration with a typed error before any DDL; every SQLite lane builds
- * the same declaration.
+ * Every bundled backend builds a declared index whose key, covering column or
+ * partial-index predicate reads a date-typed property. A custom backend may
+ * still declare that its engine cannot, and `materializeIndexes()` then
+ * refuses the declaration with a typed error before any DDL. What queries
+ * return through such an index is covered by `date-index-queries.ts`.
  */
 
 const Event = defineNode("Event", {
@@ -43,14 +40,6 @@ const Tag = defineNode("Tag", { schema: z.object({ name: z.string() }) });
 const scheduled = defineEdge("scheduled", {
   schema: z.object({ at: z.date(), n: z.number() }),
 });
-
-const DATE_INDEX_LANES: Readonly<Record<IntegrationLaneDriver, boolean>> = {
-  "better-sqlite3": true,
-  libsql: true,
-  pglite: false,
-  "node-postgres": false,
-  "postgres-js": false,
-};
 
 let sequence = 0;
 
@@ -229,7 +218,7 @@ type MaterializeOutcome =
 
 /**
  * Settles a `materializeIndexes()` call into one comparable value, so each
- * test asserts a single lane-derived expectation instead of branching.
+ * test asserts a single expectation.
  */
 async function materializeOutcome(
   call: () => Promise<Readonly<{ results: readonly unknown[] }>>,
@@ -259,7 +248,7 @@ function dateIndexRefusal(
   return {
     refused: {
       type: "UnsupportedBackendCapabilityError",
-      message: `store.materializeIndexes() requires backend capability 'dateIndexExpressions'. Index "${name}" on ${testCase.entity} kind "${testCase.kind}" reads date-typed field "${testCase.field}" in its ${testCase.positionLabel}; this backend cannot build an index over a date property (on PostgreSQL, the text-to-timestamptz cast it needs is not immutable).`,
+      message: `store.materializeIndexes() requires backend capability 'dateIndexExpressions'. Index "${name}" on ${testCase.entity} kind "${testCase.kind}" reads date-typed field "${testCase.field}" in its ${testCase.positionLabel}; this backend declares that it cannot build an index over a date property.`,
       details: {
         operation: "store.materializeIndexes()",
         capability: "dateIndexExpressions",
@@ -273,95 +262,87 @@ function dateIndexRefusal(
   };
 }
 
+const AT_KEY = {
+  entity: "node",
+  kind: "Event",
+  field: "/at",
+  position: "key",
+  positionLabel: "key",
+} as const;
+
+/** `backend` as a custom backend whose engine cannot index a date. */
+function withoutDateIndexes(
+  backend: AdapterBackend<unknown>,
+): AdapterBackend<unknown> {
+  return deriveBackend(backend, {
+    capabilities: { ...backend.capabilities, dateIndexExpressions: false },
+  });
+}
+
 export function registerDateIndexExpressionIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("date-typed index expressions (#927)", () => {
-    it("declares the gap on exactly the PostgreSQL lanes", () => {
-      expect(context.getBackend().capabilities.dateIndexExpressions).toBe(
-        DATE_INDEX_LANES[context.driver],
-      );
+    it("every bundled backend declares that it builds them", () => {
+      expect(context.getBackend().capabilities.dateIndexExpressions).toBe(true);
     });
 
     for (const testCase of DATE_INDEX_CASES) {
-      it(`refuses or builds a date-typed index on ${testCase.label}`, async () => {
+      it(`builds a date-typed index on ${testCase.label}`, async () => {
         const name = `idx_date_${uniqueSuffix()}`;
         const store = await context.createStore(
           buildGraph([testCase.build(name)]),
         );
-        const builds = DATE_INDEX_LANES[context.driver];
 
-        const outcome = await materializeOutcome(() =>
-          store.materializeIndexes(),
+        const { results } = await store.materializeIndexes();
+
+        expect(results).toEqual([
+          {
+            indexName: name,
+            entity: testCase.entity,
+            kind: testCase.kind,
+            status: "created",
+          },
+        ]);
+      });
+
+      it(`refuses ${testCase.label} on a backend that declares it cannot`, async () => {
+        const name = `idx_date_${uniqueSuffix()}`;
+        const [store] = await createAdapterStoreWithSchema(
+          buildGraph([testCase.build(name)]),
+          withoutDateIndexes(context.getBackend()),
         );
 
-        expect(outcome).toEqual(
-          builds ?
-            {
-              results: [
-                {
-                  indexName: name,
-                  entity: testCase.entity,
-                  kind: testCase.kind,
-                  status: "created",
-                },
-              ],
-            }
-          : dateIndexRefusal(name, testCase),
-        );
+        expect(
+          await materializeOutcome(() => store.materializeIndexes()),
+        ).toEqual(dateIndexRefusal(name, testCase));
       });
     }
 
     it("refuses before building any sibling index of the same call", async () => {
       const dateIndexName = `idx_date_${uniqueSuffix()}`;
       const tagIndexName = `idx_tag_${uniqueSuffix()}`;
-      const store = await context.createStore(
+      const [store] = await createAdapterStoreWithSchema(
         buildGraph([
           defineNodeIndex(Tag, { name: tagIndexName, fields: ["name"] }),
           defineNodeIndex(Event, { name: dateIndexName, fields: ["at"] }),
         ]),
+        withoutDateIndexes(context.getBackend()),
       );
-      const builds = DATE_INDEX_LANES[context.driver];
 
       const outcome = await materializeOutcome(() =>
         store.materializeIndexes(),
       );
-      // A refused call built nothing, so the sibling is still to be created;
-      // a call that built both leaves it already materialized.
+      // The refused call built nothing, so the sibling is still to be created.
       const tagOnly = await store.materializeIndexes({ kinds: ["Tag"] });
 
-      expect(outcome).toEqual(
-        builds ?
-          {
-            results: [
-              {
-                indexName: tagIndexName,
-                entity: "node",
-                kind: "Tag",
-                status: "created",
-              },
-              {
-                indexName: dateIndexName,
-                entity: "node",
-                kind: "Event",
-                status: "created",
-              },
-            ],
-          }
-        : dateIndexRefusal(dateIndexName, {
-            entity: "node",
-            kind: "Event",
-            field: "/at",
-            position: "key",
-            positionLabel: "key",
-          }),
-      );
+      expect(outcome).toEqual(dateIndexRefusal(dateIndexName, AT_KEY));
       expect(tagOnly.results).toEqual([
         {
           indexName: tagIndexName,
           entity: "node",
           kind: "Tag",
-          status: builds ? "alreadyMaterialized" : "created",
+          status: "created",
         },
       ]);
     });
@@ -382,7 +363,7 @@ export function registerDateIndexExpressionIntegrationTests(
               fields: ["at"],
             }),
           ]),
-          requireDefined(connection.backends[0]),
+          withoutDateIndexes(requireDefined(connection.backends[0])),
         );
         connection.reset();
 
@@ -390,7 +371,6 @@ export function registerDateIndexExpressionIntegrationTests(
           store.materializeIndexes(),
         );
         const statements = connection.statements().map(({ text }) => text);
-        const builds = DATE_INDEX_LANES[context.driver];
 
         expect({
           refused: "refused" in outcome,
@@ -398,7 +378,7 @@ export function registerDateIndexExpressionIntegrationTests(
           statusTable: statements.some((text) =>
             text.includes("index_materializations"),
           ),
-        }).toEqual({ refused: !builds, ddl: builds, statusTable: builds });
+        }).toEqual({ refused: true, ddl: false, statusTable: false });
       } finally {
         await connection.close();
       }
@@ -409,10 +389,12 @@ export function registerDateIndexExpressionIntegrationTests(
       const graph = buildGraph([
         defineNodeIndex(Event, { name, fields: ["at"] }),
       ]);
-      const store = await context.createStore(graph);
       const backend = context.getBackend();
+      const [store] = await createAdapterStoreWithSchema(
+        graph,
+        withoutDateIndexes(backend),
+      );
       const before = await getCommittedSchemaVersion(backend, graph.id);
-      const builds = DATE_INDEX_LANES[context.driver];
 
       const outcome = await materializeOutcome(async () => {
         const evolved = await store.evolve(
@@ -426,26 +408,8 @@ export function registerDateIndexExpressionIntegrationTests(
       const after = await getCommittedSchemaVersion(backend, graph.id);
 
       expect({ outcome, after }).toEqual({
-        outcome:
-          builds ?
-            {
-              results: [
-                {
-                  indexName: name,
-                  entity: "node",
-                  kind: "Event",
-                  status: "alreadyMaterialized",
-                },
-              ],
-            }
-          : dateIndexRefusal(name, {
-              entity: "node",
-              kind: "Event",
-              field: "/at",
-              position: "key",
-              positionLabel: "key",
-            }),
-        after: builds ? (before ?? 0) + 1 : before,
+        outcome: dateIndexRefusal(name, AT_KEY),
+        after: before,
       });
     });
 
@@ -515,7 +479,7 @@ export function registerDateIndexExpressionIntegrationTests(
       const result = await store.materializeIndexes();
       expect(result.results).toHaveLength(1);
       expect(result.results[0]?.status).toBe(
-        DATE_INDEX_LANES[context.driver] ? "skipped" : "created",
+        context.getBackend().dialect === "sqlite" ? "skipped" : "created",
       );
     });
   });

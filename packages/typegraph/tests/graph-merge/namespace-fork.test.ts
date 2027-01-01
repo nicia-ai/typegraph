@@ -8,6 +8,7 @@ import {
   embedding,
   type Store,
 } from "../../src";
+import { deriveBackend } from "../../src/backend/derive-backend";
 import { createPostgresBackend } from "../../src/backend/drizzle/postgres";
 import { defaultPostgresTableNames } from "../../src/backend/drizzle/schema/postgres-table-names";
 import {
@@ -812,7 +813,15 @@ describe("prepareNamespaceForkTarget and the target's capabilities", () => {
     });
 
     const refused = await rejection(
-      prepareNamespaceForkTarget(source, targetFixture.backend),
+      prepareNamespaceForkTarget(
+        source,
+        deriveBackend(targetFixture.backend, {
+          capabilities: {
+            ...targetFixture.backend.capabilities,
+            dateIndexExpressions: false,
+          },
+        }),
+      ),
     );
     const ledger = await targetFixture.client.query<{
       relation: string | null;

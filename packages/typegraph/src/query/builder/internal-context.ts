@@ -9,6 +9,7 @@
 import { type RuntimeKindTokenResolver } from "../../core/runtime-kind";
 import { type ReadCoordinate } from "../../core/temporal";
 import { type RecordedReadBinding } from "../compiler/schema";
+import { type JsonPointer } from "../json-pointer";
 import { type QueryBuilderConfig } from "./types";
 
 export type QueryBuilderInternalContext = Readonly<{
@@ -17,6 +18,8 @@ export type QueryBuilderInternalContext = Readonly<{
   runtimeKindTokenResolver?: RuntimeKindTokenResolver | undefined;
   /** Expected active schema version applied automatically by a checked scope. */
   expectedSchemaVersion?: Readonly<{ value: number | undefined }>;
+  /** `CompileQueryOptions.indexedDatePointers` of the Store's graph. */
+  indexedDatePointers?: ReadonlySet<JsonPointer> | undefined;
 }>;
 
 const contexts = new WeakMap<QueryBuilderConfig, QueryBuilderInternalContext>();
@@ -29,7 +32,8 @@ export function registerQueryBuilderInternalContext(
     context.recordedReadBinding === undefined &&
     context.sealedCoordinate === undefined &&
     context.runtimeKindTokenResolver === undefined &&
-    context.expectedSchemaVersion === undefined
+    context.expectedSchemaVersion === undefined &&
+    context.indexedDatePointers === undefined
   ) {
     return;
   }
