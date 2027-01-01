@@ -1143,6 +1143,11 @@ relational-style declaration model and is reserved for future work.
   that name exists. Drift detection uses TypeGraph's recorded
   signature, not PG metadata. Signature mismatch surfaces as
   `failed` with a `different signature` message.
+  To accept the new shape, drop the index and call
+  `materializeIndexes()` again: an index that is missing is built.
+- A number or boolean index built by release 0.77 or earlier surfaces as
+  `failed` with an `is outdated` message, and queries do not use it. See
+  [Rebuilding number and boolean indexes](/performance/indexes#rebuilding-number-and-boolean-indexes-on-postgresql).
 - Failed `CONCURRENTLY` builds leave invalid indexes
   (`pg_index.indisvalid = false`). v1 surfaces this as a `failed`
   result; the operator drops the invalid index manually before retry.

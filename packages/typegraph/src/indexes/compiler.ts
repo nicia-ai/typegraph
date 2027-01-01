@@ -1,5 +1,6 @@
 import { ConfigurationError } from "../errors";
 import { type ValueType } from "../query/ast";
+import { type IndexedProperties } from "../query/compiler";
 import { getDialect } from "../query/dialect";
 import { type SqlDialect } from "../query/dialect/types";
 import { type JsonPointer, jsonPointer } from "../query/json-pointer";
@@ -214,49 +215,55 @@ export function compileNodeIndexFieldKeys(
 }
 
 /**
- * Where a relational index declaration reads a date-typed property: a lookup
- * or ordered key, a covering column (also an index key column), or an operand
- * of its partial-index `where` clause.
+ * One place a relational index declaration reads a property: a lookup or
+ * ordered key, a covering column (also an index key column), or an operand of
+ * its partial-index `where` clause.
  */
-export type DateIndexExpression = Readonly<{
+export type IndexPropertyRead = Readonly<{
   field: JsonPointer;
+  valueType: ValueType | undefined;
   position: "key" | "coveringField" | "where";
 }>;
 
 /**
- * Every place a relational index declaration reads a date-typed property.
+ * Every place a relational index declaration reads a property, with the value
+ * type it is extracted as.
  *
- * The one classifier behind the `dateIndexExpressions` capability, the query
- * compiler's choice of extraction ({@link indexedDatePointers}) and
- * {@link compileIndexPredicate}. It walks exactly the `(pointer, valueType)`
- * pairs the DDL compilation above hands to {@link compileIndexKeyValue}
- * (through {@link pairIndexFieldValueTypes}, so it refuses the same mismatched
- * declarations) and {@link compileIndexWhereOperand}, the two places a
- * `"date"` value type becomes `jsonExtractIndexableDate`. A GIN-family
- * declaration indexes one array or string field and has no partial clause
- * (both enforced at declaration), so it never reaches a date extraction.
+ * The one enumeration behind {@link findDateIndexExpression},
+ * {@link indexedProperties}, {@link indexExpressionRevisions} and
+ * {@link indexNeedsOwnKind}. It walks exactly
+ * the `(pointer, valueType)` pairs the DDL compilation above hands to
+ * {@link compileIndexKeyValue} (through {@link pairIndexFieldValueTypes}, so it
+ * refuses the same mismatched declarations) and
+ * {@link compileIndexWhereOperand}. A GIN-family declaration indexes one array
+ * or string field and has no partial clause (both enforced at declaration), so
+ * it never reaches a typed extraction.
  */
-function dateIndexExpressions(
+function indexPropertyReads(
   index: RelationalIndexDeclaration,
-): readonly DateIndexExpression[] {
+): readonly IndexPropertyRead[] {
   if (index.method !== undefined) return [];
   const orderedKeys = index.entity === "node" ? (index.keys ?? []) : [];
   return [
     ...orderedKeys.flatMap((key) =>
-      key.type === "field" && key.valueType === "date" ?
-        [{ field: key.pointer, position: "key" as const }]
+      key.type === "field" ?
+        [
+          {
+            field: key.pointer,
+            valueType: key.valueType,
+            position: "key" as const,
+          },
+        ]
       : [],
     ),
-    ...pairIndexFieldValueTypes(index).flatMap(
-      ({ pointer, valueType, position }) =>
-        valueType === "date" ? [{ field: pointer, position }] : [],
+    ...pairIndexFieldValueTypes(index).map(
+      ({ pointer, valueType, position }) => ({
+        field: pointer,
+        valueType,
+        position,
+      }),
     ),
-    ...(index.where === undefined ?
-      []
-    : dateWhereOperands(index.where).map((field) => ({
-        field,
-        position: "where" as const,
-      }))),
+    ...(index.where === undefined ? [] : whereOperandReads(index.where)),
   ];
 }
 
@@ -266,67 +273,128 @@ function dateIndexExpressions(
  */
 export function findDateIndexExpression(
   index: RelationalIndexDeclaration,
-): DateIndexExpression | undefined {
-  return dateIndexExpressions(index)[0];
+): IndexPropertyRead | undefined {
+  return indexPropertyReads(index).find(
+    ({ valueType }) => valueType === "date",
+  );
 }
-
-const datePointersByIndexes = new WeakMap<
-  readonly IndexDeclaration[],
-  ReadonlySet<JsonPointer>
->();
 
 /**
- * The date properties a graph's declared indexes read, or `undefined` when
- * they read none. Derived once per `indexes` array: every query asks, and the
- * statement cache recognises an unchanged answer by identity.
+ * Whether `index` must be limited to the rows of its own kind: it reads a date,
+ * whose indexable extraction can fail on another kind's rows
+ * (`indexableDateCanFail`).
  */
-export function indexedDatePointers(
-  indexes: readonly IndexDeclaration[] | undefined,
-): ReadonlySet<JsonPointer> | undefined {
-  if (indexes === undefined) return undefined;
-  const known = datePointersByIndexes.get(indexes);
-  const pointers =
-    known ??
-    new Set(
-      indexes.flatMap((index) =>
-        index.entity === "vector" ?
-          []
-        : dateIndexExpressions(index).map(({ field }) => field),
-      ),
-    );
-  if (known === undefined) datePointersByIndexes.set(indexes, pointers);
-  return pointers.size === 0 ? undefined : pointers;
+export function indexNeedsOwnKind(
+  index: RelationalIndexDeclaration,
+  dialect: SqlDialect,
+): boolean {
+  return (
+    getDialect(dialect).indexableDateCanFail &&
+    findDateIndexExpression(index) !== undefined
+  );
 }
 
-function dateWhereOperands(
+/**
+ * The `indexExpressionRevisions` of the value types `index` reads, or
+ * `undefined` when none of their expressions ever changed.
+ */
+export function indexExpressionRevisions(
+  index: RelationalIndexDeclaration,
+  dialect: SqlDialect,
+): Readonly<Partial<Record<ValueType, number>>> | undefined {
+  const { indexExpressionRevisions: revisions } = getDialect(dialect);
+  const read = indexPropertyReads(index).flatMap(({ valueType }) => {
+    const revision = valueType === undefined ? undefined : revisions[valueType];
+    return valueType === undefined || revision === undefined ?
+        []
+      : [[valueType, revision] as const];
+  });
+  return read.length === 0 ? undefined : Object.fromEntries(read);
+}
+
+const INDEXABLE_TYPES = [
+  "number",
+  "boolean",
+  "date",
+] as const satisfies readonly (keyof IndexedProperties)[];
+
+const propertiesByIndexes = {
+  withDates: new WeakMap<readonly IndexDeclaration[], IndexedProperties>(),
+  withoutDates: new WeakMap<readonly IndexDeclaration[], IndexedProperties>(),
+} as const;
+
+/**
+ * The {@link IndexedProperties} of a graph's declared indexes, or `undefined`
+ * when they read none. `dates: false` leaves out dates, for a backend that
+ * cannot index them. Derived once per `indexes` array: every query asks, and
+ * the statement cache recognises an unchanged answer by identity.
+ */
+export function indexedProperties(
+  indexes: readonly IndexDeclaration[] | undefined,
+  options: Readonly<{ dates: boolean }>,
+): IndexedProperties | undefined {
+  if (indexes === undefined) return undefined;
+  const cache =
+    options.dates ?
+      propertiesByIndexes.withDates
+    : propertiesByIndexes.withoutDates;
+  const known = cache.get(indexes);
+  const properties = known ?? collectIndexedProperties(indexes, options.dates);
+  if (known === undefined) cache.set(indexes, properties);
+  return Object.keys(properties).length === 0 ? undefined : properties;
+}
+
+function collectIndexedProperties(
+  indexes: readonly IndexDeclaration[],
+  dates: boolean,
+): IndexedProperties {
+  const reads = indexes.flatMap((index) =>
+    index.entity === "vector" ? [] : indexPropertyReads(index),
+  );
+  return Object.fromEntries(
+    INDEXABLE_TYPES.flatMap((type) => {
+      if (type === "date" && !dates) return [];
+      const pointers = reads.flatMap(({ field, valueType }) =>
+        valueType === type ? [field] : [],
+      );
+      return pointers.length === 0 ? [] : [[type, new Set(pointers)]];
+    }),
+  );
+}
+
+function whereOperandReads(
   expression: IndexWhereExpression,
-): readonly JsonPointer[] {
+): readonly IndexPropertyRead[] {
   switch (expression.__type) {
     case "index_where_and":
     case "index_where_or": {
       return expression.predicates.flatMap((predicate) =>
-        dateWhereOperands(predicate),
+        whereOperandReads(predicate),
       );
     }
     case "index_where_not": {
-      return dateWhereOperands(expression.predicate);
+      return whereOperandReads(expression.predicate);
     }
     case "index_where_null_check": {
-      return dateWhereOperandField(expression.operand);
+      return whereOperandRead(expression.operand);
     }
     case "index_where_comparison": {
-      return dateWhereOperandField(expression.left);
+      return whereOperandRead(expression.left);
     }
   }
 }
 
-function dateWhereOperandField(
+function whereOperandRead(
   operand: IndexWhereOperand,
-): readonly JsonPointer[] {
-  return (
-      operand.__type === "index_operand_prop" && operand.valueType === "date"
-    ) ?
-      [jsonPointer([operand.field])]
+): readonly IndexPropertyRead[] {
+  return operand.__type === "index_operand_prop" ?
+      [
+        {
+          field: jsonPointer([operand.field]),
+          valueType: operand.valueType,
+          position: "where",
+        },
+      ]
     : [];
 }
 
@@ -338,10 +406,10 @@ function compileIndexKeyValue(
 ): SqlFragment {
   switch (valueType) {
     case "number": {
-      return dialect.jsonExtractNumber(propsColumn, pointer);
+      return dialect.jsonExtractIndexableNumber(propsColumn, pointer);
     }
     case "boolean": {
-      return dialect.jsonExtractBoolean(propsColumn, pointer);
+      return dialect.jsonExtractIndexableBoolean(propsColumn, pointer);
     }
     case "date": {
       return dialect.jsonExtractIndexableDate(propsColumn, pointer);
@@ -391,8 +459,8 @@ function isIndexWhereLiteralList(
 
 /**
  * The complete predicate of an index: its declared `where`, and the kind it is
- * declared on when a date expression it evaluates can fail on another kind's
- * rows (`indexableDateCanFail`). `undefined` for an index over every row.
+ * declared on when an expression it evaluates can fail on another kind's rows
+ * ({@link indexNeedsOwnKind}). `undefined` for an index over every row.
  */
 export function compileIndexPredicate(
   ctx: IndexCompilationContext,
@@ -400,12 +468,7 @@ export function compileIndexPredicate(
 ): SqlFragment | undefined {
   const declared =
     index.where === undefined ? undefined : compileIndexWhere(ctx, index.where);
-  if (
-    !getDialect(ctx.dialect).indexableDateCanFail ||
-    findDateIndexExpression(index) === undefined
-  ) {
-    return declared;
-  }
+  if (!indexNeedsOwnKind(index, ctx.dialect)) return declared;
   const ownKind = sql`${ctx.systemColumn("kind")} = ${sql.raw(escapeStringLiteral(index.kind))}`;
   return declared === undefined ? ownKind : sql`${ownKind} AND ${declared}`;
 }
@@ -479,10 +542,10 @@ function compileIndexWhereOperand(
 
   switch (operand.valueType) {
     case "number": {
-      return adapter.jsonExtractNumber(ctx.propsColumn, pointer);
+      return adapter.jsonExtractIndexableNumber(ctx.propsColumn, pointer);
     }
     case "boolean": {
-      return adapter.jsonExtractBoolean(ctx.propsColumn, pointer);
+      return adapter.jsonExtractIndexableBoolean(ctx.propsColumn, pointer);
     }
     case "date": {
       return adapter.jsonExtractIndexableDate(ctx.propsColumn, pointer);

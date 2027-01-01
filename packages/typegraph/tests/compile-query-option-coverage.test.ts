@@ -53,7 +53,7 @@ function fullyPopulatedOptions(): Required<CompileQueryOptions> {
     recursiveTraversal: assumeRecursiveTraversalSupported(
       "compile-query-option-coverage test",
     ),
-    indexedDatePointers: new Set([jsonPointer(["at"])]),
+    indexedProperties: { date: new Set([jsonPointer(["at"])]) },
   };
 }
 

@@ -51,6 +51,7 @@ import {
 import { type GraphDef, isKnownKind } from "../core/define-graph";
 import type { IndexEntity } from "../core/types";
 import { ConfigurationError, KindNotFoundError } from "../errors";
+import { indexExpressionRevisions } from "../indexes/compiler";
 import { generateIndexDDL } from "../indexes/ddl";
 import {
   prepareRelationalIndexNames,
@@ -524,10 +525,18 @@ async function materializeRelationalIndex(
     targetTable,
     declaration,
   );
+  const superseded = await supersededIndex(
+    dialect,
+    targetTable,
+    declaration,
+    physicalName,
+    ddlOptions.concurrent,
+  );
   return materializeOne(declaration, backend, catalog, graphId, schemaVersion, {
     statusKey: physicalName,
     signature,
     driftLabel: "Index",
+    ...(superseded === undefined ? {} : { superseded }),
     run: async () => {
       if (declaration.method === "trigram") {
         // gin_trgm_ops lives in the pg_trgm extension (contrib — present
@@ -680,6 +689,8 @@ async function materializeOne(
     statusKey: string;
     signature: string;
     driftLabel: string;
+    /** See {@link SupersededIndex}. */
+    superseded?: SupersededIndex;
     run: () => Promise<void>;
     existingByStatusKey: ReadonlyMap<string, IndexMaterializationRow>;
     /**
@@ -727,6 +738,9 @@ async function materializeOne(
       statusKey,
       signature,
       driftLabel,
+      ...(action.superseded === undefined ?
+        {}
+      : { superseded: action.superseded }),
       needsPhysicalRebuild: (physicalIndexName) =>
         action.physicalRebuildPreload.has(physicalIndexName),
       ...(action.rebuildWithoutClaim === undefined ?
@@ -750,6 +764,9 @@ async function materializeOne(
         statusKey,
         signature,
         driftLabel,
+        ...(action.superseded === undefined ?
+          {}
+        : { superseded: action.superseded }),
         run,
         ...(action.freshNeedsPhysicalRebuild === undefined ?
           {}
@@ -795,6 +812,40 @@ async function materializeOne(
 }
 
 /**
+ * The same declaration as an earlier release built it, with an expression the
+ * queries no longer read: the signature that release recorded, and what to
+ * tell the operator. Drift of any other kind is a changed declaration.
+ */
+type SupersededIndex = Readonly<{ signature: string; message: string }>;
+
+/**
+ * The {@link SupersededIndex} of `declaration`, or `undefined` when its
+ * expressions never changed (`indexExpressionRevisions`).
+ */
+async function supersededIndex(
+  dialect: SqlDialect,
+  targetTable: string,
+  declaration: RelationalIndexDeclaration,
+  physicalName: string,
+  concurrent: boolean,
+): Promise<SupersededIndex | undefined> {
+  const revisions = indexExpressionRevisions(declaration, dialect);
+  if (revisions === undefined) return undefined;
+  const types = Object.keys(revisions).join(" and ");
+  const quotedName = `"${physicalName.replaceAll('"', '""')}"`;
+  return {
+    signature: await hashIndexDefinition(dialect, targetTable, declaration),
+    message:
+      `Index "${declaration.name}" is outdated: an earlier release of ` +
+      `TypeGraph built it, and queries on the ${types} properties it reads no ` +
+      `longer use it. To rebuild it, run DROP INDEX ` +
+      `${concurrent ? "CONCURRENTLY " : ""}${quotedName} outside a ` +
+      `transaction, then call store.materializeIndexes() again. See ` +
+      `https://typegraph.dev/performance/indexes#rebuilding-number-and-boolean-indexes-on-postgresql`,
+  };
+}
+
+/**
  * Applies the existing-status decision: `alreadyMaterialized` on a prior
  * success with a matching signature, a recorded `failed` on signature
  * drift, and `undefined` when a build is needed. Shared by the pre-claim
@@ -811,6 +862,8 @@ async function settleAgainstExisting(
     statusKey: string;
     signature: string;
     driftLabel: string;
+    /** See {@link SupersededIndex}. */
+    superseded?: SupersededIndex;
     /**
      * Whether the physical index behind this name is unusable and must be
      * rebuilt despite the recorded success (INVALID leftover; for system
@@ -828,26 +881,31 @@ async function settleAgainstExisting(
 ): Promise<MaterializeIndexesEntry | undefined> {
   if (existing?.materializedAt === undefined) return undefined;
   const { statusKey, signature, driftLabel, needsPhysicalRebuild } = action;
+  // A recorded success, of whatever signature, is only trustworthy while the
+  // physical index is usable: a run interrupted after
+  // `CREATE ... IF NOT EXISTS` silently kept an invalid leftover (or a
+  // pre-claim-protocol run recorded success over one), and a dump/restore or
+  // manual drop can leave a success row for an index that no longer exists.
+  // The manual drop is also how an operator resolves signature drift, so the
+  // absent index must build rather than report drift forever. Fall through to
+  // the build path — under the claim it drops any leftover and rebuilds;
+  // `rebuildWithoutClaim` callers re-run their plain idempotent CREATE.
+  if (
+    declaration.entity !== "vector" &&
+    (hasIndexBuildClaimProtocol(backend) ||
+      action.rebuildWithoutClaim === true) &&
+    (await needsPhysicalRebuild(statusKey))
+  ) {
+    return undefined;
+  }
   if (existing.signature === signature) {
-    // A recorded success is only trustworthy while the physical index is
-    // usable: a run interrupted after `CREATE ... IF NOT EXISTS` silently
-    // kept an invalid leftover (or a pre-claim-protocol run recorded
-    // success over one), and a dump/restore or manual drop can leave a
-    // success row for an index that no longer exists. Fall through to the
-    // build path — under the claim it drops any leftover and rebuilds;
-    // `rebuildWithoutClaim` callers re-run their plain idempotent CREATE.
-    if (
-      declaration.entity !== "vector" &&
-      (hasIndexBuildClaimProtocol(backend) ||
-        action.rebuildWithoutClaim === true) &&
-      (await needsPhysicalRebuild(statusKey))
-    ) {
-      return undefined;
-    }
     return entry(declaration, "alreadyMaterialized");
   }
+  const { superseded } = action;
   const error = new Error(
-    `${driftLabel} "${declaration.name}" already materialized with a different signature (recorded by graph "${existing.graphId}" at version ${existing.schemaVersion}). Drop the index manually and retry, or rename the new declaration.`,
+    existing.signature === superseded?.signature ?
+      superseded.message
+    : `${driftLabel} "${declaration.name}" already materialized with a different signature (recorded by graph "${existing.graphId}" at version ${existing.schemaVersion}). Drop the index manually and retry, or rename the new declaration.`,
   );
   await requireDefined(backend.recordIndexMaterialization)(
     buildAttempt({
@@ -943,6 +1001,8 @@ async function materializeWithClaim(
     statusKey: string;
     signature: string;
     driftLabel: string;
+    /** See {@link SupersededIndex}. */
+    superseded?: SupersededIndex;
     run: () => Promise<void>;
     freshNeedsPhysicalRebuild?: (physicalIndexName: string) => Promise<boolean>;
     rebuildWithoutClaim?: boolean;
@@ -1004,6 +1064,9 @@ async function materializeWithClaim(
           statusKey,
           signature,
           driftLabel,
+          ...(action.superseded === undefined ?
+            {}
+          : { superseded: action.superseded }),
           // Post-claim the bulk preload is stale (we may have waited on
           // another builder's claim), so re-check this index fresh.
           needsPhysicalRebuild:
@@ -1617,16 +1680,37 @@ export async function computeSystemIndexSignature(
  * declaration with e.g. a present-but-empty `keySystemColumns: []` would
  * otherwise hash differently from the same declaration with the field
  * omitted, spuriously forcing re-materialization for no real shape change.
+ *
+ * The SQL an expression compiles to is not in the declaration, so the revision
+ * of every expression that ever changed is hashed beside it. A declaration that
+ * reads none of those hashes as it always has.
  */
 export async function computeIndexSignature(
   dialect: SqlDialect,
   targetTableName: string,
   declaration: IndexDeclaration,
 ): Promise<string> {
+  return hashIndexDefinition(
+    dialect,
+    targetTableName,
+    declaration,
+    declaration.entity === "vector" ?
+      undefined
+    : indexExpressionRevisions(declaration, dialect),
+  );
+}
+
+async function hashIndexDefinition(
+  dialect: SqlDialect,
+  targetTableName: string,
+  declaration: IndexDeclaration,
+  expressionRevisions?: ReturnType<typeof indexExpressionRevisions>,
+): Promise<string> {
   const hashable = {
     dialect,
     targetTableName,
     declaration: serializeIndexDeclaration(declaration),
+    ...(expressionRevisions === undefined ? {} : { expressionRevisions }),
   };
   const json = JSON.stringify(hashable, sortedReplacer);
   return sha256Hex(json, 16);

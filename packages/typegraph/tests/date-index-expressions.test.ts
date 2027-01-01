@@ -99,6 +99,33 @@ describe("dateIndexExpressions outside the store", () => {
   });
 });
 
+describe("number and boolean index expressions", () => {
+  const Meter = defineNode("Meter", {
+    schema: z.object({ x: z.number(), on: z.boolean(), label: z.string() }),
+  });
+  const index = defineNodeIndex(Meter, {
+    name: "meter_x",
+    fields: ["label"],
+    coveringFields: ["x"],
+    where: (where) => where.on.eq(true),
+  });
+
+  it("every PostgreSQL DDL path guards the cast and keeps the index over every kind", () => {
+    const guardedNumber = `CASE WHEN jsonb_typeof("props" #> ARRAY['x']) = 'number' THEN ("props" #>> ARRAY['x'])::numeric END`;
+    const guardedBoolean = `CASE WHEN jsonb_typeof("props" #> ARRAY['on']) = 'boolean' THEN ("props" #>> ARRAY['on'])::boolean END`;
+    const schemaDdl = generatePostgresDDL(
+      createPostgresTables({}, { indexes: [index] }),
+    ).find((text) => text.includes(`"meter_x"`));
+
+    for (const ddl of [generateIndexDDL(index, "postgres"), schemaDdl]) {
+      expect(ddl).toContain(`(${guardedNumber})`);
+      expect(ddl).toMatch(/ WHERE CASE /);
+      expect(ddl).toContain(`WHERE ${guardedBoolean} = TRUE`);
+    }
+    expect(generateIndexDDL(index, "sqlite")).not.toContain("CASE");
+  });
+});
+
 // Shifts a covering field into the lookup fields while leaving each value
 // type in its own array: `fields` then has two pointers and one type,
 // `coveringFields` none and one type.

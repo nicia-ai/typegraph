@@ -175,6 +175,9 @@ Index `scope` controls which TypeGraph system columns are prefixed ahead of your
 - `"graph"`: prefixes with `graph_id` only (rare; useful for cross-kind queries within a graph).
 - `"none"`: no system prefix (rare; usually only correct for global queries).
 
+On PostgreSQL, an index that reads a date property covers only the kind it is declared on, whatever
+its `scope`. See [Limitations](#limitations).
+
 ### Keying on system columns (`keySystemColumns`)
 
 `fields` and `coveringFields` only ever reference your schema's own properties, and `scope` only
@@ -214,6 +217,79 @@ This makes it easy to create indexes that match `.traverse()` patterns.
 - `"out"`: optimize outbound traversals that join on `from_id` (start node → edges).
 - `"in"`: optimize inbound traversals that join on `to_id` (end node → edges).
 - `"none"`: for edge queries not anchored by a traversal join key (less common).
+
+## Number and boolean indexes on PostgreSQL
+
+All kinds share one table, and PostgreSQL reads a number or boolean property by converting its stored
+text, which fails on other text. An index that reads such a property, as a key, as a covering field or
+in its `where`, therefore converts only values that are stored with that type:
+
+```sql
+CREATE INDEX idx_product_price ON typegraph_nodes (graph_id, kind, (
+  CASE WHEN jsonb_typeof(props #> ARRAY['price']) = 'number'
+       THEN (props #>> ARRAY['price'])::numeric END
+));
+```
+
+Another kind can store text in a property of the same name, and the index still covers every kind, so
+it also serves queries on a supertype. Queries read each property that a declared number or boolean
+index reads through the same expression. An index or a query you write by hand needs exactly this
+expression too.
+
+PostgreSQL spends more time on this expression than on a bare conversion. You notice it only where a
+query tests very many rows: counting 47,500 nodes by an equality that most of them match took 34 ms
+instead of 23 ms. Looking up rows through the index is as fast as before.
+
+### Rebuilding number and boolean indexes on PostgreSQL
+
+:::caution
+After you upgrade from 0.77 or earlier, **queries do not use your existing number and boolean indexes
+until you rebuild them**. On 100,000 nodes, an equality query went from under 1 ms to about 40 ms.
+:::
+
+Releases up to 0.77 built these indexes from a bare conversion, which also made a write fail with
+`invalid input syntax for type numeric` (or `boolean`) when another kind stored text in a property of
+the same name. Results stay correct before the rebuild, but the queries are slow and those writes keep
+failing. Nothing is dropped or rebuilt automatically: `store.materializeIndexes()` reports each such
+index as `failed`, with an error that names the index and the steps. Opening a store does not check
+them. `evolve(..., { eager: {} })` builds indexes too, so it throws `EagerMaterializationError` after
+its schema commit while an outdated index remains. Indexes that read only strings or dates, and all
+indexes on SQLite, are not affected.
+
+Find the indexes:
+
+```sql
+SELECT indexname, indexdef FROM pg_indexes
+WHERE tablename IN ('typegraph_nodes', 'typegraph_edges')
+  AND (indexdef LIKE '%::numeric%' OR indexdef LIKE '%::boolean%')
+  AND indexdef NOT LIKE '%jsonb_typeof%';
+```
+
+To rebuild without a slow period, build the new index before the new version serves traffic. For each
+index:
+
+1. Rename the old one. The running release keeps using it, because PostgreSQL matches an index by its
+   expression and not by its name:
+
+   ```sql
+   ALTER INDEX "idx_product_price" RENAME TO "idx_product_price_old";
+   ```
+
+2. Call `store.materializeIndexes()` from the new version, for example in a deployment step. It builds
+   every declared index that is missing, without blocking writes.
+3. Deploy the new version everywhere, then drop the old index, outside a transaction. Until you do, it
+   keeps refusing text from other kinds:
+
+   ```sql
+   DROP INDEX CONCURRENTLY "idx_product_price_old";
+   ```
+
+If a slow period is acceptable, deploy first, run `DROP INDEX CONCURRENTLY "idx_product_price"`, then
+call `store.materializeIndexes()`.
+
+If you manage the schema with drizzle-kit, generate a migration, which should replace these indexes
+with the new expression. Check it before you run it: a plain `CREATE INDEX` blocks writes to the table
+while it builds.
 
 ## Partial Indexes (WHERE)
 

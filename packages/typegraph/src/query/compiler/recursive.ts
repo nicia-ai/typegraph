@@ -572,7 +572,11 @@ function compileRecursiveCte(
     sql.raw("n0.kind"),
     startKinds,
   );
-  const nodeKindFilter = compileKindFilter(nodeKinds, "n.kind");
+  const nodeKindFilter = compileScannedKindFilter(
+    ctx,
+    sql.raw("n.kind"),
+    nodeKinds,
+  );
 
   const startTemporalFilter = temporalFilterPass.forAlias("n0");
   const edgeRowFilter = temporalFilterPass.forTraversalEdges(traversal, "e");
@@ -752,7 +756,7 @@ function compileRecursiveCte(
     const edgeSource = branch.edgeSource ?? ctx.schema.edgesTable;
     const recursiveFilterClauses = [
       ...recursiveBaseWhereClauses,
-      compileKindFilter(branch.edgeKinds, "e.kind"),
+      compileScannedKindFilter(ctx, sql.raw("e.kind"), branch.edgeKinds),
       compileKindFilter(nodeKinds, `e.${branch.targetKindField}`),
     ];
     if (traversal.includeIdentityMembers !== true) {
@@ -894,7 +898,7 @@ function compileRecursiveCte(
           e.${sql.raw(columns.targetField)} AS tg_target_id,
           e.${sql.raw(columns.targetKindField)} AS tg_target_kind${armDirectionColumn(columns.joinField)}
         FROM ${ctx.schema.edgesTable} e
-        WHERE e.graph_id = ${graphId} AND ${compileKindFilter(edgeKinds, "e.kind")} AND ${edgeRowFilter}${
+        WHERE e.graph_id = ${graphId} AND ${compileScannedKindFilter(ctx, sql.raw("e.kind"), edgeKinds)} AND ${edgeRowFilter}${
           duplicateGuard === undefined ? sql`` : sql` AND ${duplicateGuard}`
         }
       `;

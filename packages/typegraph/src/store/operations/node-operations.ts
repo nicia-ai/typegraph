@@ -142,10 +142,12 @@ import {
   compileIndexWhere,
   compileNodeIndexFieldKeys,
   type IndexCompilationContext,
+  indexNeedsOwnKind,
   pairIndexFieldValueTypes,
 } from "../../indexes/compiler";
 import { type NodeIndexDeclaration } from "../../indexes/types";
 import { type ValueType } from "../../query/ast";
+import { compileScannedKindFilter } from "../../query/compiler/predicate-utils";
 import {
   createSqlSchema,
   DEFAULT_SQL_SCHEMA,
@@ -10107,7 +10109,14 @@ export async function executeNodeBulkFindByIndex<G extends GraphDef>(
 
   const conditions: SqlFragment[] = [
     sql`"graph_id" = ${ctx.graphId}`,
-    sql`"kind" = ${kind}`,
+    compileScannedKindFilter(
+      {
+        dialect: adapter,
+        spellScannedKind: indexNeedsOwnKind(index, backend.dialect),
+      },
+      sql.raw(`"kind"`),
+      [kind],
+    ),
     sql`"deleted_at" IS NULL`,
   ];
   if (index.where !== undefined) {

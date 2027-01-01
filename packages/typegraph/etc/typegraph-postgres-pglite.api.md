@@ -844,7 +844,7 @@ type CompileQueryOptions = Readonly<{
     identitySameIdAcrossKinds?: "fold" | "ignore" | undefined;
     identityRegisteredKinds?: readonly string[] | undefined;
     recursiveTraversal?: RecursiveTraversalVerdict | undefined;
-    indexedDatePointers?: ReadonlySet<JsonPointer> | undefined;
+    indexedProperties?: Readonly<Partial<Record<"number" | "boolean" | "date", ReadonlySet<JsonPointer>>>> | undefined;
 }>;
 
 // @public

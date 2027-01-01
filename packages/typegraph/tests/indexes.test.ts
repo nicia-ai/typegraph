@@ -245,7 +245,7 @@ describe("indexes", () => {
       { type: "system", column: "id", direction: "asc" },
     ]);
     expect(generateIndexDDL(ordered, "postgres")).toMatch(
-      /"graph_id", "kind", \(\("props" #>> ARRAY\['age'\]\)::numeric\) DESC, "id" ASC, \("props" #>> ARRAY\['name'\]\)/,
+      /"graph_id", "kind", \(CASE WHEN jsonb_typeof\("props" #> ARRAY\['age'\]\) = 'number' THEN \("props" #>> ARRAY\['age'\]\)::numeric END\) DESC, "id" ASC, \("props" #>> ARRAY\['name'\]\)/,
     );
     expect(generateIndexDDL(ordered, "sqlite")).toMatch(
       /"graph_id", "kind", \(json_extract\("props", '\$\."age"'\)\) DESC, "id" ASC, \(json_extract\("props", '\$\."name"'\)\)/,

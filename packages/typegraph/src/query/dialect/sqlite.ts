@@ -382,6 +382,16 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     return sqliteDialect.jsonExtractDate(column, pointer);
   },
 
+  jsonExtractIndexableNumber(column, pointer) {
+    return sqliteDialect.jsonExtractNumber(column, pointer);
+  },
+
+  jsonExtractIndexableBoolean(column, pointer) {
+    return sqliteDialect.jsonExtractBoolean(column, pointer);
+  },
+
+  indexExpressionRevisions: {},
+
   indexableDateCanFail: false,
 
   // ============================================================
