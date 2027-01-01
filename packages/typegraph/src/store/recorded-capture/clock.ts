@@ -25,6 +25,7 @@ import {
 import { isBackendDerivedFrom } from "../../backend/derive-backend";
 import { postgresFenceSql } from "../../backend/drizzle/postgres-fence-sql";
 import { resolveNativeTransactionHandle } from "../../backend/native-transaction-handle";
+import { isReadOnlyBackend } from "../../backend/read-only-backend";
 import type {
   GraphBackend,
   GraphCommandCoordination,
@@ -1111,14 +1112,16 @@ export async function ensureRevisionOrigin(
   schema: SqlSchema,
   graphId: string,
 ): Promise<string> {
-  const readOnlyGraph = nativeBackendReadOnlyGraph(target);
+  const readOnlyGraph =
+    nativeBackendReadOnlyGraph(target) ??
+    (isReadOnlyBackend(target) ? graphId : undefined);
   if (readOnlyGraph !== undefined) {
     const existing = await readRevisionOrigin(target, schema, graphId);
     if (existing !== undefined) return existing;
     throw transactionWriteAccessRefusal(
       "store.allocationOwner()",
       readOnlyGraph,
-      "Initialize the allocation owner outside the read-only transaction.",
+      "Initialize the allocation owner through a connection that can write.",
     );
   }
   await ensureRevisionOriginsRelation(target, verdict);

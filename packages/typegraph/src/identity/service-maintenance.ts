@@ -1,3 +1,5 @@
+import { readOnlyBackendTransactionOptions } from "../backend/read-only-backend";
+import { type GraphBackend, type TransactionOptions } from "../backend/types";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -124,13 +126,16 @@ function requireAtomicIdentityBackend(backend: Backend, graphId: string): void {
 async function runOnTransactionIfSupported(
   entry: OperationEntry,
   fn: (operation: OperationEntry, target: Backend) => Promise<void>,
+  transactionOptions?: (
+    backend: GraphBackend,
+  ) => TransactionOptions | undefined,
 ): Promise<void> {
   const backend = operationEntryBackend(entry);
   if ("transaction" in backend) {
     await backend.transaction(async (transaction: StoreTransactionBackend) => {
       const operation = enterOperation(openTransactionSession(transaction));
       await fn(operation, operation.backend);
-    });
+    }, transactionOptions?.(backend));
     return;
   }
   await fn(entry, backend);
@@ -218,8 +223,11 @@ export async function validateIdentityForContext<G extends GraphDef>(
     );
   }
 
-  await runOnTransactionIfSupported(entry, async (_operation, target) =>
-    validateAtTarget(target),
+  await runOnTransactionIfSupported(
+    entry,
+    async (_operation, target) => validateAtTarget(target),
+    // Validation only reads, so a read-only backend can serve it.
+    (backend) => readOnlyBackendTransactionOptions(backend)?.transaction,
   );
 }
 

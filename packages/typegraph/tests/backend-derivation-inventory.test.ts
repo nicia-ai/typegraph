@@ -86,6 +86,12 @@ type InventoryEntry = Readonly<{
 
 const INVENTORY: readonly InventoryEntry[] = [
   {
+    file: "backend/read-only-backend.ts",
+    line: "return deriveBackend<AdapterBackend<TNativeTransaction>>(backend, overlay);",
+    reason:
+      "A local SQLite database opened read-only: every member that can write is replaced by one typed refusal, and reads keep the source's connection and resource records.",
+  },
+  {
     file: "backend/drizzle/engine/root-call-admission.ts",
     line: "const wrapped = deriveTransactionSessionBackend(",
     reason:

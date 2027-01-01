@@ -9,7 +9,7 @@
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/transaction-gate.ts": "78384ef2ea22805c3244f27c0f17645ae7d92b2df44359762727e09f976c7328",
         "src/store/operation-scope.ts": "14e5c9099777736129b9fe459de9f31b15c2a51831364eff58766b23a881e86c",
-        "src/store/store.ts": "2937af2c71be032e8be4736136362ee7657a592d500450b8041e5731134f6572"
+        "src/store/store.ts": "c4c5f262b89f3baf7ca73ba0d9d17768eefb1f23d2722327cff5ec5fab470508"
       }
     },
     "ConnectionOwnership": {
@@ -24,7 +24,7 @@
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/postgres/pglite.ts": "f0790e904addac609f0de46afbbb368e3318ac3433fe1bf38c91aca8f19e0a57",
         "src/backend/serialized-execution-queue.ts": "d543f7ebdca322e00a06844835a4741ca77b2b1160ae86b5c203932fc2e0991b",
-        "src/backend/sqlite/local.ts": "51b903cc771e5f84378220fd16ba6cbb6ed6fd9dafb4671a139cb33ba360ae1c",
+        "src/backend/sqlite/local.ts": "9a2d9189e36babd895b8427f7b17dcf3b8df8a9407e524b64e08f0058163404a",
         "src/backend/transaction-resource.ts": "b28aad935e199f4b963d59af7bb11e928a208c09fca5f789e2b9e042aecf4d7d"
       }
     },
@@ -46,7 +46,7 @@
         "src/identity/service-read.ts": "9ee630d8e193a26856f627fbb14cfc9f373ac41f75eb2329f0226728c1cfef53",
         "src/store/materialize-removals.ts": "3b4191166f86be066802a61429ba2be40116ee8f4246eab27bce68c31dd38c69",
         "src/store/operations/autocommit-single-statement.ts": "d54f688626434e843c3b17ee0462f11f7f05f05e3405255e2c552fbcb95b91af",
-        "src/store/recorded-capture/clock.ts": "29ab390163f547c00549c374dfe586be419c3a87b7c5c35c54559f503ed8e3dd",
+        "src/store/recorded-capture/clock.ts": "b79486fce95b8dfa36df0d5f54bed80f1926f6d0cdcfb9753e352772c1e15d8d",
         "src/store/recorded-capture/commit-statements.ts": "5d36c8069c238b6b668e07d91092e5181994b00f46a10ee9b91a0878a4bbca26"
       }
     },
@@ -68,7 +68,7 @@
         "src/backend/drizzle/operations/recorded-write.ts": "31259993c2e67bebb6166de7253fd6085dfd522e0a5b355a5227e6d82b4f7deb",
         "src/backend/drizzle/postgres-recorded-write.ts": "5b9519c01b75709974a208c89ebb57304066dc6d9f3122f6826daf7c4297a711",
         "src/store/recorded-capture/autocommit.ts": "447505efaf26b32d0418198c1d7b482266149057767f50ab139c4f3fcb325007",
-        "src/store/recorded-capture/clock.ts": "29ab390163f547c00549c374dfe586be419c3a87b7c5c35c54559f503ed8e3dd",
+        "src/store/recorded-capture/clock.ts": "b79486fce95b8dfa36df0d5f54bed80f1926f6d0cdcfb9753e352772c1e15d8d",
         "src/store/recorded-capture/commit-statements.ts": "5d36c8069c238b6b668e07d91092e5181994b00f46a10ee9b91a0878a4bbca26"
       }
     },
@@ -87,7 +87,7 @@
         "src/store/operations/autocommit-single-statement.ts": "d54f688626434e843c3b17ee0462f11f7f05f05e3405255e2c552fbcb95b91af",
         "src/store/operations/node-row-precondition.ts": "8038b26f8723f160a31d69fd5d00e3026921c5fbf9d96e5dfd2cd0cde05c6cce",
         "src/store/recorded-capture/autocommit.ts": "447505efaf26b32d0418198c1d7b482266149057767f50ab139c4f3fcb325007",
-        "src/store/recorded-capture/clock.ts": "29ab390163f547c00549c374dfe586be419c3a87b7c5c35c54559f503ed8e3dd",
+        "src/store/recorded-capture/clock.ts": "b79486fce95b8dfa36df0d5f54bed80f1926f6d0cdcfb9753e352772c1e15d8d",
         "src/store/recorded-capture/commit-statements.ts": "5d36c8069c238b6b668e07d91092e5181994b00f46a10ee9b91a0878a4bbca26"
       }
     },

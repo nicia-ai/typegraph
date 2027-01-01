@@ -71,7 +71,13 @@ export type LocalSqliteStoreOptions<
 > = Readonly<{
   /** SQLite file path. Defaults to an in-memory database. */
   path?: string;
-  /** Defaults to `"create"`. Use `"existing"` to require an existing database file. */
+  /**
+   * Defaults to `"create"`. Use `"existing"` to require an existing database
+   * file, or `"read-only"` to read one without writing to it. Read-only mode
+   * verifies the schema instead of migrating it, so it refuses
+   * `schemaManagement`, and the `journalMode`, `synchronous` and
+   * `walAutocheckpointPages` pragmas.
+   */
   openMode?: LocalSqliteOpenMode;
   /** Connection pragmas applied when the owned database is opened. */
   pragmas?: LocalSqlitePragmaOptions | false;

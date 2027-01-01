@@ -4473,7 +4473,7 @@ export type LocalSqliteInterchangeOptions = Partial<Omit<ImportOptions, "onStrea
 export type LocalSqliteJournalMode = "wal" | "delete" | "truncate" | "persist" | "memory" | "off";
 
 // @public
-export type LocalSqliteOpenMode = "create" | "existing";
+export type LocalSqliteOpenMode = "create" | "existing" | "read-only";
 
 // @public
 export type LocalSqlitePragmaOptions = Readonly<{

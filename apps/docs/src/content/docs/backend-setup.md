@@ -63,6 +63,63 @@ write-capable mode, including applying pragmas and provisioning or migrating
 the schema. The default, `openMode: "create"`, opens or creates a file and
 supports in-memory databases.
 
+### Reading a SQLite file without writing to it
+
+`openMode: "read-only"` opens an existing, already provisioned file for
+reading. Nothing is created, migrated or reconfigured.
+
+```typescript
+const store = await createLocalSqliteStore(graph, {
+  path: graphPath,
+  openMode: "read-only",
+});
+```
+
+Queries, search, recorded history, exports and graph algorithms work as usual;
+algorithms keep their working tables in SQLite's temporary storage, outside the
+file. Every write, on the Store or on the backend, is refused with an
+`UnsupportedBackendCapabilityError` before a statement is sent. Its
+`details.reason` is `"read_only_backend"`. `store.transaction()` needs
+`{ accessMode: "read_only" }`, and adopting a transaction with
+`withTransaction()` is refused. For the same reason, call
+`provenance.holding(tx)` inside such a transaction rather than
+`provenance.holding()`.
+
+Opening the file checks it instead of changing it:
+
+| Situation | Error |
+| --- | --- |
+| The path is omitted, `":memory:"`, or names a missing file | `ConfigurationError`, as in existing mode |
+| The TypeGraph tables are missing, or are older or newer than this release | `BaseSchemaMigrationError` |
+| The graph was never initialized in this file (Store only) | `ConfigurationError` |
+| The stored graph schema differs from the code (Store only) | `MigrationError` |
+| Full-text or vector storage the graph needs was never set up (Store only) | `StoreNotInitializedError` |
+| An option that only affects writes is set | `ConfigurationError` with `details.code` `LOCAL_SQLITE_READ_ONLY_OPTION` |
+| SQLite cannot read the file without writing beside it | `ConfigurationError` with `details.code` `LOCAL_SQLITE_READ_ONLY_UNAVAILABLE` |
+
+The refused options are the `journalMode`, `synchronous` and
+`walAutocheckpointPages` pragmas, `schemaManagement`,
+`schemaProvisioning: "transactional"` and `adoptionStatementCache`. The
+`busyTimeoutMs`, `cacheSizeKib` and `mmapSizeBytes` pragmas still apply.
+
+:::note[WAL databases and read-only directories]
+TypeGraph creates databases in WAL mode. SQLite coordinates WAL readers and
+writers through `-wal` and `-shm` files beside the database, and a read-only
+connection creates them when they are missing. The database file itself is not
+changed, and a read-only Store sees what other processes commit.
+
+On a read-only directory or file system, a WAL database opens only if those
+files are already there. Otherwise the open fails with
+`LOCAL_SQLITE_READ_ONLY_UNAVAILABLE`. To ship a database on read-only storage,
+first convert a copy with `PRAGMA journal_mode = DELETE`. TypeGraph does not
+fall back to SQLite's `immutable=1`, which skips locking and returns wrong
+results if anything else writes the file.
+:::
+
+The `db` handle that `createLocalSqliteBackend` returns is the raw Drizzle
+connection. SQL you run on it bypasses these refusals, and a write there fails
+with the driver's own `SQLITE_READONLY` error.
+
 ### Local SQLite with a Drizzle handle
 
 When you need the underlying Drizzle connection, use the explicit adapter.
@@ -275,7 +332,7 @@ Creates a SQLite backend with automatic database and schema setup.
 function createLocalSqliteBackend(options?: {
   path?: string; // Database path, defaults to ":memory:"
   adoptionStatementCache?: "stable-connection" | "per-adoption";
-  openMode?: "create" | "existing";
+  openMode?: "create" | "existing" | "read-only";
   tables?: SqliteTables;
   /**
    * Override the fulltext strategy. Defaults to `fts5Strategy` (SQLite's
