@@ -62,6 +62,7 @@ import {
   type Store,
 } from "../../store/store";
 import type { StoreOptions, WorkingCopyOptions } from "../../store/types";
+import { formatBaseSchemaVersion } from "../../utils/base-schema-version";
 import { sha256Hex } from "../../utils/hash";
 import { err, ok, type Result } from "../../utils/result";
 import { settleAll } from "../../utils/settle-all";
@@ -900,7 +901,7 @@ async function adoptAllocationBaseSchema(
   } catch (error) {
     if (error instanceof BaseSchemaMigrationError) throw error;
     throw new BranchError(
-      `Working-copy allocation ${allocationId} could not adopt base-schema version ${String(CURRENT_BASE_SCHEMA_VERSION)} in place.`,
+      `Working-copy allocation ${allocationId} could not adopt base-schema version ${formatBaseSchemaVersion(CURRENT_BASE_SCHEMA_VERSION)} in place.`,
       { details: { allocationId }, cause: error },
     );
   }
@@ -1048,6 +1049,8 @@ async function cloneRelations<Transaction extends TransactionBackend>(
     transaction,
     sql`SELECT version FROM ${sqlName(sourceMarker)} WHERE installation = 1`,
   );
+  // Exact, unlike an open: every column of the source is copied into tables this
+  // release creates, and a later minor version has columns they lack.
   if (marker[0]?.version !== CURRENT_BASE_SCHEMA_VERSION) {
     throw new BranchError("Source base schema marker is not current.");
   }

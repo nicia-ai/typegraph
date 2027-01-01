@@ -19,6 +19,27 @@ changelog generation, npm publishing, and GitHub Releases.
 3. Commit the generated `.changeset/*.md` file in the same PR.
 4. Do not edit package versions manually.
 
+### Base-schema changes
+
+The base schema (`packages/typegraph/src/backend/drizzle/base-schema.ts`) has its own
+`major.minor` version, stored as `major * 1000 + minor` after version 10. A new
+`BASE_SCHEMA_RELEASES` entry is one of:
+
+- **minor** (10.0 to 10.1, stored `10001`): adds a table, an index, or a column that is
+  nullable or has a default, and a release that does not know about it still reads and writes
+  correctly. Rows that such a release writes leave the new column empty and the new table
+  without a row, so the new release must read that as "not recorded", never as a fact.
+- **major** (11.0, stored `11000`): everything else. That includes a unique index or a check
+  that an older release's writes can violate, and a column or table whose contents every
+  writer must maintain.
+
+A base-schema change needs at least a `minor` changeset; a patch release never has one. Prefer
+several minor versions over one major version, and name the new version in the changeset.
+
+`tests/base-schema-previous-release.test.ts` runs the published previous release
+(`typegraph-previous`) on a database this code creates. It fails when a change marked minor
+breaks that release, and when a base-schema change would ship in a patch release.
+
 ## What happens on `main`
 
 1. CI passes.

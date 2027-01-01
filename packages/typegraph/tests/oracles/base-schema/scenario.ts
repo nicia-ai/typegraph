@@ -1,0 +1,159 @@
+/** Opens an existing database the way a zero-DDL worker does and uses every
+ * kind of base-owned row: nodes, edges, unique claims, history and the clock.
+ * The runtime is injected so the published release can run it in its own process.
+ */
+import { z } from "zod";
+
+import type * as Core from "../../../src";
+import type { createLocalPgliteBackend } from "../../../src/backend/postgres/pglite";
+import type { createLocalSqliteBackend } from "../../../src/backend/sqlite/local";
+import type { createVerifiedStore } from "../../../src/schema";
+
+export type BaseSchemaRuntime = Readonly<{
+  core: Pick<
+    typeof Core,
+    "createStoreWithSchema" | "defineEdge" | "defineGraph" | "defineNode"
+  >;
+  createVerifiedStore: typeof createVerifiedStore;
+  sqlite: typeof createLocalSqliteBackend;
+  pglite: typeof createLocalPgliteBackend;
+}>;
+
+/** A SQLite file or a PGlite data directory. */
+export type DatabaseLocation = Readonly<{
+  dialect: "pglite" | "sqlite";
+  path: string;
+}>;
+
+export type WorkerOutcome =
+  | Readonly<{ opened: true; people: readonly string[] }>
+  | Readonly<{ opened: false; reason: unknown }>;
+
+export type WorkerRequest = DatabaseLocation &
+  Readonly<{ task: "provision" | "work"; writer: string }>;
+
+function graphFor({
+  defineEdge,
+  defineGraph,
+  defineNode,
+}: BaseSchemaRuntime["core"]) {
+  const Person = defineNode("Person", {
+    schema: z.object({ email: z.string(), name: z.string() }),
+  });
+  const knows = defineEdge("knows", {
+    schema: z.object({ since: z.string() }),
+  });
+  return defineGraph({
+    id: "base_schema_compatibility",
+    nodes: {
+      Person: {
+        type: Person,
+        onDelete: "cascade",
+        unique: [
+          {
+            name: "email",
+            fields: ["email"],
+            scope: "kind",
+            collation: "binary",
+          },
+        ],
+      },
+    },
+    edges: { knows: { type: knows, from: [Person], to: [Person] } },
+  });
+}
+
+async function openBackend(runtime: BaseSchemaRuntime, at: DatabaseLocation) {
+  return at.dialect === "sqlite" ?
+      runtime.sqlite({ path: at.path })
+    : await runtime.pglite({ dataDir: at.path, vector: false });
+}
+
+/** Creates the database with this release's own DDL and one person in it. */
+export async function provision(
+  runtime: BaseSchemaRuntime,
+  at: DatabaseLocation,
+): Promise<void> {
+  const { backend } = await openBackend(runtime, at);
+  try {
+    const [store] = await runtime.core.createStoreWithSchema(
+      graphFor(runtime.core),
+      backend,
+      { history: true },
+    );
+    await store.nodes.Person.create({ email: "first", name: "first" });
+  } finally {
+    await backend.close();
+  }
+}
+
+/** Opens the database without DDL, then writes and reads as `writer`. */
+export async function work(
+  runtime: BaseSchemaRuntime,
+  at: DatabaseLocation,
+  writer: string,
+): Promise<WorkerOutcome> {
+  let backend: Core.GraphBackend | undefined;
+  try {
+    // The managed SQLite factory reads the marker itself and may refuse here.
+    ({ backend } = await openBackend(runtime, at));
+    const [store] = await runtime.createVerifiedStore(
+      graphFor(runtime.core),
+      backend,
+      { history: true },
+    );
+    const anchor = await store.recordedNow();
+    if (anchor === undefined) throw new Error("The database has no history");
+
+    const created = await store.nodes.Person.create({
+      email: `${writer}-created`,
+      name: "before",
+    });
+    await store.nodes.Person.update(created.id, { name: writer });
+    const batch = await store.nodes.Person.bulkCreate(
+      ["kept", "deleted"].map((name) => ({
+        props: { email: `${writer}-${name}`, name: writer },
+      })),
+    );
+    await store.transaction(async (tx) => {
+      for (const person of batch)
+        await tx.edges.knows.create(created, person, { since: writer });
+    });
+    const deleted = batch[1];
+    if (deleted === undefined) throw new Error("bulkCreate returned one row");
+    await store.nodes.Person.delete(deleted.id);
+    // The unique claim of a deleted person is free again.
+    await store.nodes.Person.create({
+      email: `${writer}-deleted`,
+      name: "again",
+    });
+
+    const people = await store.nodes.Person.find();
+    const before = await store.asOfRecorded(anchor).nodes.Person.scan();
+    const emails = before.data.map((person) => person.email);
+    if (
+      !emails.includes("first") ||
+      emails.some((email) => email.startsWith(writer))
+    )
+      throw new Error(`Wrong history before ${writer}: ${emails.join(", ")}`);
+    const edges = await store.edges.knows.find();
+    if (edges.filter((edge) => edge.since === writer).length !== 1)
+      throw new Error(`Expected one edge of ${writer}`);
+    return {
+      opened: true,
+      people: people
+        .map((person) => `${person.email}=${person.name}`)
+        .toSorted(),
+    };
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== "BaseSchemaMigrationError")
+      throw error;
+    return {
+      opened: false,
+      reason: (error as Error & { details?: { reason?: unknown } }).details
+        ?.reason,
+    };
+  } finally {
+    await backend?.close();
+  }
+}
