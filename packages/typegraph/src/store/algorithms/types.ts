@@ -68,8 +68,8 @@ export type SemanticAlgorithmOptions = Readonly<{
   /**
    * When `true`, collapses `sameAs`-equivalent entities through
    * `identityClosure` onto their canonical `(class_kind, class_id)` vertex.
-   * Supported in `"current"` and `"asOf"` valid-time modes without a
-   * `recordedAsOf` coordinate; refused with `ConfigurationError` otherwise.
+   * Supported strictly in `"current"` valid-time mode without `asOf` or
+   * `recordedAsOf`; refused with `ConfigurationError` otherwise.
    */
   resolveIdentity?: boolean | undefined;
 }>;

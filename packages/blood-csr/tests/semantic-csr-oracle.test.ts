@@ -15,7 +15,7 @@ import {
   type WeaklyConnectedComponentMembership,
 } from "@nicia-ai/typegraph/store";
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -904,7 +904,25 @@ describe("Blood WASM Semantic CSR Differential Oracle", () => {
       );
       await baseStore.edges.knows.create(a, b, { weight: 1 }, { id: "e1" });
 
-      // Refusal contract: resolveIdentity on includeTombstones or all throws ConfigurationError
+      // Refusal contract: resolveIdentity on asOf, includeTombstones, or includeEnded throws ConfigurationError
+      await expect(
+        baseStore.algorithms.reachable("a", {
+          edges: ["knows"],
+          temporalMode: "asOf",
+          asOf: "2025-01-01T00:00:00.000Z",
+          resolveIdentity: true,
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+
+      await expect(
+        fastStore.algorithms.reachable("a", {
+          edges: ["knows"],
+          temporalMode: "asOf",
+          asOf: "2025-01-01T00:00:00.000Z",
+          resolveIdentity: true,
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+
       await expect(
         baseStore.algorithms.reachable("a", {
           edges: ["knows"],
@@ -936,6 +954,59 @@ describe("Blood WASM Semantic CSR Differential Oracle", () => {
         }),
       ).rejects.toBeInstanceOf(GraphAlgorithmConvergenceError);
     } finally {
+      await backend.close();
+    }
+  });
+
+  it("invalidates cached CSR in auto mode without a journal when an edge validTo expires", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-06-01T00:00:00.000Z"));
+    const { backend } = createLocalSqliteBackend();
+    await backend.bootstrapTables?.();
+    const baseStore = createStore(SemanticGraph, backend);
+    const { store: fastStore, accelerator } = withBloodCsr(baseStore);
+
+    try {
+      const a = await baseStore.nodes.Person.create(
+        { label: "A" },
+        { id: "a" },
+      );
+      const b = await baseStore.nodes.Person.create(
+        { label: "B" },
+        { id: "b" },
+      );
+      await baseStore.edges.knows.create(
+        a,
+        b,
+        { weight: 1 },
+        { id: "e_expiring", validTo: "2026-06-01T00:01:00.000Z" },
+      );
+
+      // Before expiry: edge is visible and CSR hydrates once
+      expect(
+        await fastStore.algorithms.canReach("a", "b", { edges: ["knows"] }),
+      ).toBe(true);
+      expect(accelerator.stats().hydrations).toBe(1);
+
+      // Still before expiry: O(1) fingerprint cache hit
+      vi.setSystemTime(new Date("2026-06-01T00:00:30.000Z"));
+      expect(
+        await fastStore.algorithms.canReach("a", "b", { edges: ["knows"] }),
+      ).toBe(true);
+      expect(accelerator.stats().hydrations).toBe(1);
+      expect(accelerator.stats().cacheHits).toBe(1);
+
+      // Advance clock past validTo with NO database writes: fingerprint detects expiry and re-hydrates
+      vi.setSystemTime(new Date("2026-06-01T00:02:00.000Z"));
+      expect(
+        await fastStore.algorithms.canReach("a", "b", { edges: ["knows"] }),
+      ).toBe(false);
+      expect(
+        await baseStore.algorithms.canReach("a", "b", { edges: ["knows"] }),
+      ).toBe(false);
+      expect(accelerator.stats().hydrations).toBe(2);
+    } finally {
+      vi.useRealTimers();
       await backend.close();
     }
   });

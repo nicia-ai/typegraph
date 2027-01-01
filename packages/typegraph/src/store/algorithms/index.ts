@@ -544,7 +544,6 @@ export function createGraphAlgorithms<G extends GraphDef>(
 
 export {
   type AcceleratableStore,
-  accelerateStoreAlgorithms,
   type AcceleratorEdgeRow,
   type AcceleratorGraphSnapshot,
   type AcceleratorIdentityClosureRow,

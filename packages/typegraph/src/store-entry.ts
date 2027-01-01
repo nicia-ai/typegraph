@@ -134,7 +134,6 @@ export {
 } from "./store";
 export {
   type AcceleratableStore,
-  accelerateStoreAlgorithms,
   type AcceleratorEdgeRow,
   type AcceleratorGraphSnapshot,
   type AcceleratorIdentityClosureRow,

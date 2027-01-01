@@ -61,6 +61,7 @@ function fingerprintsEqual(
     left.nodeMaxUpdatedAt === right.nodeMaxUpdatedAt &&
     left.edgeCount === right.edgeCount &&
     left.edgeMaxUpdatedAt === right.edgeMaxUpdatedAt &&
+    left.edgePropsLengthSum === right.edgePropsLengthSum &&
     left.identityCount === right.identityCount
   );
 }

@@ -2698,6 +2698,32 @@ describe("store.algorithms", () => {
       ).rejects.toBeInstanceOf(ConfigurationError);
     });
 
+    it("refuses resolveIdentity outside current mode including asOf", async () => {
+      await expect(
+        store.algorithms.reachable(ids.alice, {
+          edges: ["knows"],
+          temporalMode: "asOf",
+          asOf: "2025-01-01T00:00:00.000Z",
+          resolveIdentity: true,
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+      await expect(
+        store.algorithms.shortestPath(ids.alice, ids.bob, {
+          edges: ["knows"],
+          temporalMode: "asOf",
+          asOf: "2025-01-01T00:00:00.000Z",
+          resolveIdentity: true,
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+      await expect(
+        store.algorithms.degree(ids.alice, {
+          edges: ["knows"],
+          temporalMode: "includeEnded",
+          resolveIdentity: true,
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+    });
+
     it("rejects malformed workingMemory values across iterative algorithms", async () => {
       // SET LOCAL work_mem cannot take arbitrary text, so the option accepts
       // only <digits><kB|MB|GB> — no spaces, fractions, lowercase units, or

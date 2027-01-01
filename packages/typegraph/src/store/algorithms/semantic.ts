@@ -28,9 +28,10 @@ export type OrientedEdgeKinds = Readonly<{
  * Validates that requested semantic options can be honored at the resolved
  * temporal coordinate.
  *
- * `resolveIdentity` relies on live `identityClosure` and is supported in
- * `"current"` and `"asOf"` valid-time modes without a `recordedAsOf` pin;
- * unsupported coordinates are refused explicitly rather than ignored.
+ * `resolveIdentity` relies on live `identityClosure`, which materializes only
+ * the `"current"` coordinate's equivalence classes; historical `"asOf"`,
+ * `"includeEnded"`, `"includeTombstones"`, and `recordedAsOf` coordinates are
+ * refused explicitly rather than ignored.
  */
 export function assertSemanticOptionsSupported(
   ctx: Pick<AlgorithmContext, "defaultTemporalMode">,
@@ -49,23 +50,24 @@ export function assertSemanticOptionsSupported(
       },
       {
         suggestion:
-          "Run resolveIdentity on the live store in current or asOf valid-time mode, or omit resolveIdentity on recorded views.",
+          'Run resolveIdentity on the live store in "current" temporal mode, or omit resolveIdentity on recorded views.',
       },
     );
   }
 
   const mode = options.temporalMode ?? ctx.defaultTemporalMode;
-  if (mode !== "current" && mode !== "asOf") {
+  if (mode !== "current" || options.asOf !== undefined) {
     throw new ConfigurationError(
-      `${algorithm} with resolveIdentity: true is only supported in "current" and "asOf" temporal modes, got "${mode}".`,
+      `${algorithm} with resolveIdentity: true is only supported in "current" temporal mode without asOf, got "${mode}".`,
       {
         code: "ALGORITHM_IDENTITY_TEMPORAL_MODE_UNSUPPORTED",
         algorithm,
         temporalMode: mode,
+        ...(options.asOf === undefined ? {} : { asOf: options.asOf }),
       },
       {
         suggestion:
-          'Use temporalMode: "current" or "asOf" when resolveIdentity is enabled.',
+          'Use temporalMode: "current" without asOf when resolveIdentity is enabled.',
       },
     );
   }

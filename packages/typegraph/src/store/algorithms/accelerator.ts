@@ -1,3 +1,8 @@
+import {
+  type GraphBackend,
+  runOptionallyInTransaction,
+  type TransactionBackend,
+} from "../../backend/types";
 import type { GraphDef } from "../../core/define-graph";
 import {
   resolveRevisionChangesTableName,
@@ -11,6 +16,7 @@ import {
 import { sql } from "../../query/sql-fragment";
 import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import type { KindRegistry } from "../../registry/kind-registry";
+import { isMissingTableError } from "../../utils/sql-errors";
 import {
   type STORE_RUNTIME,
   storeBackend,
@@ -187,9 +193,6 @@ export function withGraphAccelerator<
   });
 }
 
-/** Alias for {@link withGraphAccelerator}. */
-export const accelerateStoreAlgorithms = withGraphAccelerator;
-
 export type AcceleratorNodeRow = Readonly<{
   id: string;
   kind: string;
@@ -243,22 +246,28 @@ export type AcceleratorLiveFingerprint = Readonly<{
   nodeMaxUpdatedAt: string;
   edgeCount: number;
   edgeMaxUpdatedAt: string;
+  edgePropsLengthSum: number;
   identityCount: number;
 }>;
 
+type ReadSqlTarget = Pick<GraphBackend | TransactionBackend, "execute">;
+
 async function readIdentityClosureSafe(
   ctx: AlgorithmContext,
+  target: ReadSqlTarget = ctx.backend,
 ): Promise<readonly AcceleratorIdentityClosureRow[]> {
+  if (ctx.registry.identity === undefined) return [];
   try {
-    return await ctx.backend.execute<AcceleratorIdentityClosureRow>(
+    return await target.execute<AcceleratorIdentityClosureRow>(
       asCompiledReadRowsSql(sql`
         SELECT member_kind, member_id, class_kind, class_id
         FROM ${ctx.schema.identityClosureTable}
         WHERE graph_id = ${ctx.graphId}
       `),
     );
-  } catch {
-    return [];
+  } catch (error) {
+    if (isMissingTableError(error)) return [];
+    throw error;
   }
 }
 
@@ -302,40 +311,54 @@ export async function readAcceleratorGraphSnapshot(
     };
   });
 
-  let revision = 0n;
-  let journalRowCount = 0;
-  if (journalReady) {
-    const revRows = await ctx.backend.execute<
-      Readonly<{ max_rev: number | string | null; row_cnt: number | string }>
-    >(
-      asCompiledReadRowsSql(sql`
-        SELECT
-          COALESCE(MAX(revision), 0) AS max_rev,
-          COUNT(*) AS row_cnt
-        FROM ${revisionTable}
-        WHERE graph_id = ${ctx.graphId}
-      `),
-    );
-    revision = BigInt(revRows[0]?.max_rev ?? 0);
-    journalRowCount = Number(revRows[0]?.row_cnt ?? 0);
-  }
+  return runOptionallyInTransaction(
+    ctx.backend,
+    async (target) => {
+      let revision = 0n;
+      let journalRowCount = 0;
+      if (journalReady) {
+        const revRows = await target.execute<
+          Readonly<{
+            max_rev: number | string | null;
+            row_cnt: number | string;
+          }>
+        >(
+          asCompiledReadRowsSql(sql`
+            SELECT
+              COALESCE(MAX(revision), 0) AS max_rev,
+              COUNT(*) AS row_cnt
+            FROM ${revisionTable}
+            WHERE graph_id = ${ctx.graphId}
+          `),
+        );
+        revision = BigInt(revRows[0]?.max_rev ?? 0);
+        journalRowCount = Number(revRows[0]?.row_cnt ?? 0);
+      }
 
-  const nodes = await ctx.backend.execute<AcceleratorNodeRow>(
-    asCompiledReadRowsSql(queries.nodesQuery),
-  );
-  const edges = await ctx.backend.execute<AcceleratorEdgeRow>(
-    asCompiledReadRowsSql(queries.edgesQuery),
-  );
-  const identityClosure = await readIdentityClosureSafe(ctx);
+      const nodes = await target.execute<AcceleratorNodeRow>(
+        asCompiledReadRowsSql(queries.nodesQuery),
+      );
+      const edges = await target.execute<AcceleratorEdgeRow>(
+        asCompiledReadRowsSql(queries.edgesQuery),
+      );
+      const identityClosure = await readIdentityClosureSafe(ctx, target);
 
-  return {
-    revision,
-    journalRowCount,
-    journalReady,
-    nodes,
-    edges,
-    identityClosure,
-  };
+      return {
+        revision,
+        journalRowCount,
+        journalReady,
+        nodes,
+        edges,
+        identityClosure,
+      };
+    },
+    {
+      transaction: {
+        isolationLevel: "repeatable_read",
+        accessMode: "read_only",
+      },
+    },
+  );
 }
 
 /**
@@ -414,66 +437,78 @@ export async function readAcceleratorRevisionDelta(
   };
 }
 
-/** Point-reads current visible node rows by `(kind, id)` pairs for delta sync. */
+/** Batched read of current visible node rows by `(kind, id)` pairs for delta sync. */
 export async function readAcceleratorNodesByKeys(
   ctx: AlgorithmContext,
   keys: readonly Readonly<{ kind: string; id: string }>[],
 ): Promise<readonly AcceleratorNodeRow[]> {
   if (keys.length === 0) return [];
-  const results: AcceleratorNodeRow[] = [];
-  const now = currentReadInstant();
-  const nodeFilter = compileTemporalFilter({
-    mode: "current",
-    tableAlias: "n",
-    currentTimestamp: now,
-  });
-  for (const key of keys) {
-    const rows = await ctx.backend.execute<AcceleratorNodeRow>(
-      asCompiledReadRowsSql(sql`
-        SELECT n.id, n.kind
-        FROM ${ctx.schema.nodesTable} n
-        WHERE n.graph_id = ${ctx.graphId}
-          AND n.kind = ${key.kind}
-          AND n.id = ${key.id}
-          AND ${nodeFilter}
-        LIMIT 1
-      `),
+  const uniqueIds = [...new Set(keys.map((key) => key.id))];
+  const requestedKeys = new Set(
+    keys.map((key) => JSON.stringify([key.kind, key.id])),
+  );
+  const query = withPinnedReadInstant(() => {
+    const nodeFilter = compileTemporalFilter({
+      mode: "current",
+      tableAlias: "n",
+      currentTimestamp: currentReadInstant(),
+    });
+    const idFilter = ctx.dialect.inListParameter(
+      sql`n.id`,
+      sql`${ctx.dialect.packListValue(uniqueIds)}`,
+      { negated: false, elementType: undefined },
     );
-    const first = rows[0];
-    if (first !== undefined) results.push(first);
-  }
-  return results;
+    return sql`
+      SELECT n.id, n.kind
+      FROM ${ctx.schema.nodesTable} n
+      WHERE n.graph_id = ${ctx.graphId}
+        AND ${idFilter}
+        AND ${nodeFilter}
+    `;
+  });
+  const rows = await ctx.backend.execute<AcceleratorNodeRow>(
+    asCompiledReadRowsSql(query),
+  );
+  return rows.filter((row) =>
+    requestedKeys.has(JSON.stringify([row.kind, row.id])),
+  );
 }
 
-/** Point-reads current visible edge rows by `(kind, id)` pairs for delta sync. */
+/** Batched read of current visible edge rows by `(kind, id)` pairs for delta sync. */
 export async function readAcceleratorEdgesByKeys(
   ctx: AlgorithmContext,
   keys: readonly Readonly<{ kind: string; id: string }>[],
 ): Promise<readonly AcceleratorEdgeRow[]> {
   if (keys.length === 0) return [];
-  const results: AcceleratorEdgeRow[] = [];
-  const now = currentReadInstant();
-  const edgeFilter = compileTemporalFilter({
-    mode: "current",
-    tableAlias: "e",
-    currentTimestamp: now,
-  });
-  for (const key of keys) {
-    const rows = await ctx.backend.execute<AcceleratorEdgeRow>(
-      asCompiledReadRowsSql(sql`
-        SELECT e.id, e.kind, e.from_kind, e.from_id, e.to_kind, e.to_id, e.props
-        FROM ${ctx.schema.edgesTable} e
-        WHERE e.graph_id = ${ctx.graphId}
-          AND e.kind = ${key.kind}
-          AND e.id = ${key.id}
-          AND ${edgeFilter}
-        LIMIT 1
-      `),
+  const uniqueIds = [...new Set(keys.map((key) => key.id))];
+  const requestedKeys = new Set(
+    keys.map((key) => JSON.stringify([key.kind, key.id])),
+  );
+  const query = withPinnedReadInstant(() => {
+    const edgeFilter = compileTemporalFilter({
+      mode: "current",
+      tableAlias: "e",
+      currentTimestamp: currentReadInstant(),
+    });
+    const idFilter = ctx.dialect.inListParameter(
+      sql`e.id`,
+      sql`${ctx.dialect.packListValue(uniqueIds)}`,
+      { negated: false, elementType: undefined },
     );
-    const first = rows[0];
-    if (first !== undefined) results.push(first);
-  }
-  return results;
+    return sql`
+      SELECT e.id, e.kind, e.from_kind, e.from_id, e.to_kind, e.to_id, e.props
+      FROM ${ctx.schema.edgesTable} e
+      WHERE e.graph_id = ${ctx.graphId}
+        AND ${idFilter}
+        AND ${edgeFilter}
+    `;
+  });
+  const rows = await ctx.backend.execute<AcceleratorEdgeRow>(
+    asCompiledReadRowsSql(query),
+  );
+  return rows.filter((row) =>
+    requestedKeys.has(JSON.stringify([row.kind, row.id])),
+  );
 }
 
 /** Reads the current `identityClosure` table for delta sync after identity writes. */
@@ -484,58 +519,77 @@ export async function readAcceleratorIdentityClosure(
 }
 
 /**
- * Lightweight aggregate fingerprint for detecting mutations on stores without
- * the `revisionChanges` journal installed.
+ * Lightweight aggregate fingerprint for detecting mutations or valid-time
+ * boundary crossings on stores without the `revisionChanges` journal installed.
  */
 export async function readAcceleratorLiveFingerprint(
   ctx: AlgorithmContext,
 ): Promise<AcceleratorLiveFingerprint> {
+  const queries = withPinnedReadInstant(() => {
+    const now = currentReadInstant();
+    const nodeFilter = compileTemporalFilter({
+      mode: "current",
+      tableAlias: "n",
+      currentTimestamp: now,
+    });
+    const edgeFilter = compileTemporalFilter({
+      mode: "current",
+      tableAlias: "e",
+      currentTimestamp: now,
+    });
+    return {
+      nodesQuery: sql`
+        SELECT
+          COUNT(*) AS cnt,
+          COALESCE(SUM(n.version), 0) AS vsum,
+          COALESCE(MAX(n.updated_at), '') AS max_upd
+        FROM ${ctx.schema.nodesTable} n
+        WHERE n.graph_id = ${ctx.graphId}
+          AND ${nodeFilter}
+      `,
+      edgesQuery: sql`
+        SELECT
+          COUNT(*) AS cnt,
+          COALESCE(MAX(e.updated_at), '') AS max_upd,
+          COALESCE(SUM(LENGTH(e.props)), 0) AS props_len_sum
+        FROM ${ctx.schema.edgesTable} e
+        WHERE e.graph_id = ${ctx.graphId}
+          AND ${edgeFilter}
+      `,
+    };
+  });
+
   const nodeRows = await ctx.backend.execute<
     Readonly<{
       cnt: number | string;
       vsum: number | string | null;
       max_upd: string | null;
     }>
-  >(
-    asCompiledReadRowsSql(sql`
-      SELECT
-        COUNT(*) AS cnt,
-        COALESCE(SUM(version), 0) AS vsum,
-        COALESCE(MAX(updated_at), '') AS max_upd
-      FROM ${ctx.schema.nodesTable}
-      WHERE graph_id = ${ctx.graphId}
-        AND deleted_at IS NULL
-    `),
-  );
+  >(asCompiledReadRowsSql(queries.nodesQuery));
   const edgeRows = await ctx.backend.execute<
     Readonly<{
       cnt: number | string;
       max_upd: string | null;
+      props_len_sum: number | string | null;
     }>
-  >(
-    asCompiledReadRowsSql(sql`
-      SELECT
-        COUNT(*) AS cnt,
-        COALESCE(MAX(updated_at), '') AS max_upd
-      FROM ${ctx.schema.edgesTable}
-      WHERE graph_id = ${ctx.graphId}
-        AND deleted_at IS NULL
-    `),
-  );
-  let identityCount: number;
-  try {
-    const idRows = await ctx.backend.execute<
-      Readonly<{ cnt: number | string }>
-    >(
-      asCompiledReadRowsSql(sql`
-        SELECT COUNT(*) AS cnt
-        FROM ${ctx.schema.identityClosureTable}
-        WHERE graph_id = ${ctx.graphId}
-      `),
-    );
-    identityCount = Number(idRows[0]?.cnt ?? 0);
-  } catch {
-    identityCount = 0;
+  >(asCompiledReadRowsSql(queries.edgesQuery));
+
+  let identityCount = 0;
+  if (ctx.registry.identity !== undefined) {
+    try {
+      const idRows = await ctx.backend.execute<
+        Readonly<{ cnt: number | string }>
+      >(
+        asCompiledReadRowsSql(sql`
+          SELECT COUNT(*) AS cnt
+          FROM ${ctx.schema.identityClosureTable}
+          WHERE graph_id = ${ctx.graphId}
+        `),
+      );
+      identityCount = Number(idRows[0]?.cnt ?? 0);
+    } catch (error) {
+      if (!isMissingTableError(error)) throw error;
+    }
   }
 
   return {
@@ -544,6 +598,7 @@ export async function readAcceleratorLiveFingerprint(
     nodeMaxUpdatedAt: nodeRows[0]?.max_upd ?? "",
     edgeCount: Number(edgeRows[0]?.cnt ?? 0),
     edgeMaxUpdatedAt: edgeRows[0]?.max_upd ?? "",
+    edgePropsLengthSum: Number(edgeRows[0]?.props_len_sum ?? 0),
     identityCount,
   };
 }

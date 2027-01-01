@@ -255,7 +255,6 @@ export { StoreAnalysisCursorStaleError } from "./store-analysis";
 // Graph algorithm accelerator & semantic helpers
 export {
   type AcceleratableStore,
-  accelerateStoreAlgorithms,
   type AcceleratorEdgeRow,
   type AcceleratorGraphSnapshot,
   type AcceleratorIdentityClosureRow,

@@ -216,7 +216,7 @@ export type RawSccEntry = Readonly<{
   size: number;
   hasCycle: boolean;
 }>;
-export type RawCycleRecord = Readonly<{
+type RawCycleRecord = Readonly<{
   nodes: readonly number[];
   edges: readonly number[];
 }>;
