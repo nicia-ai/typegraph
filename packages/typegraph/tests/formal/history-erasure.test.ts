@@ -434,13 +434,11 @@ async function exercise(
       case "erase":
       case "eraseWithOther": {
         const other = name === "eraseWithOther";
-        const revision = await eraseRecordedHistory(
-          writer,
-          backend,
-          SUBJECT,
+        const revision = await eraseRecordedHistory(writer, backend, SUBJECT, {
+          deletedEdges: [LINK],
           // The first other node has no edge, so nothing dangles.
-          other ? { alsoDelete: { kind: "Item", id: "other-1" } } : {},
-        );
+          ...(other ? { alsoDelete: { kind: "Item", id: "other-1" } } : {}),
+        });
         // The helper takes the lock and reads before it writes, and nothing
         // it did is visible until it commits.
         for (const action of ["EraseLock", "EraseFind"])
@@ -804,6 +802,21 @@ describe("HistoryErasure conformance", () => {
         const run = await exercise(schedule);
         expectConforms(run, schedule);
         expect(run.outcome).toBe(outcome);
+      }
+    },
+  );
+
+  // The usual order: the subject is deleted first and its history erased later.
+  // A graph that only keeps a journal has no row left that names its edges.
+  it.each(["reader", "journal", "fence"] as const)(
+    "erases a subject that was deleted earlier, beside a %s",
+    async (role) => {
+      const setup = ["link", "delete", "eraseWithOther"] as const;
+      for (let back = 0; back <= setup.length; back += 1) {
+        const schedule = scheduleOf(role, setup, [], back);
+        const run = await exercise(schedule);
+        expectConforms(run, schedule);
+        expect(run.outcome).toBe(back === 0 ? "bounded" : "unbounded");
       }
     },
   );

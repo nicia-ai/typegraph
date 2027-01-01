@@ -35,6 +35,12 @@ export type EraseOptions = Readonly<{
    * is kept, so the erasing revision keeps a recorded row.
    */
   alsoDelete?: NodeKey;
+  /**
+   * Edges of the subject that were deleted before. The journal names an edge
+   * without its endpoints, so a graph that keeps no history holds nothing that
+   * ties their entries to the subject.
+   */
+  deletedEdges?: readonly string[];
   /** What a failing control leaves out. */
   without?: "floor";
 }>;
@@ -90,7 +96,12 @@ export async function eraseRecordedHistory(
       ...(await remove(schema.nodesTable, isNode(subject))),
       ...(await remove(schema.recordedNodesTable, isNode(subject))),
     ];
-    const edgeIds = [...new Set(edges.map((edge) => edge.id))];
+    const edgeIds = [
+      ...new Set([
+        ...edges.map((edge) => edge.id),
+        ...(options.deletedEdges ?? []),
+      ]),
+    ];
     const entries = [
       ...(await remove(journal, sql`entity = 'node' AND ${isNode(subject)}`)),
       ...(edgeIds.length === 0 ?
