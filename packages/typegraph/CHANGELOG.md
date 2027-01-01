@@ -2,6 +2,31 @@
 
 ## 0.78.0
 
+### Highlights
+
+**Erase a node and its history.** `store.erase(references)` hard-deletes nodes and removes every recorded version of them and their edges, their revision journal entries, and their identity assertions and transition log entries. It works in one transaction, accepts nodes that were deleted before, and returns a report of what it removed and which other places in the database can hold copies. `redactStoreOperation()` removes the payload of a stored durable operation without making its key usable again. The new [Erasing Data](https://typegraph.dev/erasing-data) page is a runbook for what TypeGraph cannot reach, such as branches, exports, backups and the database's own files. TypeGraph does not decide what a regulation requires.
+
+**Indexes on shared property names work on PostgreSQL.** An index on a number or boolean property no longer makes writes of other kinds fail when they store text under the same name. Date properties can be indexed, and `bulkFindByIndex` now uses the declared index instead of reading every node of the kind. Number and boolean indexes must be rebuilt once: see the first upgrade note.
+
+**Several totals from one query.** `count`, `countDistinct`, `sum`, `avg`, `min` and `max` accept a `where` predicate that limits that one aggregate.
+
+**Open a SQLite file without writing to it.** `openMode: "read-only"` runs no DDL, no write pragma and no migration, and refuses every write before a statement is sent.
+
+**Updates and merges keep what they should.** An update no longer runs a schema transform again on properties it does not state. `mergeIncremental()` refuses to overwrite a row that another writer replaced while the merge was being planned. Graph algorithms honor the kind of the node you name, and `degree()` counts only edges whose endpoints are visible.
+
+### Upgrade notes
+
+- **Rebuild number and boolean indexes on PostgreSQL.** Until you do, queries do not use them: results stay correct, but each such query reads every node or edge of the kind. `store.materializeIndexes()` reports each one as `failed` and never drops it. Follow [the rebuild steps](https://typegraph.dev/performance/indexes#rebuilding-number-and-boolean-indexes-on-postgresql), which avoid a slow period. SQLite is not affected.
+- **Adopt base-schema version 10.** Run `createStoreWithSchema()` or `backend.adoptBaseSchema()` once with DDL privileges. It adds one nullable column and rewrites no rows. Adoption is one-way: earlier releases then refuse the database on their schema-checking entry points.
+- **Upgrade every process that shares a database before the first `store.erase()`.** An earlier release does not see that history was removed, so it can report too few changes and merge an erased node back.
+- **Run `store.materializeIndexes()` if you already declare an index on a date property on PostgreSQL.** Until it is built, queries on that property are slower than before. A stored date without a UTC offset makes the build report `failed`: write a `Date` to the property to repair the row.
+- **State the property, or make its transform idempotent, when an update is refused with `STORED_PROPERTY_NOT_PRESERVED`.** An object-level `.overwrite()` that computes one property from others needs them stated together.
+- **Expect smaller numbers from `degree()`** where edges lead to nodes outside their validity window. Pass `temporalMode: "includeEnded"` to count edges whatever the validity window.
+- **Pass registered kinds to graph algorithms.** A reference whose `kind` is not in the graph is refused with `KindNotFoundError`; the kind was ignored before.
+- **Run a merge again when `mergeIncremental()` throws `BaseVersionMismatchError`.** It is now also thrown when a row changed or was replaced during planning.
+- **Extend exhaustive switches.** `LocalSqliteOpenMode` has the member `"read-only"`, and identity history completeness has the reason `"erased"`.
+- **Custom engine profiles** that replace `baseSchemaRuntime` must supply `ensureRecordedErasureFloorStorage`.
+
 ### Minor Changes
 
 - [#1121](https://github.com/nicia-ai/typegraph/pull/1121) [`ad02fac`](https://github.com/nicia-ai/typegraph/commit/ad02fac20488e698545d3c4df81645ecf5bb55c2) Thanks [@pdlug](https://github.com/pdlug)! - `count`, `countDistinct`, `sum`, `avg`, `min`, and `max` accept a `where` predicate that limits that one aggregate, so several totals come from one query: `aggregate({ all: count("p"), highRisk: count("p", { where: (p) => p.isHighRisk.eq(true) }) })`. The callback is typed by the alias it aggregates, accepts `param()` in prepared queries, and also works in the `having()` helpers. Results are the same on SQLite and PostgreSQL, and match a separate query with the predicate in `whereNode()`.
