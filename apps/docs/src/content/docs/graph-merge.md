@@ -3028,6 +3028,7 @@ manufacture a recorded anchor. Evidence is immutable and retained until
 its outcomes. There is no background expiry, prune API, or delivery-acknowledgement
 workflow for ordinary Store evidence. Archive any outcomes you need before
 clearing; durable branch hosts retain their separate delivery/destruction rules.
+The one exception to immutability is [redaction](#removing-personal-data-from-stored-operations).
 
 Bundled SQLite and PostgreSQL backends support this after base-schema version 8
 is installed. Custom backends must declare and honor
@@ -3035,6 +3036,66 @@ is installed. Custom backends must declare and honor
 observed transaction/fence guarantees. Unsupported backends refuse before the
 callback. Engine-native stores retain their existing revision-origin refusal;
 this API does not invent a TypeGraph origin for an opaque engine allocation.
+
+#### Removing personal data from stored operations
+
+Stored evidence can quote nodes that you later erase, and
+[`store.erase()`](/schemas-stores/#storeerasereferences) does not reach it. Do not delete the row
+yourself: a retry of its key would apply the mutation again and write the erased data back. Redact the
+operation instead:
+
+```typescript
+import {
+  listStoreOperationsQuoting,
+  redactStoreOperation,
+  type StoreOperationLookup,
+  unwrap,
+} from "@nicia-ai/typegraph/graph-merge";
+
+await store.erase([{ kind: "Person", id: personId }]);
+
+let after: StoreOperationLookup | undefined;
+for (let more = true; more; ) {
+  const page = unwrap(await listStoreOperationsQuoting(store, { ids: [personId], after }));
+  for (const operation of page.operations) {
+    unwrap(await redactStoreOperation(store, operation));
+  }
+  after = page.operations.at(-1);
+  more = page.hasMore;
+}
+```
+
+`redactStoreOperation` overwrites the metadata, mutation, result, receipt and payload digest. The digest
+goes too, because a small payload can be found from it by guessing. The idempotency key, the graph id and
+the allocation target stay: **never put personal data in an idempotency key**. The outcome is `"redacted"`,
+`"already-redacted"`, or `"absent"` when no operation has the key, in which case nothing is written.
+
+Afterwards `operateStore` refuses the key with `DurableOperationRedactedError` (`code`
+`"GRAPH_MERGE_OPERATION_REDACTED"`), whatever the payload, and does not run the callback.
+`getStoreOperation` returns the same error rather than `undefined`, which would mean that no operation is
+stored. Processes still running an earlier release refuse the key as well, with
+`DurableOperationEvidenceError`.
+
+A redaction takes the same schema fence and graph write lock as `operateStore`. An attempt that is in
+flight commits first, and its evidence is then redacted. A first attempt that starts after the redaction
+reported `"absent"` is not stopped, so stop the producer and delete your own persisted copies of the
+request as well.
+
+`listStoreOperationsQuoting` finds each operation whose evidence contains one of `ids` as a whole string or
+object key, at any depth, including operations of an allocation that `rotateAllocationOwner()` retired. It
+leaves redacted operations out. Know its limits:
+
+- It **does not find other data about a node**, such as a name or an e-mail address in the `mutation` or
+  `result`. Pass such a value in `ids` to find operations that hold exactly that string. Text that merely
+  contains it is not found.
+- An id has no kind here, so an operation that uses the same text for something else is listed too. Look at
+  the evidence with `getStoreOperation` before you redact if that can happen.
+- It returns at most `limit` operations per page (100 unless stated, 1000 at most) and reads the evidence of
+  every operation it passes over. It takes no lock: call it after `store.erase()` has returned, so that
+  operations that were in flight are stored.
+
+Evidence of [durable branch operations](#durable-host-native-branches) is not reached by either function. It
+lives with its branch until the branch is destroyed.
 
 ### Exact application receipts
 

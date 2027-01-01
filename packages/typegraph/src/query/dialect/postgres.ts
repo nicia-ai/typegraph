@@ -412,6 +412,10 @@ export const postgresDialect: BuiltinDialectAdapter = {
     return sql`EXISTS (SELECT 1 FROM (SELECT jsonb_path_query(${column}, '$.**') AS value) AS held WHERE held.value IN (SELECT jsonb_array_elements(${values}::jsonb)))`;
   },
 
+  textContainsAny(column, values) {
+    return sql`EXISTS (SELECT 1 FROM jsonb_array_elements_text(${values}::jsonb) AS sought(value) WHERE strpos(${column}, sought.value) > 0)`;
+  },
+
   analyzeTemporaryTable(table) {
     return sql`ANALYZE ${table}`;
   },

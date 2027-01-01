@@ -113,6 +113,7 @@ export {
   DurableOperationError,
   DurableOperationEvidenceError,
   DurableOperationOwnerMismatchError,
+  DurableOperationRedactedError,
   DurableOperationRequestError,
   DurableOperationUnsupportedError,
   IdentityMergeConflictError,
@@ -262,11 +263,15 @@ export type {
 export {
   captureStoreOperationTarget,
   getStoreOperation,
+  listStoreOperationsQuoting,
   operateStore,
+  redactStoreOperation,
   type StoreOperationApply,
   type StoreOperationEvidence,
   type StoreOperationLookup,
   type StoreOperationOutcome,
+  type StoreOperationQuotes,
+  type StoreOperationRedaction,
   type StoreOperationRequest,
   type StoreOperationTarget,
 } from "./store-operation";
