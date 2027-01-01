@@ -1,7 +1,34 @@
-// Binary Snapshot Codec (.tgcsr format, magic "TGCSR001").
-// Little-endian packed arrays for instant cold-start hydration in Durable Objects & Workers.
+// Self-contained 16-byte-aligned .tgcsr v2 ("TGCSR002") binary snapshot codec.
+// Zero JSON, zero external string tables — includes UTF-8 arena, topology Double-CSR,
+// identity canonical map, audited weight columns, and SIMD128 SQ8 vector columns.
 
-pub const SNAPSHOT_HEADER_BYTES: u64 = 36u64
+pub const SNAPSHOT_V2_HEADER_BYTES: u64 = 64u64
+pub const SNAPSHOT_V2_SECTION_COUNT: u64 = 8u64
+pub const SNAPSHOT_V2_DIR_ENTRY_BYTES: u64 = 16u64
+
+pub const TAG_STR_ARENA: u32 = 1u32
+pub const TAG_KINDS: u32 = 2u32
+pub const TAG_VERTICES: u32 = 3u32
+pub const TAG_FWD_CSR: u32 = 4u32
+pub const TAG_REV_CSR: u32 = 5u32
+pub const TAG_EDGE_META: u32 = 6u32
+pub const TAG_WEIGHTS: u32 = 7u32
+pub const TAG_VECTORS: u32 = 8u32
+
+pub fn align_up_16(pos: u64) -> u64 {
+    let rem = pos % 16u64
+    if rem == 0u64 { pos } else { pos + (16u64 - rem) }
+}
+
+priv fn pad_bytes_to_16(mut buf: std.bytes.Bytes) {
+    let rem = buf.len() % 16u64
+    if rem != 0u64 {
+        let pad = 16u64 - rem
+        for _ in 0u64..pad {
+            buf.push_byte(0u8)
+        }
+    }
+}
 
 pub fn read_u16_le(data: [u8], at: u64) -> Option<u16> {
     if at + 2u64 > data.len() {
@@ -24,10 +51,8 @@ pub fn read_u32_le(data: [u8], at: u64) -> Option<u32> {
 }
 
 pub fn read_u64_le(data: [u8], at: u64) -> Option<u64> {
-    let lo = read_u32_le(data, at)
-    let hi = read_u32_le(data, at + 4u64)
-    let .Some(l) = lo else { return .None }
-    let .Some(h) = hi else { return .None }
+    let .Some(l) = read_u32_le(data, at) else { return .None }
+    let .Some(h) = read_u32_le(data, at + 4u64) else { return .None }
     .Some(l.to_u64() | (h.to_u64() << 32u64))
 }
 
@@ -49,26 +74,42 @@ pub fn push_f64_le(mut out: std.bytes.Bytes, v: f64) {
     out.push_u64_le(std.f64.to_bits(v))
 }
 
+priv fn patch_u32_le(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = (v & 0xFFu32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
 pub fn export_snapshot(mut g: SemanticCsr) -> Vec<u8> {
     if g.delta_edge_count > 0u32 {
         csr_compact(mut g)
     }
+
     let n = g.node_count.to_u64()
     let m = g.base_edge_count.to_u64()
     let slots = g.total_edge_slots.to_u64()
+    let nk_cnt = g.node_kind_offs.len()
+    let ek_cnt = g.edge_kind_offs.len()
+    let wc_cnt = g.weight_columns.len()
+    let vc_cnt = g.vector_columns.len()
     let alive_w = word_count_for(g.node_count)
     let tomb_w = word_count_for(g.total_edge_slots)
 
-    let est = SNAPSHOT_HEADER_BYTES
-        + n * 10u64
+    let est = 256u64
+        + g.str_arena.len()
+        + (nk_cnt + ek_cnt) * 8u64
+        + n * 18u64
         + alive_w * 8u64
         + (n + 1u64) * 8u64
         + m * 28u64
-        + slots * 4u64
+        + slots * 14u64
         + tomb_w * 8u64
+        + wc_cnt * (slots * 9u64 + 32u64)
+        + vc_cnt * (n * 16u64 + 64u64)
     let buf = std.bytes.Bytes.with_capacity(est)
 
-    // Magic "TGCSR001"
+    // Header (64 bytes): magic "TGCSR002"
     buf.push_byte(84u8)
     buf.push_byte(71u8)
     buf.push_byte(67u8)
@@ -76,258 +117,665 @@ pub fn export_snapshot(mut g: SemanticCsr) -> Vec<u8> {
     buf.push_byte(82u8)
     buf.push_byte(48u8)
     buf.push_byte(48u8)
-    buf.push_byte(49u8)
-
-    // Header fields (28 bytes -> total 36 bytes)
+    buf.push_byte(50u8)
     buf.push_u64_le(g.revision)
     buf.push_u32_le(g.node_count)
     buf.push_u32_le(g.base_edge_count)
     buf.push_u32_le(g.total_edge_slots)
-    buf.push_u32_le(alive_w.to_u32())
-    buf.push_u32_le(tomb_w.to_u32())
+    buf.push_u32_le(nk_cnt.to_u32())
+    buf.push_u32_le(ek_cnt.to_u32())
+    buf.push_u32_le(wc_cnt.to_u32())
+    buf.push_u32_le(vc_cnt.to_u32())
+    buf.push_u32_le(g.str_arena.len().to_u32())
+    buf.push_u32_le(g.graph_id_off)
+    buf.push_u32_le(g.graph_id_len)
+    buf.push_u32_le(SNAPSHOT_V2_SECTION_COUNT.to_u32())
+    buf.push_u32_le(0u32)
 
-    // Vertex arrays
+    // Placeholder section directory (8 * 16 = 128 bytes -> offset 192, 16-byte aligned)
+    let tags: Vec<u32> = [
+        TAG_STR_ARENA,
+        TAG_KINDS,
+        TAG_VERTICES,
+        TAG_FWD_CSR,
+        TAG_REV_CSR,
+        TAG_EDGE_META,
+        TAG_WEIGHTS,
+        TAG_VECTORS,
+    ]
+    for i in 0u64..SNAPSHOT_V2_SECTION_COUNT {
+        buf.push_u32_le(tags[i])
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+    }
+
+    let sec_offs = Vec.filled<u32>(SNAPSHOT_V2_SECTION_COUNT, 0u32)
+    let sec_lens = Vec.filled<u32>(SNAPSHOT_V2_SECTION_COUNT, 0u32)
+
+    // Section 0: str_arena
+    pad_bytes_to_16(mut buf)
+    sec_offs[0u64] = buf.len().to_u32()
+    if g.str_arena.len() > 0u64 {
+        buf.push_bytes(g.str_arena.view_of())
+    }
+    sec_lens[0u64] = (buf.len() - sec_offs[0u64].to_u64()).to_u32()
+
+    // Section 1: kinds
+    pad_bytes_to_16(mut buf)
+    sec_offs[1u64] = buf.len().to_u32()
+    for i in 0u64..nk_cnt {
+        buf.push_u32_le(g.node_kind_offs[i])
+        buf.push_u32_le(g.node_kind_lens[i])
+    }
+    for i in 0u64..ek_cnt {
+        buf.push_u32_le(g.edge_kind_offs[i])
+        buf.push_u32_le(g.edge_kind_lens[i])
+    }
+    sec_lens[1u64] = (buf.len() - sec_offs[1u64].to_u64()).to_u32()
+
+    // Section 2: vertices
+    pad_bytes_to_16(mut buf)
+    sec_offs[2u64] = buf.len().to_u32()
     for i in 0u64..n {
         buf.push_u16_le(g.node_kinds[i])
     }
+    pad_bytes_to_16(mut buf)
     for i in 0u64..n {
         buf.push_u32_le(g.canonical_node[i])
     }
+    pad_bytes_to_16(mut buf)
     for i in 0u64..n {
         buf.push_u32_le(g.vertex_rank[i])
     }
+    pad_bytes_to_16(mut buf)
     for i in 0u64..alive_w {
         let w = if i < g.alive_words.len() { g.alive_words[i] } else { 0u64 }
         buf.push_u64_le(w)
     }
+    pad_bytes_to_16(mut buf)
+    for i in 0u64..n {
+        buf.push_u32_le(g.node_id_offs[i])
+    }
+    pad_bytes_to_16(mut buf)
+    for i in 0u64..n {
+        buf.push_u32_le(g.node_id_lens[i])
+    }
+    sec_lens[2u64] = (buf.len() - sec_offs[2u64].to_u64()).to_u32()
 
-    // Forward CSR
+    // Section 3: fwd CSR
+    pad_bytes_to_16(mut buf)
+    sec_offs[3u64] = buf.len().to_u32()
     for i in 0u64..(n + 1u64) {
         buf.push_u32_le(g.fwd_offsets[i])
     }
+    pad_bytes_to_16(mut buf)
     for i in 0u64..m {
         buf.push_u32_le(g.fwd_targets[i])
     }
+    pad_bytes_to_16(mut buf)
     for i in 0u64..m {
         buf.push_u32_le(g.fwd_edge_ids[i])
     }
+    pad_bytes_to_16(mut buf)
     for i in 0u64..m {
         buf.push_u16_le(g.fwd_kinds[i])
     }
+    pad_bytes_to_16(mut buf)
     for i in 0u64..m {
         push_f32_le(mut buf, g.fwd_weights[i])
     }
+    sec_lens[3u64] = (buf.len() - sec_offs[3u64].to_u64()).to_u32()
 
-    // Reverse CSR
+    // Section 4: rev CSR
+    pad_bytes_to_16(mut buf)
+    sec_offs[4u64] = buf.len().to_u32()
     for i in 0u64..(n + 1u64) {
         buf.push_u32_le(g.rev_offsets[i])
     }
+    pad_bytes_to_16(mut buf)
     for i in 0u64..m {
         buf.push_u32_le(g.rev_targets[i])
     }
+    pad_bytes_to_16(mut buf)
     for i in 0u64..m {
         buf.push_u32_le(g.rev_edge_ids[i])
     }
+    pad_bytes_to_16(mut buf)
     for i in 0u64..m {
         buf.push_u16_le(g.rev_kinds[i])
     }
+    pad_bytes_to_16(mut buf)
     for i in 0u64..m {
         push_f32_le(mut buf, g.rev_weights[i])
     }
+    sec_lens[4u64] = (buf.len() - sec_offs[4u64].to_u64()).to_u32()
 
-    // Edge rank & tombstones
+    // Section 5: edge metadata
+    pad_bytes_to_16(mut buf)
+    sec_offs[5u64] = buf.len().to_u32()
     for i in 0u64..slots {
         buf.push_u32_le(g.edge_rank[i])
     }
+    pad_bytes_to_16(mut buf)
     for i in 0u64..tomb_w {
         let w = if i < g.tombstoned_edges.len() { g.tombstoned_edges[i] } else { 0u64 }
         buf.push_u64_le(w)
     }
+    pad_bytes_to_16(mut buf)
+    for i in 0u64..slots {
+        buf.push_u32_le(g.edge_id_offs[i])
+    }
+    pad_bytes_to_16(mut buf)
+    for i in 0u64..slots {
+        buf.push_u32_le(g.edge_id_lens[i])
+    }
+    pad_bytes_to_16(mut buf)
+    for i in 0u64..slots {
+        buf.push_u16_le(g.edge_slot_kinds[i])
+    }
+    sec_lens[5u64] = (buf.len() - sec_offs[5u64].to_u64()).to_u32()
 
-    std.bytes.Bytes.into_vec(move buf)
+    // Section 6: weight columns
+    pad_bytes_to_16(mut buf)
+    sec_offs[6u64] = buf.len().to_u32()
+    for ci in 0u64..wc_cnt {
+        let wc = g.weight_columns[ci]
+        pad_bytes_to_16(mut buf)
+        buf.push_u32_le(wc.name_off)
+        buf.push_u32_le(wc.name_len)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+        for si in 0u64..slots {
+            let v = if si < wc.values.len() { wc.values[si] } else { 0.0f64 }
+            push_f64_le(mut buf, v)
+        }
+        pad_bytes_to_16(mut buf)
+        for si in 0u64..slots {
+            let st = if si < wc.status.len() { wc.status[si] } else { WEIGHT_MISSING }
+            buf.push_byte(st)
+        }
+    }
+    sec_lens[6u64] = (buf.len() - sec_offs[6u64].to_u64()).to_u32()
+
+    // Section 7: SQ8 vector columns
+    pad_bytes_to_16(mut buf)
+    sec_offs[7u64] = buf.len().to_u32()
+    for ci in 0u64..vc_cnt {
+        let vc = g.vector_columns[ci]
+        pad_bytes_to_16(mut buf)
+        // 32-byte aligned column header
+        buf.push_u32_le(vc.field_off)
+        buf.push_u32_le(vc.field_len)
+        buf.push_u32_le(vc.dims)
+        buf.push_u32_le(vc.stride)
+        buf.push_u32_le(vc.default_metric)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+
+        let total_codes = n * vc.stride.to_u64()
+        for k in 0u64..total_codes {
+            let c = if k < vc.sq8_codes.len() { vc.sq8_codes[k] } else { 0i8 }
+            buf.push_byte(c.to_u8())
+        }
+        pad_bytes_to_16(mut buf)
+        for u in 0u64..n {
+            let s = if u < vc.vec_scale.len() { vc.vec_scale[u] } else { 0.0f32 }
+            push_f32_le(mut buf, s)
+        }
+        pad_bytes_to_16(mut buf)
+        for u in 0u64..n {
+            let ns = if u < vc.vec_norm_sq.len() { vc.vec_norm_sq[u] } else { 0.0f32 }
+            push_f32_le(mut buf, ns)
+        }
+        pad_bytes_to_16(mut buf)
+        for wi in 0u64..alive_w {
+            let w = if wi < vc.has_vec_words.len() { vc.has_vec_words[wi] } else { 0u64 }
+            buf.push_u64_le(w)
+        }
+    }
+    sec_lens[7u64] = (buf.len() - sec_offs[7u64].to_u64()).to_u32()
+    pad_bytes_to_16(mut buf)
+
+    let out = std.bytes.Bytes.into_vec(move buf)
+    // Patch section directory entries
+    for i in 0u64..SNAPSHOT_V2_SECTION_COUNT {
+        let dir_at = SNAPSHOT_V2_HEADER_BYTES + i * SNAPSHOT_V2_DIR_ENTRY_BYTES
+        patch_u32_le(mut out, dir_at + 8u64, sec_offs[i])
+        patch_u32_le(mut out, dir_at + 12u64, sec_lens[i])
+    }
+    out
+}
+
+priv fn validate_arena_span(off: u32, len: u32, arena_len: u64) -> bool {
+    let o = off.to_u64()
+    let l = len.to_u64()
+    o <= arena_len && l <= arena_len - o
 }
 
 pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
-    if data.len() < SNAPSHOT_HEADER_BYTES {
+    let min_header = SNAPSHOT_V2_HEADER_BYTES + SNAPSHOT_V2_SECTION_COUNT * SNAPSHOT_V2_DIR_ENTRY_BYTES
+    if data.len() < min_header {
         return .None
     }
+    // Verify magic "TGCSR002"
     if data[0u64] != 84u8 || data[1u64] != 71u8 || data[2u64] != 67u8 || data[3u64] != 83u8 ||
-       data[4u64] != 82u8 || data[5u64] != 48u8 || data[6u64] != 48u8 || data[7u64] != 49u8 {
+       data[4u64] != 82u8 || data[5u64] != 48u8 || data[6u64] != 48u8 || data[7u64] != 50u8 {
         return .None
     }
+
     let .Some(revision) = read_u64_le(data, 8u64) else { return .None }
     let .Some(node_count) = read_u32_le(data, 16u64) else { return .None }
     let .Some(base_edge_count) = read_u32_le(data, 20u64) else { return .None }
     let .Some(total_edge_slots) = read_u32_le(data, 24u64) else { return .None }
-    let .Some(alive_w_u32) = read_u32_le(data, 28u64) else { return .None }
-    let .Some(tomb_w_u32) = read_u32_le(data, 32u64) else { return .None }
+    let .Some(nk_cnt_u32) = read_u32_le(data, 28u64) else { return .None }
+    let .Some(ek_cnt_u32) = read_u32_le(data, 32u64) else { return .None }
+    let .Some(wc_cnt_u32) = read_u32_le(data, 36u64) else { return .None }
+    let .Some(vc_cnt_u32) = read_u32_le(data, 40u64) else { return .None }
+    let .Some(arena_len_u32) = read_u32_le(data, 44u64) else { return .None }
+    let .Some(graph_id_off) = read_u32_le(data, 48u64) else { return .None }
+    let .Some(graph_id_len) = read_u32_le(data, 52u64) else { return .None }
+    let .Some(sec_cnt_u32) = read_u32_le(data, 56u64) else { return .None }
 
+    if sec_cnt_u32.to_u64() != SNAPSHOT_V2_SECTION_COUNT {
+        return .None
+    }
     let n = node_count.to_u64()
     let m = base_edge_count.to_u64()
     let slots = total_edge_slots.to_u64()
-    let alive_w = alive_w_u32.to_u64()
-    let tomb_w = tomb_w_u32.to_u64()
+    let nk_cnt = nk_cnt_u32.to_u64()
+    let ek_cnt = ek_cnt_u32.to_u64()
+    let wc_cnt = wc_cnt_u32.to_u64()
+    let vc_cnt = vc_cnt_u32.to_u64()
+    let arena_len = arena_len_u32.to_u64()
 
-    if n > 0x7FFF_FFFFu64 || m > 0x7FFF_FFFFu64 || slots > 0x7FFF_FFFFu64 {
+    if n > 0x7FFF_FFFFu64 || m > 0x7FFF_FFFFu64 || slots > 0x7FFF_FFFFu64 || m > slots {
         return .None
     }
-    if alive_w != word_count_for(node_count) || tomb_w != word_count_for(total_edge_slots) {
-        return .None
-    }
-    if m > slots {
-        return .None
-    }
-
-    let expected_len = SNAPSHOT_HEADER_BYTES
-        + n * 10u64
-        + alive_w * 8u64
-        + (n + 1u64) * 8u64
-        + m * 28u64
-        + slots * 4u64
-        + tomb_w * 8u64
-    if data.len() != expected_len {
+    if !validate_arena_span(graph_id_off, graph_id_len, arena_len) {
         return .None
     }
 
-    let pos = SNAPSHOT_HEADER_BYTES
+    // Parse and validate 16-byte-aligned section directory
+    let expected_tags: Vec<u32> = [
+        TAG_STR_ARENA,
+        TAG_KINDS,
+        TAG_VERTICES,
+        TAG_FWD_CSR,
+        TAG_REV_CSR,
+        TAG_EDGE_META,
+        TAG_WEIGHTS,
+        TAG_VECTORS,
+    ]
+    let sec_offs = Vec.filled<u64>(SNAPSHOT_V2_SECTION_COUNT, 0u64)
+    let sec_lens = Vec.filled<u64>(SNAPSHOT_V2_SECTION_COUNT, 0u64)
+    for i in 0u64..SNAPSHOT_V2_SECTION_COUNT {
+        let dir_at = SNAPSHOT_V2_HEADER_BYTES + i * SNAPSHOT_V2_DIR_ENTRY_BYTES
+        let .Some(tag) = read_u32_le(data, dir_at) else { return .None }
+        let .Some(off_u32) = read_u32_le(data, dir_at + 8u64) else { return .None }
+        let .Some(len_u32) = read_u32_le(data, dir_at + 12u64) else { return .None }
+        if tag != expected_tags[i] {
+            return .None
+        }
+        let off = off_u32.to_u64()
+        let len = len_u32.to_u64()
+        if off % 16u64 != 0u64 || off < min_header || off > data.len() || len > data.len() - off {
+            return .None
+        }
+        sec_offs[i] = off
+        sec_lens[i] = len
+    }
 
+    // Section 0: str_arena
+    if sec_lens[0u64] != arena_len {
+        return .None
+    }
+    let s0 = sec_offs[0u64]
+    let str_arena = data[s0..(s0 + arena_len)].to_vec()
+
+    // Section 1: kinds
+    if sec_lens[1u64] != (nk_cnt + ek_cnt) * 8u64 {
+        return .None
+    }
+    let pos1 = sec_offs[1u64]
+    let node_kind_offs = Vec.with_capacity<u32>(nk_cnt)
+    let node_kind_lens = Vec.with_capacity<u32>(nk_cnt)
+    for _ in 0u64..nk_cnt {
+        let .Some(o) = read_u32_le(data, pos1) else { return .None }
+        let .Some(l) = read_u32_le(data, pos1 + 4u64) else { return .None }
+        if !validate_arena_span(o, l, arena_len) {
+            return .None
+        }
+        node_kind_offs.push(o)
+        node_kind_lens.push(l)
+        pos1 += 8u64
+    }
+    let edge_kind_offs = Vec.with_capacity<u32>(ek_cnt)
+    let edge_kind_lens = Vec.with_capacity<u32>(ek_cnt)
+    for _ in 0u64..ek_cnt {
+        let .Some(o) = read_u32_le(data, pos1) else { return .None }
+        let .Some(l) = read_u32_le(data, pos1 + 4u64) else { return .None }
+        if !validate_arena_span(o, l, arena_len) {
+            return .None
+        }
+        edge_kind_offs.push(o)
+        edge_kind_lens.push(l)
+        pos1 += 8u64
+    }
+
+    // Section 2: vertices
+    let alive_w = word_count_for(node_count)
+    let pos2 = sec_offs[2u64]
+    let end2 = pos2 + sec_lens[2u64]
     let node_kinds = Vec.with_capacity<u16>(n)
     for _ in 0u64..n {
-        let .Some(v) = read_u16_le(data, pos) else { return .None }
+        let .Some(v) = read_u16_le(data, pos2) else { return .None }
         node_kinds.push(v)
-        pos += 2u64
+        pos2 += 2u64
     }
+    pos2 = align_up_16(pos2)
     let canonical_node = Vec.with_capacity<u32>(n)
     for _ in 0u64..n {
-        let .Some(v) = read_u32_le(data, pos) else { return .None }
+        let .Some(v) = read_u32_le(data, pos2) else { return .None }
         if v >= node_count {
             return .None
         }
         canonical_node.push(v)
-        pos += 4u64
+        pos2 += 4u64
     }
+    pos2 = align_up_16(pos2)
     let vertex_rank = Vec.with_capacity<u32>(n)
     for _ in 0u64..n {
-        let .Some(v) = read_u32_le(data, pos) else { return .None }
+        let .Some(v) = read_u32_le(data, pos2) else { return .None }
         vertex_rank.push(v)
-        pos += 4u64
+        pos2 += 4u64
     }
+    pos2 = align_up_16(pos2)
     let alive_words = Vec.with_capacity<u64>(alive_w)
     for _ in 0u64..alive_w {
-        let .Some(v) = read_u64_le(data, pos) else { return .None }
+        let .Some(v) = read_u64_le(data, pos2) else { return .None }
         alive_words.push(v)
-        pos += 8u64
+        pos2 += 8u64
     }
-
-    let fwd_offsets = Vec.with_capacity<u32>(n + 1u64)
-    let prev_off: u32 = 0u32
-    for i in 0u64..(n + 1u64) {
-        let .Some(v) = read_u32_le(data, pos) else { return .None }
-        if i == 0u64 && v != 0u32 {
+    pos2 = align_up_16(pos2)
+    let node_id_offs = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n {
+        let .Some(v) = read_u32_le(data, pos2) else { return .None }
+        node_id_offs.push(v)
+        pos2 += 4u64
+    }
+    pos2 = align_up_16(pos2)
+    let node_id_lens = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let .Some(v) = read_u32_le(data, pos2) else { return .None }
+        if !validate_arena_span(node_id_offs[i], v, arena_len) {
             return .None
         }
-        if v < prev_off || v > base_edge_count {
-            return .None
-        }
-        prev_off = v
-        fwd_offsets.push(v)
-        pos += 4u64
+        node_id_lens.push(v)
+        pos2 += 4u64
     }
-    if prev_off != base_edge_count {
+    if pos2 > end2 {
         return .None
     }
 
+    // Section 3: fwd CSR
+    let pos3 = sec_offs[3u64]
+    let end3 = pos3 + sec_lens[3u64]
+    let fwd_offsets = Vec.with_capacity<u32>(n + 1u64)
+    let prev_f: u32 = 0u32
+    for i in 0u64..(n + 1u64) {
+        let .Some(v) = read_u32_le(data, pos3) else { return .None }
+        if i == 0u64 && v != 0u32 {
+            return .None
+        }
+        if v < prev_f || v > base_edge_count {
+            return .None
+        }
+        prev_f = v
+        fwd_offsets.push(v)
+        pos3 += 4u64
+    }
+    if prev_f != base_edge_count {
+        return .None
+    }
+    pos3 = align_up_16(pos3)
     let fwd_targets = Vec.with_capacity<u32>(m)
     for _ in 0u64..m {
-        let .Some(v) = read_u32_le(data, pos) else { return .None }
+        let .Some(v) = read_u32_le(data, pos3) else { return .None }
         if v >= node_count {
             return .None
         }
         fwd_targets.push(v)
-        pos += 4u64
+        pos3 += 4u64
     }
+    pos3 = align_up_16(pos3)
     let fwd_edge_ids = Vec.with_capacity<u32>(m)
     for _ in 0u64..m {
-        let .Some(v) = read_u32_le(data, pos) else { return .None }
+        let .Some(v) = read_u32_le(data, pos3) else { return .None }
         if v >= total_edge_slots {
             return .None
         }
         fwd_edge_ids.push(v)
-        pos += 4u64
+        pos3 += 4u64
     }
+    pos3 = align_up_16(pos3)
     let fwd_kinds = Vec.with_capacity<u16>(m)
     for _ in 0u64..m {
-        let .Some(v) = read_u16_le(data, pos) else { return .None }
+        let .Some(v) = read_u16_le(data, pos3) else { return .None }
         fwd_kinds.push(v)
-        pos += 2u64
+        pos3 += 2u64
     }
+    pos3 = align_up_16(pos3)
     let fwd_weights = Vec.with_capacity<f32>(m)
     for _ in 0u64..m {
-        let .Some(v) = read_f32_le(data, pos) else { return .None }
+        let .Some(v) = read_f32_le(data, pos3) else { return .None }
         fwd_weights.push(v)
-        pos += 4u64
+        pos3 += 4u64
     }
-
-    let rev_offsets = Vec.with_capacity<u32>(n + 1u64)
-    let prev_rev: u32 = 0u32
-    for i in 0u64..(n + 1u64) {
-        let .Some(v) = read_u32_le(data, pos) else { return .None }
-        if i == 0u64 && v != 0u32 {
-            return .None
-        }
-        if v < prev_rev || v > base_edge_count {
-            return .None
-        }
-        prev_rev = v
-        rev_offsets.push(v)
-        pos += 4u64
-    }
-    if prev_rev != base_edge_count {
+    if pos3 > end3 {
         return .None
     }
 
+    // Section 4: rev CSR
+    let pos4 = sec_offs[4u64]
+    let end4 = pos4 + sec_lens[4u64]
+    let rev_offsets = Vec.with_capacity<u32>(n + 1u64)
+    let prev_r: u32 = 0u32
+    for i in 0u64..(n + 1u64) {
+        let .Some(v) = read_u32_le(data, pos4) else { return .None }
+        if i == 0u64 && v != 0u32 {
+            return .None
+        }
+        if v < prev_r || v > base_edge_count {
+            return .None
+        }
+        prev_r = v
+        rev_offsets.push(v)
+        pos4 += 4u64
+    }
+    if prev_r != base_edge_count {
+        return .None
+    }
+    pos4 = align_up_16(pos4)
     let rev_targets = Vec.with_capacity<u32>(m)
     for _ in 0u64..m {
-        let .Some(v) = read_u32_le(data, pos) else { return .None }
+        let .Some(v) = read_u32_le(data, pos4) else { return .None }
         if v >= node_count {
             return .None
         }
         rev_targets.push(v)
-        pos += 4u64
+        pos4 += 4u64
     }
+    pos4 = align_up_16(pos4)
     let rev_edge_ids = Vec.with_capacity<u32>(m)
     for _ in 0u64..m {
-        let .Some(v) = read_u32_le(data, pos) else { return .None }
+        let .Some(v) = read_u32_le(data, pos4) else { return .None }
         if v >= total_edge_slots {
             return .None
         }
         rev_edge_ids.push(v)
-        pos += 4u64
+        pos4 += 4u64
     }
+    pos4 = align_up_16(pos4)
     let rev_kinds = Vec.with_capacity<u16>(m)
     for _ in 0u64..m {
-        let .Some(v) = read_u16_le(data, pos) else { return .None }
+        let .Some(v) = read_u16_le(data, pos4) else { return .None }
         rev_kinds.push(v)
-        pos += 2u64
+        pos4 += 2u64
     }
+    pos4 = align_up_16(pos4)
     let rev_weights = Vec.with_capacity<f32>(m)
     for _ in 0u64..m {
-        let .Some(v) = read_f32_le(data, pos) else { return .None }
+        let .Some(v) = read_f32_le(data, pos4) else { return .None }
         rev_weights.push(v)
-        pos += 4u64
+        pos4 += 4u64
+    }
+    if pos4 > end4 {
+        return .None
     }
 
+    // Section 5: edge metadata
+    let tomb_w = word_count_for(total_edge_slots)
+    let pos5 = sec_offs[5u64]
+    let end5 = pos5 + sec_lens[5u64]
     let edge_rank = Vec.with_capacity<u32>(slots)
     for _ in 0u64..slots {
-        let .Some(v) = read_u32_le(data, pos) else { return .None }
+        let .Some(v) = read_u32_le(data, pos5) else { return .None }
         edge_rank.push(v)
-        pos += 4u64
+        pos5 += 4u64
     }
+    pos5 = align_up_16(pos5)
     let tombstoned_edges = Vec.with_capacity<u64>(tomb_w)
     for _ in 0u64..tomb_w {
-        let .Some(v) = read_u64_le(data, pos) else { return .None }
+        let .Some(v) = read_u64_le(data, pos5) else { return .None }
         tombstoned_edges.push(v)
-        pos += 8u64
+        pos5 += 8u64
+    }
+    pos5 = align_up_16(pos5)
+    let edge_id_offs = Vec.with_capacity<u32>(slots)
+    for _ in 0u64..slots {
+        let .Some(v) = read_u32_le(data, pos5) else { return .None }
+        edge_id_offs.push(v)
+        pos5 += 4u64
+    }
+    pos5 = align_up_16(pos5)
+    let edge_id_lens = Vec.with_capacity<u32>(slots)
+    for i in 0u64..slots {
+        let .Some(v) = read_u32_le(data, pos5) else { return .None }
+        if !validate_arena_span(edge_id_offs[i], v, arena_len) {
+            return .None
+        }
+        edge_id_lens.push(v)
+        pos5 += 4u64
+    }
+    pos5 = align_up_16(pos5)
+    let edge_slot_kinds = Vec.with_capacity<u16>(slots)
+    for _ in 0u64..slots {
+        let .Some(v) = read_u16_le(data, pos5) else { return .None }
+        edge_slot_kinds.push(v)
+        pos5 += 2u64
+    }
+    if pos5 > end5 {
+        return .None
+    }
+
+    // Section 6: weight columns
+    let pos6 = sec_offs[6u64]
+    let end6 = pos6 + sec_lens[6u64]
+    let weight_columns: Vec<WeightColumn> = Vec.with_capacity<WeightColumn>(wc_cnt)
+    for _ in 0u64..wc_cnt {
+        pos6 = align_up_16(pos6)
+        let .Some(name_off) = read_u32_le(data, pos6) else { return .None }
+        let .Some(name_len) = read_u32_le(data, pos6 + 4u64) else { return .None }
+        if !validate_arena_span(name_off, name_len, arena_len) {
+            return .None
+        }
+        pos6 += 16u64
+        let values = Vec.with_capacity<f64>(slots)
+        for _ in 0u64..slots {
+            let .Some(v) = read_f64_le(data, pos6) else { return .None }
+            values.push(v)
+            pos6 += 8u64
+        }
+        pos6 = align_up_16(pos6)
+        if pos6 + slots > end6 {
+            return .None
+        }
+        let status = data[pos6..(pos6 + slots)].to_vec()
+        pos6 += slots
+        weight_columns.push(WeightColumn {
+            name_off: name_off,
+            name_len: name_len,
+            values: values,
+            status: status,
+        })
+    }
+    if pos6 > end6 {
+        return .None
+    }
+
+    // Section 7: SQ8 vector columns
+    let pos7 = sec_offs[7u64]
+    let end7 = pos7 + sec_lens[7u64]
+    let vector_columns: Vec<VectorColumn> = Vec.with_capacity<VectorColumn>(vc_cnt)
+    for _ in 0u64..vc_cnt {
+        pos7 = align_up_16(pos7)
+        let .Some(field_off) = read_u32_le(data, pos7) else { return .None }
+        let .Some(field_len) = read_u32_le(data, pos7 + 4u64) else { return .None }
+        let .Some(dims) = read_u32_le(data, pos7 + 8u64) else { return .None }
+        let .Some(stride) = read_u32_le(data, pos7 + 12u64) else { return .None }
+        let .Some(default_metric) = read_u32_le(data, pos7 + 16u64) else { return .None }
+        if !validate_arena_span(field_off, field_len, arena_len) {
+            return .None
+        }
+        if dims == 0u32 || stride != vector_stride_for(dims) {
+            return .None
+        }
+        pos7 += 32u64
+        let total_codes = n * stride.to_u64()
+        if pos7 + total_codes > end7 {
+            return .None
+        }
+        let sq8_codes = Vec.with_capacity<i8>(total_codes)
+        for k in 0u64..total_codes {
+            sq8_codes.push(data[pos7 + k].to_i8())
+        }
+        pos7 = align_up_16(pos7 + total_codes)
+        let vec_scale = Vec.with_capacity<f32>(n)
+        for _ in 0u64..n {
+            let .Some(v) = read_f32_le(data, pos7) else { return .None }
+            vec_scale.push(v)
+            pos7 += 4u64
+        }
+        pos7 = align_up_16(pos7)
+        let vec_norm_sq = Vec.with_capacity<f32>(n)
+        for _ in 0u64..n {
+            let .Some(v) = read_f32_le(data, pos7) else { return .None }
+            vec_norm_sq.push(v)
+            pos7 += 4u64
+        }
+        pos7 = align_up_16(pos7)
+        let has_vec_words = Vec.with_capacity<u64>(alive_w)
+        for _ in 0u64..alive_w {
+            let .Some(v) = read_u64_le(data, pos7) else { return .None }
+            has_vec_words.push(v)
+            pos7 += 8u64
+        }
+        vector_columns.push(VectorColumn {
+            field_off: field_off,
+            field_len: field_len,
+            dims: dims,
+            stride: stride,
+            default_metric: default_metric,
+            sq8_codes: sq8_codes,
+            vec_scale: vec_scale,
+            vec_norm_sq: vec_norm_sq,
+            has_vec_words: has_vec_words,
+        })
+    }
+    if pos7 > end7 {
+        return .None
     }
 
     let delta_fwd: Vec<Vec<DeltaEdge>> = Vec.with_capacity<Vec<DeltaEdge>>(n)
@@ -344,6 +792,22 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
         total_edge_slots: total_edge_slots,
         delta_edge_count: 0u32,
         compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+        str_arena: str_arena,
+        graph_id_off: graph_id_off,
+        graph_id_len: graph_id_len,
+        node_kind_offs: node_kind_offs,
+        node_kind_lens: node_kind_lens,
+        edge_kind_offs: edge_kind_offs,
+        edge_kind_lens: edge_kind_lens,
+        node_id_offs: node_id_offs,
+        node_id_lens: node_id_lens,
+        edge_id_offs: edge_id_offs,
+        edge_id_lens: edge_id_lens,
+        edge_slot_kinds: edge_slot_kinds,
+        node_key_table: [],
+        node_id_table: [],
+        node_id_next: [],
+        edge_key_table: [],
         node_kinds: node_kinds,
         canonical_node: canonical_node,
         vertex_rank: vertex_rank,
@@ -364,7 +828,10 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
         tombstoned_edges: tombstoned_edges,
         delta_fwd: delta_fwd,
         delta_rev: delta_rev,
+        weight_columns: weight_columns,
+        vector_columns: vector_columns,
     }
     rebuild_class_lists(mut g)
+    rebuild_dict_tables(mut g)
     .Some(g)
 }

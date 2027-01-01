@@ -809,13 +809,17 @@ describe("Blood WASM Semantic CSR Differential Oracle", () => {
       });
       expect(expectedPath?.depth).toBe(2);
 
-      // Verify raw .tgcsr magic header "TGCSR001"
+      // Verify self-contained 16-byte-aligned .tgcsr v2 magic header "TGCSR002"
       const rawCsr = warmAccel.exportCsrBytes();
       const magic = new TextDecoder().decode(rawCsr.subarray(0, 8));
-      expect(magic).toBe("TGCSR001");
+      expect(magic).toBe("TGCSR002");
+      expect(rawCsr.byteLength % 16).toBe(0);
 
-      // Export full envelope and cold-load into a fresh manual-sync accelerator
+      // Export snapshot directly (zero JSON envelope) and cold-load into a fresh manual-sync accelerator
       const snapshotBytes = warmAccel.exportSnapshot();
+      expect(new TextDecoder().decode(snapshotBytes.subarray(0, 8))).toBe(
+        "TGCSR002",
+      );
       const coldAccel = createBloodCsrAccelerator(baseStore, {
         syncMode: "manual",
       });

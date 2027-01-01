@@ -3,6 +3,7 @@ import {
   type AcceleratorEdgeRow,
   type AcceleratorIdentityClosureRow,
   type AcceleratorLiveFingerprint,
+  type AcceleratorNodeRow,
   type AlgorithmContext,
   readAcceleratorEdgesByKeys,
   readAcceleratorGraphSnapshot,
@@ -13,14 +14,22 @@ import {
 } from "@nicia-ai/typegraph/store";
 
 import {
-  decodeSnapshotEnvelope,
-  encodeSnapshotEnvelope,
-  type SnapshotEdgeEntry,
-  type SnapshotNodeEntry,
-} from "./snapshot";
-import { BloodCsrWasmEngine, type WasmSource } from "./wasm-bridge";
+  classifyWeightValue,
+  compareCodePoints,
+  discoverEdgeWeightProperties,
+  type DiscoveredVectorColumn,
+  discoverVectorColumn,
+  metricCodeToName,
+  parseAndQuantizeEmbeddingSq8,
+} from "./schema-discovery";
+import {
+  BloodCsrWasmEngine,
+  type DecodedEntityRef,
+  type WasmSource,
+} from "./wasm-bridge";
 
 const MAX_BITMASK_KINDS = 64;
+const utf8Encoder = new TextEncoder();
 
 export type BloodCsrSyncMode = "auto" | "manual";
 
@@ -31,15 +40,13 @@ export type BloodCsrSyncStats = Readonly<{
   trapRecoveries: number;
   nodeCount: number;
   edgeCount: number;
+  totalEdgeSlots: number;
   revision: bigint;
   journalReady: boolean;
   wasmMemoryBytes: number;
+  strArenaBytes: number;
+  vectorBytes: number;
 }>;
-
-export function compareCodePoints(left: string, right: string): number {
-  if (left === right) return 0;
-  return left < right ? -1 : 1;
-}
 
 export function entityKey(kind: string, id: string): string {
   return JSON.stringify([kind, id]);
@@ -66,199 +73,147 @@ function fingerprintsEqual(
   );
 }
 
-function computeDenseVertexRanks(
-  nodes: readonly SnapshotNodeEntry[],
-): Uint32Array {
-  const order = nodes.map((entry, index) => ({
-    index,
-    id: entry.id,
-    kind: entry.kind,
-  }));
-  order.sort(
-    (left, right) =>
-      compareCodePoints(left.id, right.id) ||
-      compareCodePoints(left.kind, right.kind),
-  );
-  const ranks = new Uint32Array(nodes.length);
-  for (const [rank, item] of order.entries()) {
-    ranks[item.index] = rank;
+class Utf8ArenaBuilder {
+  #chunks: Uint8Array[] = [];
+  #byteLength = 0;
+
+  push(text: string): Readonly<{ off: number; len: number }> {
+    const encoded = utf8Encoder.encode(text);
+    const off = this.#byteLength;
+    if (encoded.byteLength > 0) {
+      this.#chunks.push(encoded);
+      this.#byteLength += encoded.byteLength;
+    }
+    return { off, len: encoded.byteLength };
   }
-  return ranks;
+
+  get byteLength(): number {
+    return this.#byteLength;
+  }
+
+  finish(): Uint8Array {
+    const out = new Uint8Array(this.#byteLength);
+    let offset = 0;
+    for (const chunk of this.#chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    this.#chunks = [];
+    return out;
+  }
 }
 
-function computeDenseEdgeRanks(
-  edges: readonly SnapshotEdgeEntry[],
-): Uint32Array {
-  const order = edges.map((entry, index) => ({
-    index,
-    id: entry.id,
-    kind: entry.kind,
-  }));
-  order.sort(
-    (left, right) =>
-      compareCodePoints(left.id, right.id) ||
-      compareCodePoints(left.kind, right.kind),
-  );
-  const ranks = new Uint32Array(edges.length);
-  for (const [rank, item] of order.entries()) {
-    ranks[item.index] = rank;
+function parsePropsRecord(
+  raw: string | Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") return raw;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed === "object" && parsed !== null) {
+      return parsed as Record<string, unknown>;
+    }
+    return undefined;
+  } catch {
+    return undefined;
   }
-  return ranks;
 }
 
-function buildCreatePayload(
-  params: Readonly<{
-    revision: bigint;
-    nodeKinds: Uint16Array;
-    canonicalNode: Uint32Array;
-    vertexRank: Uint32Array;
-    aliveWords: BigUint64Array;
-    edgeFroms: Uint32Array;
-    edgeTos: Uint32Array;
-    edgeKinds: Uint16Array;
-    edgeWeights: Float32Array;
-    edgeRanks: Uint32Array;
-  }>,
-): Uint8Array {
-  const nodeCount = params.nodeKinds.length;
-  const edgeCount = params.edgeFroms.length;
-  const aliveWordCount = params.aliveWords.length;
-  const totalBytes = 16 + nodeCount * 10 + aliveWordCount * 8 + edgeCount * 18;
-  const buffer = new Uint8Array(totalBytes);
-  const view = new DataView(buffer.buffer);
-
-  view.setBigUint64(0, params.revision, true);
-  view.setUint32(8, nodeCount, true);
-  view.setUint32(12, edgeCount, true);
-
-  let offset = 16;
-  for (let index = 0; index < nodeCount; index++) {
-    view.setUint16(offset, params.nodeKinds[index] ?? 0, true);
-    offset += 2;
-  }
-  for (let index = 0; index < nodeCount; index++) {
-    view.setUint32(offset, params.canonicalNode[index] ?? index, true);
-    offset += 4;
-  }
-  for (let index = 0; index < nodeCount; index++) {
-    view.setUint32(offset, params.vertexRank[index] ?? index, true);
-    offset += 4;
-  }
-  for (let index = 0; index < aliveWordCount; index++) {
-    view.setBigUint64(offset, params.aliveWords[index] ?? 0n, true);
-    offset += 8;
-  }
-  for (let index = 0; index < edgeCount; index++) {
-    view.setUint32(offset, params.edgeFroms[index] ?? 0, true);
-    offset += 4;
-  }
-  for (let index = 0; index < edgeCount; index++) {
-    view.setUint32(offset, params.edgeTos[index] ?? 0, true);
-    offset += 4;
-  }
-  for (let index = 0; index < edgeCount; index++) {
-    view.setUint16(offset, params.edgeKinds[index] ?? 0, true);
-    offset += 2;
-  }
-  for (let index = 0; index < edgeCount; index++) {
-    view.setFloat32(offset, params.edgeWeights[index] ?? 1, true);
-    offset += 4;
-  }
-  for (let index = 0; index < edgeCount; index++) {
-    view.setUint32(offset, params.edgeRanks[index] ?? index, true);
-    offset += 4;
-  }
-  return buffer;
-}
-
-type DeltaVertexUpsert = Readonly<{
-  u: number;
-  kind: number;
-  alive: boolean;
-  canonical: number;
-  rank: number;
+type ByteBufferWriter = Readonly<{
+  buffer: Uint8Array;
+  view: DataView;
+  writeU8: (value: number) => void;
+  writeU16: (value: number) => void;
+  writeU32: (value: number) => void;
+  writeU64: (value: bigint) => void;
+  writeF32: (value: number) => void;
+  writeF64: (value: number) => void;
+  writeBytes: (bytes: Uint8Array) => void;
+  finish: () => Uint8Array;
 }>;
 
-type DeltaEdgeAdd = Readonly<{
-  from: number;
-  to: number;
-  kind: number;
-  weight: number;
-  rank: number;
-}>;
+function createByteWriter(initialCapacity: number): ByteBufferWriter {
+  let buffer = new Uint8Array(Math.max(64, initialCapacity));
+  let view = new DataView(buffer.buffer);
+  let offset = 0;
 
-type RankUpdate = Readonly<{ index: number; rank: number }>;
+  function ensure(extra: number): void {
+    if (offset + extra <= buffer.byteLength) return;
+    let nextCap = buffer.byteLength * 2;
+    while (nextCap < offset + extra) nextCap *= 2;
+    const next = new Uint8Array(nextCap);
+    next.set(buffer.subarray(0, offset), 0);
+    buffer = next;
+    view = new DataView(buffer.buffer);
+  }
 
-function buildDeltaPayload(
-  params: Readonly<{
-    newRevision: bigint;
-    vertexUpserts: readonly DeltaVertexUpsert[];
-    edgeTombstones: readonly number[];
-    edgeAdds: readonly DeltaEdgeAdd[];
-    vertexRankUpdates: readonly RankUpdate[];
-    edgeRankUpdates: readonly RankUpdate[];
-  }>,
-): Uint8Array {
-  const totalBytes =
-    28 +
-    params.vertexUpserts.length * 16 +
-    params.edgeTombstones.length * 4 +
-    params.edgeAdds.length * 20 +
-    params.vertexRankUpdates.length * 8 +
-    params.edgeRankUpdates.length * 8;
-  const buffer = new Uint8Array(totalBytes);
-  const view = new DataView(buffer.buffer);
-
-  view.setBigUint64(0, params.newRevision, true);
-  view.setUint32(8, params.vertexUpserts.length, true);
-  view.setUint32(12, params.edgeTombstones.length, true);
-  view.setUint32(16, params.edgeAdds.length, true);
-  view.setUint32(20, params.vertexRankUpdates.length, true);
-  view.setUint32(24, params.edgeRankUpdates.length, true);
-
-  let offset = 28;
-  for (const item of params.vertexUpserts) {
-    view.setUint32(offset, item.u, true);
-    view.setUint16(offset + 4, item.kind, true);
-    view.setUint16(offset + 6, item.alive ? 1 : 0, true);
-    view.setUint32(offset + 8, item.canonical, true);
-    view.setUint32(offset + 12, item.rank, true);
-    offset += 16;
-  }
-  for (const edgeId of params.edgeTombstones) {
-    view.setUint32(offset, edgeId, true);
-    offset += 4;
-  }
-  for (const edge of params.edgeAdds) {
-    view.setUint32(offset, edge.from, true);
-    view.setUint32(offset + 4, edge.to, true);
-    view.setUint16(offset + 8, edge.kind, true);
-    view.setUint16(offset + 10, 0, true);
-    view.setFloat32(offset + 12, edge.weight, true);
-    view.setUint32(offset + 16, edge.rank, true);
-    offset += 20;
-  }
-  for (const update of params.vertexRankUpdates) {
-    view.setUint32(offset, update.index, true);
-    view.setUint32(offset + 4, update.rank, true);
-    offset += 8;
-  }
-  for (const update of params.edgeRankUpdates) {
-    view.setUint32(offset, update.index, true);
-    view.setUint32(offset + 4, update.rank, true);
-    offset += 8;
-  }
-  return buffer;
+  return {
+    get buffer() {
+      return buffer;
+    },
+    get view() {
+      return view;
+    },
+    writeU8(value: number) {
+      ensure(1);
+      buffer[offset] = value & 0xff;
+      offset += 1;
+    },
+    writeU16(value: number) {
+      ensure(2);
+      view.setUint16(offset, value & 0xff_ff, true);
+      offset += 2;
+    },
+    writeU32(value: number) {
+      ensure(4);
+      view.setUint32(offset, value >>> 0, true);
+      offset += 4;
+    },
+    writeU64(value: bigint) {
+      ensure(8);
+      view.setBigUint64(offset, value, true);
+      offset += 8;
+    },
+    writeF32(value: number) {
+      ensure(4);
+      view.setFloat32(offset, value, true);
+      offset += 4;
+    },
+    writeF64(value: number) {
+      ensure(8);
+      view.setFloat64(offset, value, true);
+      offset += 8;
+    },
+    writeBytes(bytes: Uint8Array) {
+      if (bytes.byteLength === 0) return;
+      ensure(bytes.byteLength);
+      buffer.set(bytes, offset);
+      offset += bytes.byteLength;
+    },
+    finish() {
+      return buffer.subarray(0, offset);
+    },
+  };
 }
+
+export type SemanticCsrSyncManagerOptions = WasmSource &
+  Readonly<{
+    syncMode?: BloodCsrSyncMode | undefined;
+    weightProperties?: readonly string[] | undefined;
+    vectorField?: string | undefined;
+  }>;
 
 export class SemanticCsrSyncManager {
   readonly #graphId: string;
   readonly #wasmSource: WasmSource;
   readonly #syncMode: BloodCsrSyncMode;
-  readonly #nodeKindNames: readonly string[];
-  readonly #edgeKindNames: readonly string[];
-  readonly #nodeKindToBit: ReadonlyMap<string, number>;
-  readonly #edgeKindToBit: ReadonlyMap<string, number>;
+  #nodeKindNames: readonly string[];
+  #edgeKindNames: readonly string[];
+  #nodeKindToBit: ReadonlyMap<string, number>;
+  #edgeKindToBit: ReadonlyMap<string, number>;
+  #weightColumnNames: readonly string[];
+  #weightColumnToIndex: ReadonlyMap<string, number>;
+  #vectorColumn: DiscoveredVectorColumn | undefined;
   readonly exceedsBitmaskCapacity: boolean;
 
   #engine: BloodCsrWasmEngine | undefined;
@@ -267,26 +222,13 @@ export class SemanticCsrSyncManager {
   #journalRowCount = 0;
   #journalReady = false;
   #lastFingerprint: AcceleratorLiveFingerprint | undefined;
-  #nodes: SnapshotNodeEntry[] = [];
-  #edges: SnapshotEdgeEntry[] = [];
-  readonly #nodeKeyToIndex = new Map<string, number>();
-  readonly #nodeIdToIndices = new Map<string, number[]>();
-  readonly #edgeKeyToSlot = new Map<string, number>();
-  readonly #canonicalMap = new Map<
-    string,
-    Readonly<{ kind: string; id: string }>
-  >();
 
   #hydrations = 0;
   #deltaSyncs = 0;
   #cacheHits = 0;
   #trapRecoveries = 0;
 
-  constructor(
-    graph: GraphDef,
-    options: WasmSource &
-      Readonly<{ syncMode?: BloodCsrSyncMode | undefined }> = {},
-  ) {
+  constructor(graph: GraphDef, options: SemanticCsrSyncManagerOptions = {}) {
     this.#graphId = graph.id;
     this.#wasmSource = options;
     this.#syncMode = options.syncMode ?? "auto";
@@ -301,17 +243,15 @@ export class SemanticCsrSyncManager {
       this.#nodeKindNames.length > MAX_BITMASK_KINDS ||
       this.#edgeKindNames.length > MAX_BITMASK_KINDS;
 
-    const nodeMap = new Map<string, number>();
-    for (const [bit, name] of this.#nodeKindNames.entries()) {
-      nodeMap.set(name, bit);
-    }
-    this.#nodeKindToBit = nodeMap;
+    this.#nodeKindToBit = buildIndexMap(this.#nodeKindNames);
+    this.#edgeKindToBit = buildIndexMap(this.#edgeKindNames);
 
-    const edgeMap = new Map<string, number>();
-    for (const [bit, name] of this.#edgeKindNames.entries()) {
-      edgeMap.set(name, bit);
-    }
-    this.#edgeKindToBit = edgeMap;
+    this.#weightColumnNames = discoverEdgeWeightProperties(
+      graph,
+      options.weightProperties,
+    );
+    this.#weightColumnToIndex = buildIndexMap(this.#weightColumnNames);
+    this.#vectorColumn = discoverVectorColumn(graph, options.vectorField);
   }
 
   async ensureEngine(): Promise<BloodCsrWasmEngine> {
@@ -338,25 +278,67 @@ export class SemanticCsrSyncManager {
     return this.#handle;
   }
 
-  get nodes(): readonly SnapshotNodeEntry[] {
-    return this.#nodes;
+  get nodeKindNames(): readonly string[] {
+    return this.#nodeKindNames;
   }
 
-  get edges(): readonly SnapshotEdgeEntry[] {
-    return this.#edges;
+  get edgeKindNames(): readonly string[] {
+    return this.#edgeKindNames;
+  }
+
+  get vectorColumn(): DiscoveredVectorColumn | undefined {
+    return this.#vectorColumn;
+  }
+
+  weightColumnIndex(propertyName: string): number | undefined {
+    return this.#weightColumnToIndex.get(propertyName);
+  }
+
+  nodeCount(): number {
+    if (this.#engine === undefined || this.#handle === 0n) return 0;
+    return this.#engine.nodeCount(this.#handle);
+  }
+
+  edgeCount(): number {
+    if (this.#engine === undefined || this.#handle === 0n) return 0;
+    return this.#engine.edgeCount(this.#handle);
   }
 
   getStats(): BloodCsrSyncStats {
+    if (
+      this.#engine !== undefined &&
+      this.#handle !== 0n &&
+      !this.#engine.isLatched
+    ) {
+      const info = this.#engine.graphInfo(this.#handle);
+      return {
+        hydrations: this.#hydrations,
+        deltaSyncs: this.#deltaSyncs,
+        cacheHits: this.#cacheHits,
+        trapRecoveries: this.#trapRecoveries,
+        nodeCount: info.nodeCount,
+        edgeCount: this.#engine.edgeCount(this.#handle),
+        totalEdgeSlots: info.totalEdgeSlots,
+        revision: info.revision,
+        journalReady: this.#journalReady,
+        wasmMemoryBytes: this.#engine.memoryByteLength,
+        strArenaBytes: info.strArenaBytes,
+        vectorBytes: info.vectorBytes,
+      };
+    }
     return {
       hydrations: this.#hydrations,
       deltaSyncs: this.#deltaSyncs,
       cacheHits: this.#cacheHits,
       trapRecoveries: this.#trapRecoveries,
-      nodeCount: this.#nodes.length,
-      edgeCount: this.#edges.length,
+      nodeCount: 0,
+      edgeCount: 0,
+      totalEdgeSlots: 0,
       revision: this.#revision,
       journalReady: this.#journalReady,
       wasmMemoryBytes: this.#engine?.memoryByteLength ?? 0,
+      strArenaBytes: 0,
+      vectorBytes: 0,
     };
   }
 
@@ -383,21 +365,53 @@ export class SemanticCsrSyncManager {
   }
 
   lookupNodeIndicesById(id: string): Uint32Array {
-    const indices = this.#nodeIdToIndices.get(id);
-    if (indices === undefined || indices.length === 0) {
+    if (this.#engine === undefined || this.#handle === 0n) {
       return new Uint32Array(0);
     }
-    const alive: number[] = [];
-    for (const index of indices) {
-      if (this.#nodes[index]?.alive === true) alive.push(index);
-    }
-    return Uint32Array.from(alive);
+    return this.#engine.lookupNodesById(this.#handle, id);
   }
 
   lookupNodeIndex(kind: string, id: string): number | undefined {
-    const index = this.#nodeKeyToIndex.get(entityKey(kind, id));
-    if (index === undefined) return undefined;
-    return this.#nodes[index]?.alive === true ? index : undefined;
+    if (this.#engine === undefined || this.#handle === 0n) return undefined;
+    const bit = this.#nodeKindToBit.get(kind);
+    if (bit === undefined) return undefined;
+    return this.#engine.lookupNode(this.#handle, bit, id);
+  }
+
+  lookupEdgeSlot(kind: string, id: string): number | undefined {
+    if (this.#engine === undefined || this.#handle === 0n) return undefined;
+    const bit = this.#edgeKindToBit.get(kind);
+    if (bit === undefined) return undefined;
+    return this.#engine.lookupEdge(this.#handle, bit, id);
+  }
+
+  decodeNodes(
+    indices: readonly number[] | Uint32Array,
+  ): readonly DecodedEntityRef[] {
+    if (
+      this.#engine === undefined ||
+      this.#handle === 0n ||
+      indices.length === 0
+    ) {
+      return [];
+    }
+    const u32 =
+      indices instanceof Uint32Array ? indices : Uint32Array.from(indices);
+    return this.#engine.decodeNodes(this.#handle, u32, this.#nodeKindNames);
+  }
+
+  decodeEdges(
+    slots: readonly number[] | Uint32Array,
+  ): readonly DecodedEntityRef[] {
+    if (
+      this.#engine === undefined ||
+      this.#handle === 0n ||
+      slots.length === 0
+    ) {
+      return [];
+    }
+    const u32 = slots instanceof Uint32Array ? slots : Uint32Array.from(slots);
+    return this.#engine.decodeEdges(this.#handle, u32, this.#edgeKindNames);
   }
 
   invalidate(): void {
@@ -427,89 +441,61 @@ export class SemanticCsrSyncManager {
     return this.#engine.exportSnapshot(this.#handle);
   }
 
+  /**
+   * Exports a self-contained 16-byte-aligned `.tgcsr` v2 (`"TGCSR002"`) binary
+   * snapshot directly from WASM — zero JSON, zero V8 mirrors.
+   */
   exportSnapshot(): Uint8Array {
-    const csrBytes = this.exportCsrBytes();
-    return encodeSnapshotEnvelope(
-      {
-        graphId: this.#graphId,
-        revision: this.#revision.toString(),
-        nodeKindNames: this.#nodeKindNames,
-        edgeKindNames: this.#edgeKindNames,
-        nodes: this.#nodes,
-        edges: this.#edges,
-      },
-      csrBytes,
-    );
+    return this.exportCsrBytes();
   }
 
+  /**
+   * Cold-loads a `.tgcsr` v2 (`"TGCSR002"`) binary snapshot directly into WASM
+   * linear memory with zero V8 node/edge allocations.
+   */
   async loadSnapshot(bytes: Uint8Array): Promise<void> {
-    const { metadata, csrBytes } = decodeSnapshotEnvelope(bytes);
-    if (metadata.graphId !== this.#graphId) {
+    const engine = await this.ensureEngine();
+    const newHandle = engine.importSnapshot(bytes);
+    const info = engine.graphInfo(newHandle);
+    if (info.graphId !== this.#graphId) {
+      engine.drop(newHandle);
       throw new Error(
-        `Blood CSR snapshot graphId mismatch: expected "${this.#graphId}", got "${metadata.graphId}".`,
+        `Blood CSR snapshot graphId mismatch: expected "${this.#graphId}", got "${info.graphId}".`,
       );
     }
-    const engine = await this.ensureEngine();
     if (this.#handle !== 0n) {
       engine.drop(this.#handle);
-      this.#handle = 0n;
     }
-    this.#handle = engine.importSnapshot(csrBytes);
-    this.#revision = BigInt(metadata.revision);
-    this.#nodes = [...metadata.nodes];
-    this.#edges = [...metadata.edges];
-    this.#rebuildJsIndexes();
+    this.#handle = newHandle;
+    this.#revision = info.revision;
+    this.#nodeKindNames = info.nodeKindNames;
+    this.#edgeKindNames = info.edgeKindNames;
+    this.#nodeKindToBit = buildIndexMap(this.#nodeKindNames);
+    this.#edgeKindToBit = buildIndexMap(this.#edgeKindNames);
+    this.#weightColumnNames = info.weightColumnNames;
+    this.#weightColumnToIndex = buildIndexMap(this.#weightColumnNames);
+    const loadedVec = info.vectorColumns[0];
+    this.#vectorColumn =
+      loadedVec === undefined ? undefined : (
+        {
+          field: loadedVec.field,
+          dims: loadedVec.dims,
+          stride: loadedVec.stride,
+          defaultMetric: loadedVec.defaultMetric,
+          defaultMetricName: metricCodeToName(loadedVec.defaultMetric),
+        }
+      );
     this.#lastFingerprint = undefined;
-  }
-
-  #rebuildJsIndexes(): void {
-    this.#nodeKeyToIndex.clear();
-    this.#nodeIdToIndices.clear();
-    this.#edgeKeyToSlot.clear();
-    for (const [index, node] of this.#nodes.entries()) {
-      this.#nodeKeyToIndex.set(entityKey(node.kind, node.id), index);
-      const list = this.#nodeIdToIndices.get(node.id);
-      if (list === undefined) {
-        this.#nodeIdToIndices.set(node.id, [index]);
-      } else {
-        list.push(index);
-      }
-    }
-    for (const [slot, edge] of this.#edges.entries()) {
-      if (edge.alive) {
-        this.#edgeKeyToSlot.set(entityKey(edge.kind, edge.id), slot);
-      }
-    }
-  }
-
-  #applyIdentityClosureMap(
-    rows: readonly AcceleratorIdentityClosureRow[],
-  ): void {
-    this.#canonicalMap.clear();
-    for (const row of rows) {
-      this.#canonicalMap.set(entityKey(row.member_kind, row.member_id), {
-        kind: row.class_kind,
-        id: row.class_id,
-      });
-    }
-  }
-
-  #resolveCanonicalIndex(nodeIndex: number): number {
-    const entry = this.#nodes[nodeIndex];
-    if (entry === undefined) return nodeIndex;
-    const mapped = this.#canonicalMap.get(entityKey(entry.kind, entry.id));
-    if (mapped === undefined) return nodeIndex;
-    const targetIndex = this.#nodeKeyToIndex.get(
-      entityKey(mapped.kind, mapped.id),
-    );
-    return targetIndex ?? nodeIndex;
   }
 
   async hydrate(ctx: AlgorithmContext): Promise<void> {
     const engine = await this.ensureEngine();
-    const snapshot = await readAcceleratorGraphSnapshot(ctx);
+    const needEdgeProps = this.#weightColumnNames.length > 0;
+    const snapshot = await readAcceleratorGraphSnapshot(ctx, {
+      vectorField: this.#vectorColumn?.field,
+      includeEdgeProps: needEdgeProps,
+    });
 
-    // Sort visible nodes and edges in exact TypeGraph code-point order
     const sortedNodes = [...snapshot.nodes].toSorted(
       (left, right) =>
         compareCodePoints(left.id, right.id) ||
@@ -521,105 +507,264 @@ export class SemanticCsrSyncManager {
         compareCodePoints(left.kind, right.kind),
     );
 
-    this.#nodes = sortedNodes.map((row) => ({
-      id: row.id,
-      kind: row.kind,
-      alive: true,
-    }));
-    this.#applyIdentityClosureMap(snapshot.identityClosure);
+    // Transient arena & key lookup used ONLY for building the flat WASM payload
+    // and immediately eligible for GC once `engine.create(payload)` completes.
+    const arena = new Utf8ArenaBuilder();
+    const graphIdSpan = arena.push(this.#graphId);
+    const nodeKindSpans = this.#nodeKindNames.map((name) => arena.push(name));
+    const edgeKindSpans = this.#edgeKindNames.map((name) => arena.push(name));
+    const weightColSpans = this.#weightColumnNames.map((name) =>
+      arena.push(name),
+    );
+    const vecColSpan =
+      this.#vectorColumn === undefined ?
+        undefined
+      : arena.push(this.#vectorColumn.field);
 
-    // Build preliminary node lookup so edges and canonical indices resolve in O(1)
-    this.#nodeKeyToIndex.clear();
-    this.#nodeIdToIndices.clear();
-    for (const [index, node] of this.#nodes.entries()) {
-      this.#nodeKeyToIndex.set(entityKey(node.kind, node.id), index);
-      const list = this.#nodeIdToIndices.get(node.id);
-      if (list === undefined) {
-        this.#nodeIdToIndices.set(node.id, [index]);
-      } else {
-        list.push(index);
-      }
-    }
-
-    // Ensure any canonical class referenced in identityClosure exists in vertex table
-    // (only possible if a class representative differs from live rows)
-    const filteredEdges: SnapshotEdgeEntry[] = [];
-    for (const row of sortedEdges) {
-      const fromIndex = this.#nodeKeyToIndex.get(
-        entityKey(row.from_kind, row.from_id),
-      );
-      const toIndex = this.#nodeKeyToIndex.get(
-        entityKey(row.to_kind, row.to_id),
-      );
-      if (fromIndex === undefined || toIndex === undefined) {
-        continue;
-      }
-      filteredEdges.push({
-        id: row.id,
-        kind: row.kind,
-        from: fromIndex,
-        to: toIndex,
-        alive: true,
-        propsJson: row.props,
-      });
-    }
-    this.#edges = filteredEdges;
-    this.#edgeKeyToSlot.clear();
-    for (const [slot, edge] of this.#edges.entries()) {
-      this.#edgeKeyToSlot.set(entityKey(edge.kind, edge.id), slot);
-    }
-
-    const nodeCount = this.#nodes.length;
-    const edgeCount = this.#edges.length;
+    const nodeCount = sortedNodes.length;
+    const nodeKeyToIndex = new Map<string, number>();
     const nodeKinds = new Uint16Array(nodeCount);
     const canonicalNode = new Uint32Array(nodeCount);
     const vertexRank = new Uint32Array(nodeCount);
-    const aliveWords = new BigUint64Array(wordCountFor(nodeCount));
+    const aliveWordCount = wordCountFor(nodeCount);
+    const aliveWords = new BigUint64Array(aliveWordCount);
+    const nodeIdOffs = new Uint32Array(nodeCount);
+    const nodeIdLens = new Uint32Array(nodeCount);
+
+    const vecCol = this.#vectorColumn;
+    const sq8Codes =
+      vecCol === undefined ? undefined : (
+        new Int8Array(nodeCount * vecCol.stride)
+      );
+    const vecScale =
+      vecCol === undefined ? undefined : new Float32Array(nodeCount);
+    const vecNormSq =
+      vecCol === undefined ? undefined : new Float32Array(nodeCount);
+    const hasVecWords =
+      vecCol === undefined ? undefined : new BigUint64Array(aliveWordCount);
 
     for (let index = 0; index < nodeCount; index++) {
-      const node = this.#nodes[index];
-      if (node === undefined) continue;
-      nodeKinds[index] = this.#nodeKindToBit.get(node.kind) ?? 0;
-      canonicalNode[index] = this.#resolveCanonicalIndex(index);
+      const row = sortedNodes[index];
+      if (row === undefined) continue;
+      nodeKeyToIndex.set(entityKey(row.kind, row.id), index);
+      nodeKinds[index] = this.#nodeKindToBit.get(row.kind) ?? 0;
+      canonicalNode[index] = index;
       vertexRank[index] = index;
       const wordIndex = Math.floor(index / 64);
-      const bit = BigInt(index % 64);
-      aliveWords[wordIndex] = (aliveWords[wordIndex] ?? 0n) | (1n << bit);
+      const bit = 1n << BigInt(index % 64);
+      aliveWords[wordIndex] = (aliveWords[wordIndex] ?? 0n) | bit;
+      const span = arena.push(row.id);
+      nodeIdOffs[index] = span.off;
+      nodeIdLens[index] = span.len;
+
+      if (
+        vecCol !== undefined &&
+        sq8Codes !== undefined &&
+        vecScale !== undefined &&
+        vecNormSq !== undefined &&
+        hasVecWords !== undefined
+      ) {
+        const q = parseAndQuantizeEmbeddingSq8(
+          row.embedding_raw,
+          vecCol.dims,
+          vecCol.stride,
+        );
+        if (q.present) {
+          sq8Codes.set(q.codes, index * vecCol.stride);
+          vecScale[index] = q.scale;
+          vecNormSq[index] = q.normSq;
+          hasVecWords[wordIndex] = (hasVecWords[wordIndex] ?? 0n) | bit;
+        }
+      }
     }
 
+    // Apply identity closure canon mapping
+    for (const row of snapshot.identityClosure) {
+      const memberIndex = nodeKeyToIndex.get(
+        entityKey(row.member_kind, row.member_id),
+      );
+      const classIndex = nodeKeyToIndex.get(
+        entityKey(row.class_kind, row.class_id),
+      );
+      if (memberIndex !== undefined && classIndex !== undefined) {
+        canonicalNode[memberIndex] = classIndex;
+      }
+    }
+
+    // Filter visible edges whose endpoints are both alive
+    const liveEdges: Readonly<{
+      row: AcceleratorEdgeRow;
+      from: number;
+      to: number;
+    }>[] = [];
+    for (const row of sortedEdges) {
+      const from = nodeKeyToIndex.get(entityKey(row.from_kind, row.from_id));
+      const to = nodeKeyToIndex.get(entityKey(row.to_kind, row.to_id));
+      if (from === undefined || to === undefined) continue;
+      liveEdges.push({ row, from, to });
+    }
+
+    const edgeCount = liveEdges.length;
     const edgeFroms = new Uint32Array(edgeCount);
     const edgeTos = new Uint32Array(edgeCount);
     const edgeKinds = new Uint16Array(edgeCount);
     const edgeWeights = new Float32Array(edgeCount);
     const edgeRanks = new Uint32Array(edgeCount);
+    const edgeIdOffs = new Uint32Array(edgeCount);
+    const edgeIdLens = new Uint32Array(edgeCount);
+
+    const wcCount = this.#weightColumnNames.length;
+    const weightValues = Array.from(
+      { length: wcCount },
+      () => new Float64Array(edgeCount),
+    );
+    const weightStatuses = Array.from(
+      { length: wcCount },
+      () => new Uint8Array(edgeCount),
+    );
 
     for (let index = 0; index < edgeCount; index++) {
-      const edge = this.#edges[index];
-      if (edge === undefined) continue;
-      edgeFroms[index] = edge.from;
-      edgeTos[index] = edge.to;
-      edgeKinds[index] = this.#edgeKindToBit.get(edge.kind) ?? 0;
+      const item = liveEdges[index];
+      if (item === undefined) continue;
+      edgeFroms[index] = item.from;
+      edgeTos[index] = item.to;
+      edgeKinds[index] = this.#edgeKindToBit.get(item.row.kind) ?? 0;
       edgeWeights[index] = 1;
       edgeRanks[index] = index;
+      const span = arena.push(item.row.id);
+      edgeIdOffs[index] = span.off;
+      edgeIdLens[index] = span.len;
+
+      if (wcCount > 0) {
+        const parsedProps = parsePropsRecord(item.row.props);
+        for (let colIndex = 0; colIndex < wcCount; colIndex++) {
+          const propertyName = this.#weightColumnNames[colIndex];
+          const classified = classifyWeightValue(
+            propertyName === undefined ? undefined : (
+              parsedProps?.[propertyName]
+            ),
+          );
+          const colVals = weightValues[colIndex];
+          const colSt = weightStatuses[colIndex];
+          if (colVals !== undefined) colVals[index] = classified.value;
+          if (colSt !== undefined) colSt[index] = classified.status;
+        }
+      }
     }
 
-    const payload = buildCreatePayload({
-      revision: snapshot.revision,
-      nodeKinds,
-      canonicalNode,
-      vertexRank,
-      aliveWords,
-      edgeFroms,
-      edgeTos,
-      edgeKinds,
-      edgeWeights,
-      edgeRanks,
-    });
+    const arenaBytes = arena.finish();
+    const vcCount = vecCol === undefined ? 0 : 1;
+    const estimatedBytes =
+      64 +
+      arenaBytes.byteLength +
+      (nodeKindSpans.length + edgeKindSpans.length) * 8 +
+      nodeCount * 18 +
+      aliveWordCount * 8 +
+      edgeCount * 26 +
+      wcCount * (8 + edgeCount * 9) +
+      (vecCol === undefined ? 0 : (
+        20 + nodeCount * (vecCol.stride + 8) + aliveWordCount * 8
+      ));
+
+    const writer = createByteWriter(estimatedBytes);
+    // Header (44 bytes)
+    writer.writeU64(snapshot.revision);
+    writer.writeU32(nodeCount);
+    writer.writeU32(edgeCount);
+    writer.writeU32(nodeKindSpans.length);
+    writer.writeU32(edgeKindSpans.length);
+    writer.writeU32(wcCount);
+    writer.writeU32(vcCount);
+    writer.writeU32(arenaBytes.byteLength);
+    writer.writeU32(graphIdSpan.off);
+    writer.writeU32(graphIdSpan.len);
+
+    // Arena & kind spans
+    writer.writeBytes(arenaBytes);
+    for (const span of nodeKindSpans) {
+      writer.writeU32(span.off);
+      writer.writeU32(span.len);
+    }
+    for (const span of edgeKindSpans) {
+      writer.writeU32(span.off);
+      writer.writeU32(span.len);
+    }
+
+    // Vertices
+    for (let index = 0; index < nodeCount; index++)
+      writer.writeU16(nodeKinds[index] ?? 0);
+    for (let index = 0; index < nodeCount; index++)
+      writer.writeU32(canonicalNode[index] ?? index);
+    for (let index = 0; index < nodeCount; index++)
+      writer.writeU32(vertexRank[index] ?? index);
+    for (let index = 0; index < aliveWordCount; index++)
+      writer.writeU64(aliveWords[index] ?? 0n);
+    for (let index = 0; index < nodeCount; index++)
+      writer.writeU32(nodeIdOffs[index] ?? 0);
+    for (let index = 0; index < nodeCount; index++)
+      writer.writeU32(nodeIdLens[index] ?? 0);
+
+    // Edges
+    for (let index = 0; index < edgeCount; index++)
+      writer.writeU32(edgeFroms[index] ?? 0);
+    for (let index = 0; index < edgeCount; index++)
+      writer.writeU32(edgeTos[index] ?? 0);
+    for (let index = 0; index < edgeCount; index++)
+      writer.writeU16(edgeKinds[index] ?? 0);
+    for (let index = 0; index < edgeCount; index++)
+      writer.writeF32(edgeWeights[index] ?? 1);
+    for (let index = 0; index < edgeCount; index++)
+      writer.writeU32(edgeRanks[index] ?? index);
+    for (let index = 0; index < edgeCount; index++)
+      writer.writeU32(edgeIdOffs[index] ?? 0);
+    for (let index = 0; index < edgeCount; index++)
+      writer.writeU32(edgeIdLens[index] ?? 0);
+
+    // Weight columns
+    for (let colIndex = 0; colIndex < wcCount; colIndex++) {
+      const span = weightColSpans[colIndex];
+      writer.writeU32(span?.off ?? 0);
+      writer.writeU32(span?.len ?? 0);
+      const colVals = weightValues[colIndex];
+      const colSt = weightStatuses[colIndex];
+      for (let index = 0; index < edgeCount; index++)
+        writer.writeF64(colVals?.[index] ?? 0);
+      if (colSt !== undefined) writer.writeBytes(colSt);
+    }
+
+    // Vector column (at most 1 currently)
+    if (
+      vecCol !== undefined &&
+      vecColSpan !== undefined &&
+      sq8Codes !== undefined &&
+      vecScale !== undefined &&
+      vecNormSq !== undefined &&
+      hasVecWords !== undefined
+    ) {
+      writer.writeU32(vecColSpan.off);
+      writer.writeU32(vecColSpan.len);
+      writer.writeU32(vecCol.dims);
+      writer.writeU32(vecCol.stride);
+      writer.writeU32(vecCol.defaultMetric);
+      writer.writeBytes(
+        new Uint8Array(
+          sq8Codes.buffer,
+          sq8Codes.byteOffset,
+          sq8Codes.byteLength,
+        ),
+      );
+      for (let index = 0; index < nodeCount; index++)
+        writer.writeF32(vecScale[index] ?? 0);
+      for (let index = 0; index < nodeCount; index++)
+        writer.writeF32(vecNormSq[index] ?? 0);
+      for (let index = 0; index < aliveWordCount; index++)
+        writer.writeU64(hasVecWords[index] ?? 0n);
+    }
 
     if (this.#handle !== 0n) {
       engine.drop(this.#handle);
     }
-    this.#handle = engine.create(payload);
+    this.#handle = engine.create(writer.finish());
     this.#revision = snapshot.revision;
     this.#journalRowCount = snapshot.journalRowCount;
     this.#journalReady = snapshot.journalReady;
@@ -652,7 +797,6 @@ export class SemanticCsrSyncManager {
             this.#cacheHits += 1;
             return;
           }
-          // Journal grew without advancing revision (e.g. non-revisionTracking writes)
           await this.hydrate(ctx);
           return;
         }
@@ -669,7 +813,6 @@ export class SemanticCsrSyncManager {
         return;
       }
 
-      // Non-journaled store: check lightweight aggregate fingerprint
       const fingerprint = await readAcceleratorLiveFingerprint(ctx);
       if (fingerprintsEqual(this.#lastFingerprint, fingerprint)) {
         this.#cacheHits += 1;
@@ -706,7 +849,6 @@ export class SemanticCsrSyncManager {
             kind: change.kind,
             id: change.id,
           });
-
           break;
         }
         case "edge": {
@@ -714,153 +856,156 @@ export class SemanticCsrSyncManager {
             kind: change.kind,
             id: change.id,
           });
-
           break;
         }
         case "identity": {
           identityChanged = true;
-
           break;
         }
         // No default
       }
     }
 
-    const currentNodes = await readAcceleratorNodesByKeys(ctx, [
-      ...nodeKeyMap.values(),
-    ]);
-    const currentNodeSet = new Set(
-      currentNodes.map((row) => entityKey(row.kind, row.id)),
+    const vecCol = this.#vectorColumn;
+    const needEdgeProps = this.#weightColumnNames.length > 0;
+    const currentNodes = await readAcceleratorNodesByKeys(
+      ctx,
+      [...nodeKeyMap.values()],
+      { vectorField: vecCol?.field },
     );
-    const currentEdges = await readAcceleratorEdgesByKeys(ctx, [
-      ...edgeKeyMap.values(),
-    ]);
+    const currentNodeMap = new Map<string, AcceleratorNodeRow>(
+      currentNodes.map((row) => [entityKey(row.kind, row.id), row]),
+    );
+    const currentEdges = await readAcceleratorEdgesByKeys(
+      ctx,
+      [...edgeKeyMap.values()],
+      { includeEdgeProps: needEdgeProps },
+    );
     const currentEdgeMap = new Map<string, AcceleratorEdgeRow>(
       currentEdges.map((row) => [entityKey(row.kind, row.id), row]),
     );
 
-    if (identityChanged) {
-      const closureRows = await readAcceleratorIdentityClosure(ctx);
-      this.#applyIdentityClosureMap(closureRows);
-    }
+    const closureRows: readonly AcceleratorIdentityClosureRow[] =
+      identityChanged ? await readAcceleratorIdentityClosure(ctx) : [];
 
-    const vertexUpserts: DeltaVertexUpsert[] = [];
-    let addedNewVertex = false;
-
-    for (const [key, ref] of nodeKeyMap) {
-      const isAlive = currentNodeSet.has(key);
-      let index = this.#nodeKeyToIndex.get(key);
-      if (index === undefined) {
-        if (!isAlive) continue;
-        index = this.#nodes.length;
-        this.#nodes.push({ id: ref.id, kind: ref.kind, alive: true });
-        this.#nodeKeyToIndex.set(key, index);
-        const list = this.#nodeIdToIndices.get(ref.id);
-        if (list === undefined) {
-          this.#nodeIdToIndices.set(ref.id, [index]);
-        } else {
-          list.push(index);
-        }
-        addedNewVertex = true;
+    // Partition edge changes into tombstones (deleted edges) and upserts (live edges;
+    // WASM automatically tombstones any previous slot for an upserted edge).
+    const edgeTombstones: Readonly<{ kind: string; id: string }>[] = [];
+    const edgeUpserts: AcceleratorEdgeRow[] = [];
+    for (const [key, ref] of edgeKeyMap) {
+      const liveRow = currentEdgeMap.get(key);
+      if (liveRow === undefined) {
+        edgeTombstones.push(ref);
       } else {
-        this.#nodes[index] = { id: ref.id, kind: ref.kind, alive: isAlive };
-      }
-      vertexUpserts.push({
-        u: index,
-        kind: this.#nodeKindToBit.get(ref.kind) ?? 0,
-        alive: isAlive,
-        canonical: this.#resolveCanonicalIndex(index),
-        rank: index,
-      });
-    }
-
-    // If identity closure changed, refresh canonical pointers for all vertices
-    if (identityChanged) {
-      const updatedSet = new Set(vertexUpserts.map((item) => item.u));
-      for (const [index, node] of this.#nodes.entries()) {
-        if (updatedSet.has(index)) continue;
-        vertexUpserts.push({
-          u: index,
-          kind: this.#nodeKindToBit.get(node.kind) ?? 0,
-          alive: node.alive,
-          canonical: this.#resolveCanonicalIndex(index),
-          rank: index,
-        });
+        edgeUpserts.push(liveRow);
       }
     }
 
-    const edgeTombstones: number[] = [];
-    const edgeAdds: DeltaEdgeAdd[] = [];
-    let addedNewEdge = false;
+    const writer = createByteWriter(256 + changes.length * 64);
+    // Header (28 bytes)
+    writer.writeU64(newRevision);
+    writer.writeU32(nodeKeyMap.size);
+    writer.writeU32(edgeTombstones.length);
+    writer.writeU32(edgeUpserts.length);
+    writer.writeU32(identityChanged ? 1 : 0);
+    writer.writeU32(closureRows.length);
 
-    for (const [key] of edgeKeyMap) {
-      const existingSlot = this.#edgeKeyToSlot.get(key);
-      if (existingSlot !== undefined) {
-        edgeTombstones.push(existingSlot);
-        const previous = this.#edges[existingSlot];
-        if (previous !== undefined) {
-          this.#edges[existingSlot] = { ...previous, alive: false };
-        }
-        this.#edgeKeyToSlot.delete(key);
-      }
-      const row = currentEdgeMap.get(key);
-      if (row !== undefined) {
-        const fromIndex = this.#nodeKeyToIndex.get(
-          entityKey(row.from_kind, row.from_id),
-        );
-        const toIndex = this.#nodeKeyToIndex.get(
-          entityKey(row.to_kind, row.to_id),
-        );
-        if (fromIndex !== undefined && toIndex !== undefined) {
-          const newSlot = this.#edges.length;
-          this.#edges.push({
-            id: row.id,
-            kind: row.kind,
-            from: fromIndex,
-            to: toIndex,
-            alive: true,
-            propsJson: row.props,
-          });
-          this.#edgeKeyToSlot.set(key, newSlot);
-          edgeAdds.push({
-            from: fromIndex,
-            to: toIndex,
-            kind: this.#edgeKindToBit.get(row.kind) ?? 0,
-            weight: 1,
-            rank: newSlot,
-          });
-          addedNewEdge = true;
+    // 1. Node upserts (with optional SQ8 vector updates)
+    for (const [key, ref] of nodeKeyMap) {
+      const liveRow = currentNodeMap.get(key);
+      const alive = liveRow !== undefined;
+      const idBytes = utf8Encoder.encode(ref.id);
+      const hasVecUpdate = vecCol !== undefined;
+      writer.writeU16(this.#nodeKindToBit.get(ref.kind) ?? 0);
+      writer.writeU8(alive ? 1 : 0);
+      writer.writeU8(hasVecUpdate ? 1 : 0);
+      writer.writeU16(idBytes.byteLength);
+      writer.writeU16(0);
+      writer.writeBytes(idBytes);
+
+      if (vecCol !== undefined) {
+        writer.writeU32(0); // col_idx 0
+        const q =
+          alive ?
+            parseAndQuantizeEmbeddingSq8(
+              liveRow.embedding_raw,
+              vecCol.dims,
+              vecCol.stride,
+            )
+          : { present: false, scale: 0, normSq: 0, codes: new Int8Array(0) };
+        writer.writeU8(q.present ? 1 : 0);
+        writer.writeU8(0);
+        writer.writeU16(0);
+        if (q.present) {
+          writer.writeF32(q.scale);
+          writer.writeF32(q.normSq);
+          writer.writeBytes(
+            new Uint8Array(
+              q.codes.buffer,
+              q.codes.byteOffset,
+              q.codes.byteLength,
+            ),
+          );
         }
       }
     }
 
-    const vertexRankUpdates: RankUpdate[] = [];
-    if (addedNewVertex) {
-      const denseRanks = computeDenseVertexRanks(this.#nodes);
-      for (const [index, denseRank] of denseRanks.entries()) {
-        vertexRankUpdates.push({ index, rank: denseRank });
+    // 2. Edge tombstones
+    for (const ref of edgeTombstones) {
+      const idBytes = utf8Encoder.encode(ref.id);
+      writer.writeU16(this.#edgeKindToBit.get(ref.kind) ?? 0);
+      writer.writeU16(idBytes.byteLength);
+      writer.writeBytes(idBytes);
+    }
+
+    // 3. Edge upserts (with classified weight columns)
+    for (const row of edgeUpserts) {
+      const eidBytes = utf8Encoder.encode(row.id);
+      const fidBytes = utf8Encoder.encode(row.from_id);
+      const tidBytes = utf8Encoder.encode(row.to_id);
+      writer.writeU16(this.#edgeKindToBit.get(row.kind) ?? 0);
+      writer.writeU16(eidBytes.byteLength);
+      writer.writeU16(this.#nodeKindToBit.get(row.from_kind) ?? 0);
+      writer.writeU16(fidBytes.byteLength);
+      writer.writeU16(this.#nodeKindToBit.get(row.to_kind) ?? 0);
+      writer.writeU16(tidBytes.byteLength);
+      writer.writeBytes(eidBytes);
+      writer.writeBytes(fidBytes);
+      writer.writeBytes(tidBytes);
+
+      if (this.#weightColumnNames.length > 0) {
+        const parsedProps = parsePropsRecord(row.props);
+        for (const propertyName of this.#weightColumnNames) {
+          const classified = classifyWeightValue(parsedProps?.[propertyName]);
+          writer.writeU8(classified.status);
+          writer.writeF64(classified.value);
+        }
       }
     }
 
-    const edgeRankUpdates: RankUpdate[] = [];
-    if (addedNewEdge) {
-      const denseEdgeRanks = computeDenseEdgeRanks(this.#edges);
-      for (const [index, denseEdgeRank] of denseEdgeRanks.entries()) {
-        edgeRankUpdates.push({ index, rank: denseEdgeRank });
-      }
+    // 4. Identity closure pairs
+    for (const row of closureRows) {
+      const midBytes = utf8Encoder.encode(row.member_id);
+      const cidBytes = utf8Encoder.encode(row.class_id);
+      writer.writeU16(this.#nodeKindToBit.get(row.member_kind) ?? 0);
+      writer.writeU16(midBytes.byteLength);
+      writer.writeU16(this.#nodeKindToBit.get(row.class_kind) ?? 0);
+      writer.writeU16(cidBytes.byteLength);
+      writer.writeBytes(midBytes);
+      writer.writeBytes(cidBytes);
     }
 
-    const payload = buildDeltaPayload({
-      newRevision,
-      vertexUpserts,
-      edgeTombstones,
-      edgeAdds,
-      vertexRankUpdates,
-      edgeRankUpdates,
-    });
-    engine.applyDelta(this.#handle, payload);
+    engine.applyDelta(this.#handle, writer.finish());
     this.#revision = newRevision;
     this.#journalRowCount = newJournalRowCount;
     this.#deltaSyncs += 1;
   }
+}
+
+function buildIndexMap(names: readonly string[]): ReadonlyMap<string, number> {
+  const map = new Map<string, number>();
+  for (const [index, name] of names.entries()) {
+    map.set(name, index);
+  }
+  return map;
 }

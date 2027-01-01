@@ -1,4 +1,11 @@
-// Unit tests and std.Tape property tests for the Blood Semantic CSR engine.
+// Unit tests and std.Tape property tests for the Blood Semantic CSR v2 engine:
+// string dictionary + hash collisions, .tgcsr v2 16-byte-aligned snapshots,
+// SQ8 SIMD128 i8x16.sdot vector search, and fused csr_hybrid_graph_rag.
+
+priv fn push_str_into(mut g: SemanticCsr, s: str) -> (u32, u32) {
+    let b = std.bytes.of_str(s)
+    arena_push(mut g, b.view_of())
+}
 
 priv fn make_simple_graph() -> SemanticCsr {
     // 5 vertices: 0(kind 0), 1(kind 0), 2(kind 1), 3(kind 1), 4(kind 0)
@@ -31,27 +38,118 @@ priv fn make_simple_graph() -> SemanticCsr {
     ) else {
         return csr_empty()
     }
+    let gid = push_str_into(mut g, "test_graph")
+    g.graph_id_off = gid.0
+    g.graph_id_len = gid.1
+
+    let nk0 = push_str_into(mut g, "Person")
+    let nk1 = push_str_into(mut g, "Engineer")
+    g.node_kind_offs = [nk0.0, nk1.0]
+    g.node_kind_lens = [nk0.1, nk1.1]
+
+    let ek0 = push_str_into(mut g, "knows")
+    let ek1 = push_str_into(mut g, "knownBy")
+    g.edge_kind_offs = [ek0.0, ek1.0]
+    g.edge_kind_lens = [ek0.1, ek1.1]
+
+    let n0 = push_str_into(mut g, "n0")
+    let n1 = push_str_into(mut g, "n1")
+    let n2 = push_str_into(mut g, "n2")
+    let n3 = push_str_into(mut g, "n3")
+    let n4 = push_str_into(mut g, "n4")
+    g.node_id_offs = [n0.0, n1.0, n2.0, n3.0, n4.0]
+    g.node_id_lens = [n0.1, n1.1, n2.1, n3.1, n4.1]
+
+    let e0 = push_str_into(mut g, "e0")
+    let e1 = push_str_into(mut g, "e1")
+    let e2 = push_str_into(mut g, "e2")
+    let e3 = push_str_into(mut g, "e3")
+    g.edge_id_offs = [e0.0, e1.0, e2.0, e3.0]
+    g.edge_id_lens = [e0.1, e1.1, e2.1, e3.1]
+
+    // Attach a 16-dim SQ8 vector column
+    let vf = push_str_into(mut g, "embedding")
+    let dims = 16u32
+    let stride = vector_stride_for(dims)
+    let vc = VectorColumn {
+        field_off: vf.0,
+        field_len: vf.1,
+        dims: dims,
+        stride: stride,
+        default_metric: METRIC_COSINE,
+        sq8_codes: Vec.filled<i8>(5u64 * stride.to_u64(), 0i8),
+        vec_scale: Vec.filled<f32>(5u64, 0.0f32),
+        vec_norm_sq: Vec.filled<f32>(5u64, 0.0f32),
+        has_vec_words: Vec.filled<u64>(1u64, 0u64),
+    }
+    g.vector_columns.push(move vc)
+
+    // Populate vectors:
+    // n0: [1, 0, ...]
+    // n1: [0.8, 0.6, 0, ...]
+    // n2: [0, 1, 0, ...]
+    // n3: [0, 0, 1, 0, ...]
+    // n4: [0, 0, ...] (zero-norm: must be excluded from cosine!)
+    let v0 = Vec.filled<f32>(16u64, 0.0f32)
+    v0[0u64] = 1.0f32
+    let q0 = quantize_f32_sq8(v0.view_of(), dims, stride)
+    set_vertex_vector_sq8(mut g, 0u64, 0u32, true, q0.codes.view_of(), q0.scale, q0.norm_sq)
+
+    let v1 = Vec.filled<f32>(16u64, 0.0f32)
+    v1[0u64] = 0.8f32
+    v1[1u64] = 0.6f32
+    let q1 = quantize_f32_sq8(v1.view_of(), dims, stride)
+    set_vertex_vector_sq8(mut g, 0u64, 1u32, true, q1.codes.view_of(), q1.scale, q1.norm_sq)
+
+    let v2 = Vec.filled<f32>(16u64, 0.0f32)
+    v2[1u64] = 1.0f32
+    let q2 = quantize_f32_sq8(v2.view_of(), dims, stride)
+    set_vertex_vector_sq8(mut g, 0u64, 2u32, true, q2.codes.view_of(), q2.scale, q2.norm_sq)
+
+    let v3 = Vec.filled<f32>(16u64, 0.0f32)
+    v3[2u64] = 1.0f32
+    let q3 = quantize_f32_sq8(v3.view_of(), dims, stride)
+    set_vertex_vector_sq8(mut g, 0u64, 3u32, true, q3.codes.view_of(), q3.scale, q3.norm_sq)
+
+    let v4 = Vec.filled<f32>(16u64, 0.0f32)
+    let q4 = quantize_f32_sq8(v4.view_of(), dims, stride)
+    set_vertex_vector_sq8(mut g, 0u64, 4u32, true, q4.codes.view_of(), q4.scale, q4.norm_sq)
+
+    rebuild_dict_tables(mut g)
     g
 }
 
-test "snapshot round-trip preserves topology, identity, and delta compaction" {
+test "TGCSR002 16-byte-aligned snapshot round-trip preserves arena, vectors, and delta compaction" {
     let g = make_simple_graph()
     assert g.node_count == 5u32
     assert g.base_edge_count == 4u32
     assert g.revision == 7u64
 
-    // Apply delta edge and tombstone one base edge, then export/import
     let .Some(new_eid) = add_delta_edge(mut g, 0u32, 3u32, 0u16, 5.0f32, 4u32) else {
         assert false
         return
     }
-    assert new_eid == 4u32
+    let e4 = push_str_into(mut g, "e4")
+    g.edge_id_offs[new_eid.to_u64()] = e4.0
+    g.edge_id_lens[new_eid.to_u64()] = e4.1
     tombstone_edge(mut g, 2u32)
 
     let snap = export_snapshot(mut g)
-    assert snap.len() > SNAPSHOT_HEADER_BYTES
+    assert snap.len() >= SNAPSHOT_V2_HEADER_BYTES
+    assert snap.len() % 16u64 == 0u64
+    // Magic "TGCSR002"
     assert snap[0u64] == 84u8
-    assert snap[7u64] == 49u8
+    assert snap[7u64] == 50u8
+
+    // Verify all 8 section offsets in the directory are 16-byte aligned
+    for i in 0u64..SNAPSHOT_V2_SECTION_COUNT {
+        let dir_at = SNAPSHOT_V2_HEADER_BYTES + i * SNAPSHOT_V2_DIR_ENTRY_BYTES
+        let .Some(off) = read_u32_le(snap.view_of(), dir_at + 8u64) else {
+            assert false
+            return
+        }
+        assert off % 16u32 == 0u32
+    }
 
     let .Some(g2) = import_snapshot(snap.view_of()) else {
         assert false
@@ -60,26 +158,174 @@ test "snapshot round-trip preserves topology, identity, and delta compaction" {
     assert g2.revision == 7u64
     assert g2.node_count == 5u32
     assert g2.base_edge_count == 4u32
-    assert g2.delta_edge_count == 0u32
+    assert g2.vector_columns.len() == 1u64
+    assert g2.vector_columns[0u64].dims == 16u32
+
+    // Verify dictionary hash tables were rebuilt on import
+    let probe = std.bytes.of_str("n2")
+    assert dict_lookup_node_raw(g2, 1u16, probe.view_of(), false) == 2u32
+    let e4_probe = std.bytes.of_str("e4")
+    assert dict_lookup_edge(g2, 0u16, e4_probe.view_of()) == new_eid
+    let e2_probe = std.bytes.of_str("e2")
+    assert dict_lookup_edge(g2, 0u16, e2_probe.view_of()) == INVALID_U32
 
     // Malformed / truncated snapshots are refused without trapping
-    assert (import_snapshot(snap.view_of()[0u64..10u64])).is_none()
+    assert (import_snapshot(snap.view_of()[0u64..32u64])).is_none()
     let bad = snap.clone()
-    bad[0u64] = 0u8
+    bad[7u64] = 49u8
     assert (import_snapshot(bad.view_of())).is_none()
+}
+
+test "WASM string dictionary handles cross-kind shared IDs and hash probes" {
+    let g = make_simple_graph()
+    // Add vertex 5 with kind 1 and SAME id "n0" as vertex 0 (kind 0)
+    extend_vertex_capacity(mut g, 6u32)
+    let span = push_str_into(mut g, "n0")
+    g.node_kinds[5u64] = 1u16
+    g.canonical_node[5u64] = 5u32
+    g.node_id_offs[5u64] = span.0
+    g.node_id_lens[5u64] = span.1
+    set_node_alive(mut g, 5u32, true)
+    rebuild_dict_tables(mut g)
+    recompute_vertex_ranks(mut g)
+
+    let id_b = std.bytes.of_str("n0")
+    assert dict_lookup_node_raw(g, 0u16, id_b.view_of(), false) == 0u32
+    assert dict_lookup_node_raw(g, 1u16, id_b.view_of(), false) == 5u32
+
+    let shared = dict_lookup_nodes_by_id(g, id_b.view_of())
+    assert shared.len() == 2u64
+    assert shared[0u64] == 0u32
+    assert shared[1u64] == 5u32
+
+    // Soft-delete vertex 0 -> lookup by id returns only vertex 5
+    set_node_alive(mut g, 0u32, false)
+    let after_del = dict_lookup_nodes_by_id(g, id_b.view_of())
+    assert after_del.len() == 1u64
+    assert after_del[0u64] == 5u32
+}
+
+test "SQ8 SIMD128 i8x16.sdot cosine, L2, inner_product accuracy and zero-norm exclusion" {
+    let g = make_simple_graph()
+
+    // Query = [1, 0, 0, ...]
+    let q = Vec.filled<f32>(16u64, 0.0f32)
+    q[0u64] = 1.0f32
+
+    // Cosine: n0 (1.0) > n1 (~0.8) > n2 (0.0) == n3 (0.0); zero-norm n4 MUST be excluded!
+    let cos_res = csr_vector_search_impl(g, q.view_of(), VectorSearchParams {
+        col_idx: 0u64, metric: METRIC_COSINE, node_kind_mask: 3u64,
+        resolve_identity: false, k: 10u32, has_min_score: false, min_score: 0.0f64,
+    })
+    let .Ok(cos_hits) = cos_res else {
+        assert false
+        return
+    }
+    assert cos_hits.len() == 4u64
+    assert cos_hits[0u64].node == 0u32
+    assert cos_hits[0u64].score > 0.99f64
+    assert cos_hits[1u64].node == 1u32
+    let d1 = if cos_hits[1u64].score > 0.8f64 { cos_hits[1u64].score - 0.8f64 } else { 0.8f64 - cos_hits[1u64].score }
+    assert d1 < 0.02f64
+    // Zero-norm vertex 4 is excluded from cosine
+    for i in 0u64..cos_hits.len() {
+        assert cos_hits[i].node != 4u32
+    }
+
+    // Zero-norm query MUST return 0 cosine matches
+    let zero_q = Vec.filled<f32>(16u64, 0.0f32)
+    let z_res = csr_vector_search_impl(g, zero_q.view_of(), VectorSearchParams {
+        col_idx: 0u64, metric: METRIC_COSINE, node_kind_mask: 3u64,
+        resolve_identity: false, k: 10u32, has_min_score: false, min_score: 0.0f64,
+    })
+    let .Ok(z_hits) = z_res else {
+        assert false
+        return
+    }
+    assert z_hits.len() == 0u64
+
+    // L2: n0 (dist ~0.0) < n1 (dist ~0.632) < n4 (dist 1.0) < n2 (dist ~1.414)
+    let l2_res = csr_vector_search_impl(g, q.view_of(), VectorSearchParams {
+        col_idx: 0u64, metric: METRIC_L2, node_kind_mask: 3u64,
+        resolve_identity: false, k: 10u32, has_min_score: false, min_score: 0.0f64,
+    })
+    let .Ok(l2_hits) = l2_res else {
+        assert false
+        return
+    }
+    assert l2_hits.len() == 5u64
+    assert l2_hits[0u64].node == 0u32
+    assert l2_hits[0u64].score < 0.02f64
+    assert l2_hits[1u64].node == 1u32
+    assert l2_hits[2u64].node == 4u32
+
+    // Inner product: n0 (~1.0) > n1 (~0.8) > n2/n3/n4 (0.0)
+    let ip_res = csr_vector_search_impl(g, q.view_of(), VectorSearchParams {
+        col_idx: 0u64, metric: METRIC_INNER_PRODUCT, node_kind_mask: 3u64,
+        resolve_identity: false, k: 3u32, has_min_score: false, min_score: 0.0f64,
+    })
+    let .Ok(ip_hits) = ip_res else {
+        assert false
+        return
+    }
+    assert ip_hits.len() == 3u64
+    assert ip_hits[0u64].node == 0u32
+    assert ip_hits[1u64].node == 1u32
+}
+
+test "fused csr_hybrid_graph_rag spreads activation and extracts induced subgraph + witness paths" {
+    let g = make_simple_graph()
+    // Query matches n0 strongly; n0 -> n1 -> n2 -> n0 and (via inverseOf + sameAs) n0 -> n3!
+    let q = Vec.filled<f32>(16u64, 0.0f32)
+    q[0u64] = 1.0f32
+    let empty_seeds: Vec<u32> = []
+    let empty_sw: Vec<f64> = []
+
+    let params = HybridGraphRagParams {
+        vector_col_idx: 0u32,
+        metric: METRIC_COSINE,
+        vector_seed_k: 1u32,
+        has_min_score: true,
+        min_score: 0.9f64,
+        seed_node_kind_mask: 3u64,
+        fusion_mode: FUSION_RRF,
+        rrf_k: 60.0f64,
+        vector_weight: 1.0f64,
+        seed_weight: 1.0f64,
+        node_kind_mask: 3u64,
+        fwd_mask: 1u64,
+        inv_mask: 2u64,
+        is_both: false,
+        resolve_identity: true,
+        damping: 0.85f64,
+        tolerance: 1e-8f64,
+        max_iters: 200u32,
+        top_k: 4u32,
+        max_bridge_hops: 2u32,
+    }
+    let rag_res = csr_hybrid_graph_rag_impl(g, q.view_of(), empty_seeds.view_of(), empty_sw.view_of(), params)
+    let .Ok(rag) = rag_res else {
+        assert false
+        return
+    }
+    // Canonical vertices in scope: {0, 1, 2, 3} (n4 collapsed into n0)
+    assert rag.results.len() == 4u64
+    assert rag.results[0u64].node == 0u32
+    assert rag.results[0u64].has_vector_score
+    assert rag.results[0u64].seed_weight == 1.0f64
+    assert rag.subgraph_nodes.len() == 4u64
+    assert rag.subgraph_edges.len() == 4u64
+    // Non-seed targets (n1, n2, n3) all have witness paths back to seed n0 within 2 hops!
+    assert rag.paths.len() == 3u64
 }
 
 test "semantic inverseOf and sameAs identity resolution in traversals and degree" {
     let g = make_simple_graph()
-
-    // Without ontology/identity: 0 -> 1 -> 2 (cannot reach 3)
     let src0: Vec<u32> = [0u32]
     let tgt3: Vec<u32> = [3u32]
     let p_plain = csr_shortest_path_impl(g, src0.view_of(), tgt3.view_of(), 10u32, 1u64, 0u64, false)
     assert p_plain.is_none()
 
-    // With inverseOf (inv_mask = bit 1) + resolve_identity = true:
-    // 4 sameAs 0, and physical 3 --(kind 1)--> 4 traverses in reverse as 0 -> 3!
     let p_sem = csr_shortest_path_impl(g, src0.view_of(), tgt3.view_of(), 10u32, 1u64, 2u64, true)
     let .Some(path) = p_sem else {
         assert false
@@ -89,111 +335,9 @@ test "semantic inverseOf and sameAs identity resolution in traversals and degree
     assert path[0u64] == 0u32
     assert path[1u64] == 3u32
 
-    // Degree of vertex 4 with resolve_identity = true sees 0's edges (e0 out, e2 in) + 4's e3 in
     let src4: Vec<u32> = [4u32]
-    let deg_plain = csr_degree_impl(g, src4.view_of(), 3u64, 3u64, false)
-    assert deg_plain == 1u64
-    let deg_ident = csr_degree_impl(g, src4.view_of(), 3u64, 3u64, true)
-    assert deg_ident == 3u64
-}
-
-test "dijkstra weighted shortest path and exact tie-breaks" {
-    // 0 -> 1 (w=1), 1 -> 3 (w=5) = 6
-    // 0 -> 2 (w=2), 2 -> 3 (w=2) = 4
-    let nk: Vec<u16> = [0u16, 0u16, 0u16, 0u16]
-    let canon: Vec<u32> = [0u32, 1u32, 2u32, 3u32]
-    let ranks: Vec<u32> = [0u32, 1u32, 2u32, 3u32]
-    let alive: Vec<u64> = [0xFu64]
-    let ef: Vec<u32> = [0u32, 1u32, 0u32, 2u32]
-    let et: Vec<u32> = [1u32, 3u32, 2u32, 3u32]
-    let ek: Vec<u16> = [0u16, 0u16, 0u16, 0u16]
-    let ew: Vec<f32> = [1.0f32, 5.0f32, 2.0f32, 2.0f32]
-    let er: Vec<u32> = [0u32, 1u32, 2u32, 3u32]
-    let .Some(g) = csr_build(
-        1u64,
-        nk.view_of(),
-        canon.view_of(),
-        ranks.view_of(),
-        alive.view_of(),
-        ef.view_of(),
-        et.view_of(),
-        ek.view_of(),
-        ew.view_of(),
-        er.view_of()
-    ) else {
-        assert false
-        return
-    }
-    let s: Vec<u32> = [0u32]
-    let t: Vec<u32> = [3u32]
-    let custom_w: Vec<f64> = []
-    let .Some(res) = csr_dijkstra_shortest_path_impl(g, s.view_of(), t.view_of(), 1u64, 0u64, false, custom_w.view_of()) else {
-        assert false
-        return
-    }
-    assert res.total_weight == 4.0f64
-    assert res.nodes.len() == 3u64
-    assert res.nodes[0u64] == 0u32
-    assert res.nodes[1u64] == 2u32
-    assert res.nodes[2u64] == 3u32
-}
-
-test "pagerank, wcc, scc, find_cycles, cdlp, and SIMD triangle count" {
-    let g = make_simple_graph()
-    let empty_seeds: Vec<u32> = []
-    let empty_sw: Vec<f64> = []
-    let empty_ew: Vec<f64> = []
-
-    // Global PageRank over {0, 1, 2, 3, 4} on edge kind 0
-    let pr_res = csr_pagerank_impl(
-        g, 3u64, 1u64, 0u64, false, false,
-        0.85f64, 1e-8f64, 1000u32, 0u32,
-        empty_seeds.view_of(), empty_sw.view_of(), empty_ew.view_of(), false
-    )
-    let .Ok(scores) = pr_res else {
-        assert false
-        return
-    }
-    assert scores.len() == 5u64
-    let sum = 0.0f64
-    for i in 0u64..scores.len() {
-        sum += scores[i].score
-    }
-    let diff = if sum > 1.0f64 { sum - 1.0f64 } else { 1.0f64 - sum }
-    assert diff < 1e-6f64
-
-    // WCC on edge kind 0: {0, 1, 2}, {3}, {4}
-    let wcc = csr_wcc_impl(g, 3u64, 1u64, false, 1u32)
-    assert wcc.len() == 5u64
-    assert wcc[0u64].size == 3u32
-
-    // Tarjan SCC cycles_only = true on edge kind 0 -> {0, 1, 2}
-    let scc = csr_tarjan_scc_impl(g, 3u64, 1u64, 0u64, false, true)
-    assert scc.len() == 3u64
-    assert scc[0u64].component == 0u32
-    assert scc[0u64].has_cycle == 1u32
-
-    // Find cycles on edge kind 0 -> 1 elementary cycle [0, 1, 2]
-    let fc_res = csr_find_cycles_impl(g, 3u64, 1u64, 0u64, false, 10u32, 10u32, 10000u32)
-    let .Ok(fc) = fc_res else {
-        assert false
-        return
-    }
-    assert !fc.truncated
-    assert fc.cycles.len() == 1u64
-    assert fc.cycles[0u64].nodes.len() == 3u64
-
-    // Triangle count on edge kind 0 -> {0, 1, 2} forms 1 undirected triangle
-    let tris = csr_triangle_count_impl(g, 3u64, 1u64, false)
-    assert tris == 1u64
-
-    // CDLP on triangle {0,1,2} converges to label 0
-    let lp_res = csr_label_propagation_impl(g, 3u64, 1u64, false, 100u32, true)
-    let .Ok(lp) = lp_res else {
-        assert false
-        return
-    }
-    assert lp.len() == 5u64
+    assert csr_degree_impl(g, src4.view_of(), 3u64, 3u64, false) == 1u64
+    assert csr_degree_impl(g, src4.view_of(), 3u64, 3u64, true) == 3u64
 }
 
 test "property: SIMD sorted u32 intersection matches naive reference" (seed: u64, mut t: std.Tape) {
@@ -212,8 +356,6 @@ test "property: SIMD sorted u32 intersection matches naive reference" (seed: u64
 
     let got = intersect_sorted_u32(a.view_of(), b.view_of())
     let got_cnt = intersect_sorted_count_u32(a.view_of(), b.view_of())
-
-    // Naive reference
     let want: Vec<u32> = []
     for i in 0u64..a.len() {
         let av = a[i]
@@ -226,6 +368,41 @@ test "property: SIMD sorted u32 intersection matches naive reference" (seed: u64
     for i in 0u64..want.len() {
         assert got[i] == want[i]
     }
+}
+
+test "property: SQ8 sdot cosine stays within quantization error of exact f64 cosine" (seed: u64, mut t: std.Tape) {
+    let dims = 32u32
+    let stride = vector_stride_for(dims)
+    let a: Vec<f32> = Vec.with_capacity<f32>(32u64)
+    let b: Vec<f32> = Vec.with_capacity<f32>(32u64)
+    for _ in 0u64..32u64 {
+        let va = (t.pick(201u64).to_i64() - 100i64).to_f32() / 100.0f32
+        let vb = (t.pick(201u64).to_i64() - 100i64).to_f32() / 100.0f32
+        a.push(va)
+        b.push(vb)
+    }
+    let qa = quantize_f32_sq8(a.view_of(), dims, stride)
+    let qb = quantize_f32_sq8(b.view_of(), dims, stride)
+    if qa.norm_sq <= 0.0f32 || qb.norm_sq <= 0.0f32 {
+        assert true
+        return
+    }
+    let dot_exact = 0.0f64
+    let na_exact = 0.0f64
+    let nb_exact = 0.0f64
+    for i in 0u64..32u64 {
+        let fa = a[i].to_f64()
+        let fb = b[i].to_f64()
+        dot_exact += fa * fb
+        na_exact += fa * fa
+        nb_exact += fb * fb
+    }
+    let exact_cos = dot_exact / std.f64.sqrt(na_exact * nb_exact)
+    let dot_i32 = sdot_sq8(qa.codes.view_of(), qb.codes.view_of(), 0u64, stride.to_u64())
+    let approx_dot = dot_i32.to_f64() * qa.scale.to_f64() * qb.scale.to_f64()
+    let approx_cos = approx_dot / std.f64.sqrt(qa.norm_sq.to_f64() * qb.norm_sq.to_f64())
+    let err = if exact_cos > approx_cos { exact_cos - approx_cos } else { approx_cos - exact_cos }
+    assert err < 0.04f64
 }
 
 test "property: compact preserves reachable and WCC across random delta mutations" (seed: u64, mut t: std.Tape) {

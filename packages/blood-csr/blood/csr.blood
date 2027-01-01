@@ -1,4 +1,6 @@
-// Two-Tier Semantic Double-CSR with O(1) identity resolution and dynamic delta overlay.
+// Two-Tier Semantic Double-CSR with WASM-resident string arena, FNV-1a hash tables,
+// columnar edge weights, SQ8 SIMD128 quantized vector store, O(1) identity resolution,
+// and dynamic delta overlay.
 
 pub const INVALID_U32: u32 = 0xFFFF_FFFFu32
 pub const DIR_OUT: u32 = 0u32
@@ -14,6 +16,17 @@ pub const STATUS_OSCILLATING: i32 = 5i32
 pub const STATUS_SEARCH_LIMIT: i32 = 6i32
 pub const STATUS_INVALID_SNAPSHOT: i32 = 7i32
 pub const STATUS_NOT_FOUND: i32 = 8i32
+pub const STATUS_INVALID_EDGE_WEIGHT: i32 = 9i32
+
+pub const WEIGHT_OK: u8 = 0u8
+pub const WEIGHT_MISSING: u8 = 1u8
+pub const WEIGHT_NON_NUMERIC: u8 = 2u8
+pub const WEIGHT_NEGATIVE: u8 = 3u8
+pub const WEIGHT_OUT_OF_RANGE: u8 = 4u8
+
+pub const METRIC_COSINE: u32 = 0u32
+pub const METRIC_L2: u32 = 1u32
+pub const METRIC_INNER_PRODUCT: u32 = 2u32
 
 pub const DEFAULT_COMPACT_THRESHOLD: u32 = 4096u32
 
@@ -25,6 +38,25 @@ pub struct DeltaEdge {
     pub weight: f32
 }
 
+pub struct WeightColumn {
+    pub name_off: u32
+    pub name_len: u32
+    pub values: Vec<f64>
+    pub status: Vec<u8>
+}
+
+pub struct VectorColumn {
+    pub field_off: u32
+    pub field_len: u32
+    pub dims: u32
+    pub stride: u32
+    pub default_metric: u32
+    pub sq8_codes: Vec<i8>
+    pub vec_scale: Vec<f32>
+    pub vec_norm_sq: Vec<f32>
+    pub has_vec_words: Vec<u64>
+}
+
 pub struct SemanticCsr {
     pub revision: u64
     pub node_count: u32
@@ -32,6 +64,26 @@ pub struct SemanticCsr {
     pub total_edge_slots: u32
     pub delta_edge_count: u32
     pub compact_threshold: u32
+
+    // WASM-resident UTF-8 string arena & interning tables (zero V8 mirrors!)
+    pub str_arena: Vec<u8>
+    pub graph_id_off: u32
+    pub graph_id_len: u32
+    pub node_kind_offs: Vec<u32>
+    pub node_kind_lens: Vec<u32>
+    pub edge_kind_offs: Vec<u32>
+    pub edge_kind_lens: Vec<u32>
+    pub node_id_offs: Vec<u32>
+    pub node_id_lens: Vec<u32>
+    pub edge_id_offs: Vec<u32>
+    pub edge_id_lens: Vec<u32>
+    pub edge_slot_kinds: Vec<u16>
+
+    // Open-addressing power-of-two FNV-1a hash tables (INVALID_U32 = empty)
+    pub node_key_table: Vec<u32>
+    pub node_id_table: Vec<u32>
+    pub node_id_next: Vec<u32>
+    pub edge_key_table: Vec<u32>
 
     // Dense vertex tables indexed by 0..node_count
     pub node_kinds: Vec<u16>
@@ -43,14 +95,14 @@ pub struct SemanticCsr {
     pub class_head: Vec<u32>
     pub class_next: Vec<u32>
 
-    // Packed base forward CSR (sorted by (kind, target) per vertex)
+    // Packed base forward CSR (sorted by (kind, target, edge_id) per vertex)
     pub fwd_offsets: Vec<u32>
     pub fwd_targets: Vec<u32>
     pub fwd_edge_ids: Vec<u32>
     pub fwd_kinds: Vec<u16>
     pub fwd_weights: Vec<f32>
 
-    // Packed base reverse CSR (sorted by (kind, target) per vertex)
+    // Packed base reverse CSR (sorted by (kind, target, edge_id) per vertex)
     pub rev_offsets: Vec<u32>
     pub rev_targets: Vec<u32>
     pub rev_edge_ids: Vec<u32>
@@ -64,6 +116,12 @@ pub struct SemanticCsr {
     // Dynamic delta overlay for O(1) amortized OLTP mutations
     pub delta_fwd: Vec<Vec<DeltaEdge>>
     pub delta_rev: Vec<Vec<DeltaEdge>>
+
+    // Columnar audited numeric edge weight sidecars (no raw propsJson!)
+    pub weight_columns: Vec<WeightColumn>
+
+    // SIMD128 SQ8 quantized vector columns
+    pub vector_columns: Vec<VectorColumn>
 }
 
 pub fn word_count_for(bits: u32) -> u64 {
@@ -71,6 +129,13 @@ pub fn word_count_for(bits: u32) -> u64 {
         return 0u64
     }
     ((bits.to_u64() - 1u64) / 64u64) + 1u64
+}
+
+pub fn vector_stride_for(dims: u32) -> u32 {
+    if dims == 0u32 {
+        return 0u32
+    }
+    ((dims + 15u32) / 16u32) * 16u32
 }
 
 pub fn kind_matches_mask(kind: u16, mask: u64) -> bool {
@@ -88,6 +153,22 @@ pub fn csr_empty() -> SemanticCsr {
         total_edge_slots: 0u32,
         delta_edge_count: 0u32,
         compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+        str_arena: [],
+        graph_id_off: 0u32,
+        graph_id_len: 0u32,
+        node_kind_offs: [],
+        node_kind_lens: [],
+        edge_kind_offs: [],
+        edge_kind_lens: [],
+        node_id_offs: [],
+        node_id_lens: [],
+        edge_id_offs: [],
+        edge_id_lens: [],
+        edge_slot_kinds: [],
+        node_key_table: [],
+        node_id_table: [],
+        node_id_next: [],
+        edge_key_table: [],
         node_kinds: [],
         canonical_node: [],
         vertex_rank: [],
@@ -108,6 +189,8 @@ pub fn csr_empty() -> SemanticCsr {
         tombstoned_edges: [],
         delta_fwd: [],
         delta_rev: [],
+        weight_columns: [],
+        vector_columns: [],
     }
 }
 
@@ -187,7 +270,6 @@ pub fn rebuild_class_lists(mut g: SemanticCsr) {
     let n = g.node_count.to_u64()
     g.class_head = Vec.filled<u32>(n, INVALID_U32)
     g.class_next = Vec.filled<u32>(n, INVALID_U32)
-    // Walk backward so class lists iterate in ascending vertex index order
     let mut_i = n
     while mut_i > 0u64 {
         mut_i -= 1u64
@@ -209,7 +291,6 @@ priv fn sort_csr_segment(
     start: u64,
     end: u64
 ) {
-    // Shell sort per vertex adjacency slice by (kind, target, edge_id).
     let len = end - start
     if len <= 1u64 {
         return
@@ -290,7 +371,6 @@ pub fn csr_build(
         return .None
     }
 
-    // Validate all edge endpoints before indexing
     for e in 0u64..m_u64 {
         if edge_froms[e] >= n || edge_tos[e] >= n {
             return .None
@@ -354,7 +434,6 @@ pub fn csr_build(
         rev_weights[rp] = w
     }
 
-    // Sort each vertex segment by (kind, target, edge_id)
     for u in 0u64..n_u64 {
         let fs = fwd_offsets[u].to_u64()
         let fe = fwd_offsets[u + 1u64].to_u64()
@@ -385,6 +464,22 @@ pub fn csr_build(
         total_edge_slots: m,
         delta_edge_count: 0u32,
         compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+        str_arena: [],
+        graph_id_off: 0u32,
+        graph_id_len: 0u32,
+        node_kind_offs: [],
+        node_kind_lens: [],
+        edge_kind_offs: [],
+        edge_kind_lens: [],
+        node_id_offs: Vec.filled<u32>(n_u64, 0u32),
+        node_id_lens: Vec.filled<u32>(n_u64, 0u32),
+        edge_id_offs: Vec.filled<u32>(m_u64, 0u32),
+        edge_id_lens: Vec.filled<u32>(m_u64, 0u32),
+        edge_slot_kinds: edge_kinds_in.to_vec(),
+        node_key_table: [],
+        node_id_table: [],
+        node_id_next: [],
+        edge_key_table: [],
         node_kinds: node_kinds_in.to_vec(),
         canonical_node: canonical_in.to_vec(),
         vertex_rank: vertex_rank_in.to_vec(),
@@ -405,9 +500,54 @@ pub fn csr_build(
         tombstoned_edges: Vec.filled<u64>(edge_words, 0u64),
         delta_fwd: delta_fwd,
         delta_rev: delta_rev,
+        weight_columns: [],
+        vector_columns: [],
     }
     rebuild_class_lists(mut g)
     .Some(g)
+}
+
+pub fn extend_vertex_capacity(mut g: SemanticCsr, target_count: u32) {
+    while g.node_count < target_count {
+        let idx = g.node_count
+        g.node_kinds.push(0u16)
+        g.canonical_node.push(idx)
+        g.vertex_rank.push(idx)
+        g.node_id_offs.push(0u32)
+        g.node_id_lens.push(0u32)
+        let last_fwd = g.fwd_offsets[g.fwd_offsets.len() - 1u64]
+        let last_rev = g.rev_offsets[g.rev_offsets.len() - 1u64]
+        g.fwd_offsets.push(last_fwd)
+        g.rev_offsets.push(last_rev)
+        g.delta_fwd.push([])
+        g.delta_rev.push([])
+        g.node_count += 1u32
+
+        // Extend every vector column to stay aligned with node_count
+        let need_vec_words = word_count_for(g.node_count)
+        for vc in mut g.vector_columns {
+            let s = vc.stride.to_u64()
+            vc.sq8_codes.reserve(s)
+            for _ in 0u64..s {
+                vc.sq8_codes.push(0i8)
+            }
+            vc.vec_scale.push(0.0f32)
+            vc.vec_norm_sq.push(0.0f32)
+            if vc.has_vec_words.len() < need_vec_words {
+                vc.has_vec_words.reserve(need_vec_words - vc.has_vec_words.len())
+                while vc.has_vec_words.len() < need_vec_words {
+                    vc.has_vec_words.push(0u64)
+                }
+            }
+        }
+    }
+    let need_alive = word_count_for(g.node_count)
+    if g.alive_words.len() < need_alive {
+        g.alive_words.reserve(need_alive - g.alive_words.len())
+        while g.alive_words.len() < need_alive {
+            g.alive_words.push(0u64)
+        }
+    }
 }
 
 pub fn upsert_vertex(
@@ -418,19 +558,7 @@ pub fn upsert_vertex(
     rank: u32,
     alive: bool
 ) {
-    while g.node_count <= u {
-        let idx = g.node_count
-        g.node_kinds.push(0u16)
-        g.canonical_node.push(idx)
-        g.vertex_rank.push(idx)
-        let last_fwd = g.fwd_offsets[g.fwd_offsets.len() - 1u64]
-        let last_rev = g.rev_offsets[g.rev_offsets.len() - 1u64]
-        g.fwd_offsets.push(last_fwd)
-        g.rev_offsets.push(last_rev)
-        g.delta_fwd.push([])
-        g.delta_rev.push([])
-        g.node_count += 1u32
-    }
+    extend_vertex_capacity(mut g, u + 1u32)
     let idx_u64 = u.to_u64()
     g.node_kinds[idx_u64] = kind
     g.canonical_node[idx_u64] = if canonical < g.node_count { canonical } else { u }
@@ -452,12 +580,20 @@ pub fn add_delta_edge(
     let eid = g.total_edge_slots
     g.total_edge_slots += 1u32
     g.edge_rank.push(rank)
+    g.edge_id_offs.push(0u32)
+    g.edge_id_lens.push(0u32)
+    g.edge_slot_kinds.push(kind)
     let need_words = word_count_for(g.total_edge_slots)
     if g.tombstoned_edges.len() < need_words {
         g.tombstoned_edges.reserve(need_words - g.tombstoned_edges.len())
         while g.tombstoned_edges.len() < need_words {
             g.tombstoned_edges.push(0u64)
         }
+    }
+    // Extend weight columns with default MISSING until populated
+    for wc in mut g.weight_columns {
+        wc.values.push(0.0f64)
+        wc.status.push(WEIGHT_MISSING)
     }
     g.delta_fwd[from.to_u64()].push(DeltaEdge { target: to, edge_id: eid, kind: kind, weight: weight })
     g.delta_rev[to.to_u64()].push(DeltaEdge { target: from, edge_id: eid, kind: kind, weight: weight })
@@ -466,10 +602,7 @@ pub fn add_delta_edge(
 }
 
 // Merges Base + Delta minus tombstoned edges into a fresh packed Double-CSR while
-// preserving original edge_id values (wait: compaction keeps edge_ids dense in 0..total_edge_slots
-// or preserves original edge_ids so TS edge_id -> weight mapping stays stable!).
-// Preserving original edge_ids in fwd_edge_ids/rev_edge_ids means compaction NEVER invalidates
-// external edge_id tables or edge_rank arrays!
+// preserving original edge_id slot indices so weight_columns and edge_id_offs stay valid.
 pub fn csr_compact(mut g: SemanticCsr) {
     let n_u64 = g.node_count.to_u64()
     if n_u64 == 0u64 {
@@ -605,9 +738,6 @@ pub fn csr_compact(mut g: SemanticCsr) {
     rebuild_class_lists(mut g)
 }
 
-// Computes active vertex scope (1 byte per vertex):
-// - resolve_identity == false: alive vertices whose kind matches node_kind_mask.
-// - resolve_identity == true: canonical representatives with at least one alive member matching node_kind_mask.
 pub fn compute_active_scope(g: SemanticCsr, node_kind_mask: u64, resolve_identity: bool) -> Vec<u8> {
     let n = g.node_count.to_u64()
     let scope = Vec.filled<u8>(n, 0u8)
@@ -627,8 +757,6 @@ pub fn compute_active_scope(g: SemanticCsr, node_kind_mask: u64, resolve_identit
     scope
 }
 
-// Invokes `visit(target_canonical, edge_id, weight)` for every active incident edge of
-// vertex/class `u` matching `fwd_mask` (physical out) and `inv_mask` (physical in).
 pub fn for_each_semantic_edge(
     g: SemanticCsr,
     u: u32,

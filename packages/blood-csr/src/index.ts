@@ -3,26 +3,29 @@ export {
   type BloodCsrTestMutationHook,
   createBloodCsrAccelerator,
   type CreateBloodCsrAcceleratorOptions,
+  type HybridGraphRagFusionMode,
+  type HybridGraphRagNodeResult,
+  type HybridGraphRagOptions,
+  type HybridGraphRagResult,
+  type HybridGraphRagSubgraphEdgeRef,
+  type HybridGraphRagWitnessPath,
+  type VectorSearchOptions,
+  type VectorSearchResult,
   withBloodCsr,
 } from "./accelerator";
-export {
-  type DecodedSnapshotEnvelope,
-  decodeSnapshotEnvelope,
-  encodeSnapshotEnvelope,
-  type SnapshotEdgeEntry,
-  type SnapshotMetadata,
-  type SnapshotNodeEntry,
-} from "./snapshot";
+export { type VectorMetricName } from "./schema-discovery";
 export {
   type BloodCsrSyncMode,
   type BloodCsrSyncStats,
   SemanticCsrSyncManager,
+  type SemanticCsrSyncManagerOptions,
 } from "./sync-manager";
 export {
   BloodCsrStatusError,
   BloodCsrWasmEngine,
   STATUS_BUFFER_TOO_SMALL,
   STATUS_INVALID_ARG,
+  STATUS_INVALID_EDGE_WEIGHT,
   STATUS_INVALID_HANDLE,
   STATUS_INVALID_SNAPSHOT,
   STATUS_NO_CONVERGENCE,

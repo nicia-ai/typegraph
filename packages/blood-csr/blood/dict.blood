@@ -1,0 +1,511 @@
+// WASM-resident UTF-8 string arena, FNV-1a 64-bit open-addressing hash tables,
+// in-WASM code-point rank computation, and columnar edge-weight auditing.
+
+pub const FNV1A_OFFSET: u64 = 0xCBF2_9CE4_8422_2325u64
+pub const FNV1A_PRIME: u64 = 0x0000_0100_0000_01B3u64
+
+@overflow(wrap)
+pub fn fnv1a_64_range(bytes: [u8], start: u64, len: u64) -> u64 {
+    let h = FNV1A_OFFSET
+    let end = start + len
+    let i = start
+    while i < end {
+        h = (h ^ bytes[i].to_u64()) * FNV1A_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn fnv1a_64_kind_range(kind: u16, bytes: [u8], start: u64, len: u64) -> u64 {
+    let h = FNV1A_OFFSET
+    h = (h ^ (kind & 0xFFu16).to_u64()) * FNV1A_PRIME
+    h = (h ^ ((kind >> 8u16) & 0xFFu16).to_u64()) * FNV1A_PRIME
+    let end = start + len
+    let i = start
+    while i < end {
+        h = (h ^ bytes[i].to_u64()) * FNV1A_PRIME
+        i += 1u64
+    }
+    h
+}
+
+pub fn arena_bytes_eq(arena: [u8], off: u32, len: u32, probe: [u8]) -> bool {
+    let l = len.to_u64()
+    if l != probe.len() {
+        return false
+    }
+    let s = off.to_u64()
+    if s + l > arena.len() {
+        return false
+    }
+    for i in 0u64..l {
+        if arena[s + i] != probe[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn arena_ranges_eq(arena: [u8], a_off: u32, a_len: u32, b_off: u32, b_len: u32) -> bool {
+    if a_len != b_len {
+        return false
+    }
+    let l = a_len.to_u64()
+    let sa = a_off.to_u64()
+    let sb = b_off.to_u64()
+    if sa + l > arena.len() || sb + l > arena.len() {
+        return false
+    }
+    for i in 0u64..l {
+        if arena[sa + i] != arena[sb + i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn arena_cmp_ranges(arena: [u8], a_off: u32, a_len: u32, b_off: u32, b_len: u32) -> Ordering {
+    let la = a_len.to_u64()
+    let lb = b_len.to_u64()
+    let sa = a_off.to_u64()
+    let sb = b_off.to_u64()
+    let min_l = if la < lb { la } else { lb }
+    if sa + la > arena.len() || sb + lb > arena.len() {
+        return Ordering.Equal
+    }
+    for i in 0u64..min_l {
+        let ba = arena[sa + i]
+        let bb = arena[sb + i]
+        if ba != bb {
+            return if ba < bb { Ordering.Less } else { Ordering.Greater }
+        }
+    }
+    if la < lb {
+        Ordering.Less
+    } else if la > lb {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+pub fn arena_push(mut g: SemanticCsr, bytes: [u8]) -> (u32, u32) {
+    let off = g.str_arena.len().to_u32()
+    let len = bytes.len().to_u32()
+    if bytes.len() > 0u64 {
+        g.str_arena.reserve(bytes.len())
+        for i in 0u64..bytes.len() {
+            g.str_arena.push(bytes[i])
+        }
+    }
+    (off, len)
+}
+
+priv fn next_pow2_table_size(count: u64) -> u64 {
+    let min_cap = if count == 0u64 { 16u64 } else { count * 2u64 + 8u64 }
+    let cap: u64 = 16u64
+    while cap < min_cap {
+        cap = cap * 2u64
+    }
+    cap
+}
+
+// Rebuilds all three FNV-1a open-addressing hash tables in O(V + E):
+// 1. node_key_table: (kind, id_utf8) -> vertex index
+// 2. node_id_table + node_id_next: id_utf8 -> linked list of vertex indices across kinds
+// 3. edge_key_table: (kind, id_utf8) -> live edge slot
+pub fn rebuild_dict_tables(mut g: SemanticCsr) {
+    let n = g.node_count.to_u64()
+    let node_cap = next_pow2_table_size(n)
+    let node_mask = node_cap - 1u64
+
+    let nk_table = Vec.filled<u32>(node_cap, INVALID_U32)
+    let id_table = Vec.filled<u32>(node_cap, INVALID_U32)
+    let id_next = Vec.filled<u32>(n, INVALID_U32)
+
+    let arena = g.str_arena.view_of()
+
+    // Insert vertices in reverse order so node_id_next chains iterate in ascending vertex index order
+    let u_rev = n
+    while u_rev > 0u64 {
+        u_rev -= 1u64
+        let u = u_rev.to_u32()
+        let off = g.node_id_offs[u_rev]
+        let len = g.node_id_lens[u_rev]
+        let kind = g.node_kinds[u_rev]
+
+        // 1. Insert into node_key_table
+        let kh = fnv1a_64_kind_range(kind, arena, off.to_u64(), len.to_u64())
+        let slot = kh & node_mask
+        loop () {
+            let cur = nk_table[slot]
+            if cur == INVALID_U32 {
+                nk_table[slot] = u
+                break
+            }
+            let c_idx = cur.to_u64()
+            if g.node_kinds[c_idx] == kind && arena_ranges_eq(arena, g.node_id_offs[c_idx], g.node_id_lens[c_idx], off, len) {
+                nk_table[slot] = u
+                break
+            }
+            slot = (slot + 1u64) & node_mask
+        }
+
+        // 2. Insert into node_id_table (chaining cross-kind vertices sharing an id)
+        let ih = fnv1a_64_range(arena, off.to_u64(), len.to_u64())
+        let islot = ih & node_mask
+        loop () {
+            let cur = id_table[islot]
+            if cur == INVALID_U32 {
+                id_table[islot] = u
+                id_next[u_rev] = INVALID_U32
+                break
+            }
+            let c_idx = cur.to_u64()
+            if arena_ranges_eq(arena, g.node_id_offs[c_idx], g.node_id_lens[c_idx], off, len) {
+                id_next[u_rev] = cur
+                id_table[islot] = u
+                break
+            }
+            islot = (islot + 1u64) & node_mask
+        }
+    }
+
+    // 3. Build edge_key_table over live (non-tombstoned) edge slots
+    let live_edges: u64 = 0u64
+    let slots = g.total_edge_slots.to_u64()
+    for e in 0u64..slots {
+        if !is_edge_tombstoned(g, e.to_u32()) {
+            live_edges += 1u64
+        }
+    }
+    let edge_cap = next_pow2_table_size(live_edges)
+    let edge_mask = edge_cap - 1u64
+    let ek_table = Vec.filled<u32>(edge_cap, INVALID_U32)
+
+    for e in 0u64..slots {
+        let eid = e.to_u32()
+        if is_edge_tombstoned(g, eid) {
+            continue
+        }
+        let off = g.edge_id_offs[e]
+        let len = g.edge_id_lens[e]
+        let kind = g.edge_slot_kinds[e]
+        let eh = fnv1a_64_kind_range(kind, arena, off.to_u64(), len.to_u64())
+        let eslot = eh & edge_mask
+        loop () {
+            let cur = ek_table[eslot]
+            if cur == INVALID_U32 {
+                ek_table[eslot] = eid
+                break
+            }
+            let c_idx = cur.to_u64()
+            if g.edge_slot_kinds[c_idx] == kind && arena_ranges_eq(arena, g.edge_id_offs[c_idx], g.edge_id_lens[c_idx], off, len) {
+                ek_table[eslot] = eid
+                break
+            }
+            eslot = (eslot + 1u64) & edge_mask
+        }
+    }
+
+    g.node_key_table = nk_table
+    g.node_id_table = id_table
+    g.node_id_next = id_next
+    g.edge_key_table = ek_table
+}
+
+// O(1) lookup by (kind, id_utf8). Returns vertex index (alive or dead when include_dead is true).
+pub fn dict_lookup_node_raw(g: SemanticCsr, kind: u16, id_bytes: [u8], include_dead: bool) -> u32 {
+    let cap = g.node_key_table.len()
+    if cap == 0u64 {
+        return INVALID_U32
+    }
+    let mask = cap - 1u64
+    let arena = g.str_arena.view_of()
+    let kh = fnv1a_64_kind_range(kind, id_bytes, 0u64, id_bytes.len())
+    let slot = kh & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let cur = g.node_key_table[slot]
+        if cur == INVALID_U32 {
+            return INVALID_U32
+        }
+        let c_idx = cur.to_u64()
+        if g.node_kinds[c_idx] == kind && arena_bytes_eq(arena, g.node_id_offs[c_idx], g.node_id_lens[c_idx], id_bytes) {
+            if include_dead || is_node_alive(g, cur) {
+                return cur
+            }
+            return INVALID_U32
+        }
+        slot = (slot + 1u64) & mask
+        probes += 1u64
+    }
+    INVALID_U32
+}
+
+// O(1) lookup of all alive vertices sharing a bare UTF-8 id across kinds.
+pub fn dict_lookup_nodes_by_id(g: SemanticCsr, id_bytes: [u8]) -> Vec<u32> {
+    let cap = g.node_id_table.len()
+    if cap == 0u64 {
+        return []
+    }
+    let mask = cap - 1u64
+    let arena = g.str_arena.view_of()
+    let ih = fnv1a_64_range(id_bytes, 0u64, id_bytes.len())
+    let slot = ih & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let cur = g.node_id_table[slot]
+        if cur == INVALID_U32 {
+            return []
+        }
+        let c_idx = cur.to_u64()
+        if arena_bytes_eq(arena, g.node_id_offs[c_idx], g.node_id_lens[c_idx], id_bytes) {
+            let out: Vec<u32> = []
+            let node = cur
+            while node != INVALID_U32 {
+                if is_node_alive(g, node) {
+                    out.push(node)
+                }
+                node = g.node_id_next[node.to_u64()]
+            }
+            return out
+        }
+        slot = (slot + 1u64) & mask
+        probes += 1u64
+    }
+    []
+}
+
+// O(1) lookup of live edge slot by (edge_kind, edge_id_utf8).
+pub fn dict_lookup_edge(g: SemanticCsr, kind: u16, id_bytes: [u8]) -> u32 {
+    let cap = g.edge_key_table.len()
+    if cap == 0u64 {
+        return INVALID_U32
+    }
+    let mask = cap - 1u64
+    let arena = g.str_arena.view_of()
+    let eh = fnv1a_64_kind_range(kind, id_bytes, 0u64, id_bytes.len())
+    let slot = eh & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let cur = g.edge_key_table[slot]
+        if cur == INVALID_U32 {
+            return INVALID_U32
+        }
+        let c_idx = cur.to_u64()
+        if g.edge_slot_kinds[c_idx] == kind && arena_bytes_eq(arena, g.edge_id_offs[c_idx], g.edge_id_lens[c_idx], id_bytes) {
+            if !is_edge_tombstoned(g, cur) {
+                return cur
+            }
+            return INVALID_U32
+        }
+        slot = (slot + 1u64) & mask
+        probes += 1u64
+    }
+    INVALID_U32
+}
+
+// Batch-decodes vertex indices into compact binary:
+// count: u32, then per vertex: kind: u16, id_len: u16, id_utf8 bytes
+pub fn dict_decode_nodes(g: SemanticCsr, indices: [u32]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(4u64 + indices.len() * 24u64)
+    buf.push_u32_le(indices.len().to_u32())
+    let arena = g.str_arena.view_of()
+    for i in 0u64..indices.len() {
+        let u = indices[i]
+        if u < g.node_count {
+            let u_idx = u.to_u64()
+            let kind = g.node_kinds[u_idx]
+            let off = g.node_id_offs[u_idx].to_u64()
+            let len = g.node_id_lens[u_idx].to_u64()
+            buf.push_u16_le(kind)
+            buf.push_u16_le(len.to_u16())
+            if off + len <= arena.len() {
+                buf.push_bytes(arena[off..(off + len)])
+            }
+        } else {
+            buf.push_u16_le(0u16)
+            buf.push_u16_le(0u16)
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+// Batch-decodes edge slots into compact binary:
+// count: u32, then per edge: kind: u16, id_len: u16, id_utf8 bytes
+pub fn dict_decode_edges(g: SemanticCsr, slots: [u32]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(4u64 + slots.len() * 24u64)
+    buf.push_u32_le(slots.len().to_u32())
+    let arena = g.str_arena.view_of()
+    for i in 0u64..slots.len() {
+        let e = slots[i]
+        if e < g.total_edge_slots {
+            let e_idx = e.to_u64()
+            let kind = g.edge_slot_kinds[e_idx]
+            let off = g.edge_id_offs[e_idx].to_u64()
+            let len = g.edge_id_lens[e_idx].to_u64()
+            buf.push_u16_le(kind)
+            buf.push_u16_le(len.to_u16())
+            if off + len <= arena.len() {
+                buf.push_bytes(arena[off..(off + len)])
+            }
+        } else {
+            buf.push_u16_le(0u16)
+            buf.push_u16_le(0u16)
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+// Recomputes vertex_rank in exact (id, kind) UTF-8 code-point order inside WASM.
+pub fn recompute_vertex_ranks(mut g: SemanticCsr) {
+    let n = g.node_count.to_u64()
+    if n == 0u64 {
+        return
+    }
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        order.push(i.to_u32())
+    }
+    let arena = g.str_arena.view_of()
+    order.sort_by { a, b =>
+        let ai = a.to_u64()
+        let bi = b.to_u64()
+        let id_ord = arena_cmp_ranges(arena, g.node_id_offs[ai], g.node_id_lens[ai], g.node_id_offs[bi], g.node_id_lens[bi])
+        if id_ord != Ordering.Equal {
+            id_ord
+        } else {
+            let ka = g.node_kinds[ai].to_u64()
+            let kb = g.node_kinds[bi].to_u64()
+            if ka < g.node_kind_offs.len() && kb < g.node_kind_offs.len() {
+                arena_cmp_ranges(arena, g.node_kind_offs[ka], g.node_kind_lens[ka], g.node_kind_offs[kb], g.node_kind_lens[kb])
+            } else if ka < kb {
+                Ordering.Less
+            } else if ka > kb {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+    }
+    for rank in 0u64..n {
+        let u = order[rank].to_u64()
+        g.vertex_rank[u] = rank.to_u32()
+    }
+}
+
+// Recomputes edge_rank in exact (id, kind) UTF-8 code-point order inside WASM.
+pub fn recompute_edge_ranks(mut g: SemanticCsr) {
+    let m = g.total_edge_slots.to_u64()
+    if m == 0u64 {
+        return
+    }
+    let order: Vec<u32> = Vec.with_capacity<u32>(m)
+    for i in 0u64..m {
+        order.push(i.to_u32())
+    }
+    let arena = g.str_arena.view_of()
+    order.sort_by { a, b =>
+        let ai = a.to_u64()
+        let bi = b.to_u64()
+        let id_ord = arena_cmp_ranges(arena, g.edge_id_offs[ai], g.edge_id_lens[ai], g.edge_id_offs[bi], g.edge_id_lens[bi])
+        if id_ord != Ordering.Equal {
+            id_ord
+        } else {
+            let ka = g.edge_slot_kinds[ai].to_u64()
+            let kb = g.edge_slot_kinds[bi].to_u64()
+            if ka < g.edge_kind_offs.len() && kb < g.edge_kind_offs.len() {
+                arena_cmp_ranges(arena, g.edge_kind_offs[ka], g.edge_kind_lens[ka], g.edge_kind_offs[kb], g.edge_kind_lens[kb])
+            } else if ka < kb {
+                Ordering.Less
+            } else if ka > kb {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+    }
+    for rank in 0u64..m {
+        let e = order[rank].to_u64()
+        g.edge_rank[e] = rank.to_u32()
+    }
+}
+
+pub fn find_weight_column(g: SemanticCsr, name_bytes: [u8]) -> Option<u64> {
+    let arena = g.str_arena.view_of()
+    for i in 0u64..g.weight_columns.len() {
+        let wc = g.weight_columns[i]
+        if arena_bytes_eq(arena, wc.name_off, wc.name_len, name_bytes) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_vector_column(g: SemanticCsr, field_bytes: [u8]) -> Option<u64> {
+    let arena = g.str_arena.view_of()
+    for i in 0u64..g.vector_columns.len() {
+        let vc = g.vector_columns[i]
+        if arena_bytes_eq(arena, vc.field_off, vc.field_len, field_bytes) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct InvalidWeightInfo {
+    pub edge_slot: u32
+    pub reason: u8
+}
+
+// Audits every live edge of the selected edge kinds in exact edge_rank (code-point ID) order
+// and materializes a dense f64 weight vector (substituting default_weight for WEIGHT_MISSING).
+pub fn audit_weight_column(
+    g: SemanticCsr,
+    col_idx: u64,
+    edge_kind_mask: u64,
+    has_default: bool,
+    default_weight: f64
+) -> Result<Vec<f64>, InvalidWeightInfo> {
+    if col_idx >= g.weight_columns.len() {
+        return .Err(InvalidWeightInfo { edge_slot: INVALID_U32, reason: WEIGHT_MISSING })
+    }
+    let wc = g.weight_columns[col_idx]
+    let slots = g.total_edge_slots.to_u64()
+    let out = Vec.filled<f64>(slots, 0.0f64)
+
+    let bad_slot = INVALID_U32
+    let bad_rank = INVALID_U32
+    let bad_reason = WEIGHT_OK
+
+    for e in 0u64..slots {
+        let eid = e.to_u32()
+        if is_edge_tombstoned(g, eid) {
+            continue
+        }
+        if !kind_matches_mask(g.edge_slot_kinds[e], edge_kind_mask) {
+            continue
+        }
+        let st = if e < wc.status.len() { wc.status[e] } else { WEIGHT_MISSING }
+        if st == WEIGHT_OK {
+            out[e] = wc.values[e]
+        } else if st == WEIGHT_MISSING && has_default {
+            out[e] = default_weight
+        } else {
+            let er = if e < g.edge_rank.len() { g.edge_rank[e] } else { eid }
+            if bad_slot == INVALID_U32 || er < bad_rank {
+                bad_slot = eid
+                bad_rank = er
+                bad_reason = st
+            }
+        }
+    }
+
+    if bad_slot != INVALID_U32 {
+        return .Err(InvalidWeightInfo { edge_slot: bad_slot, reason: bad_reason })
+    }
+    .Ok(out)
+}

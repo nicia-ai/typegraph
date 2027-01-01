@@ -75,8 +75,9 @@ priv fn csr_pagerank_impl(
         }
     }
 
-    // Build compact active-only transition adjacency lists once so power iterations
-    // scan tightly packed memory with zero mask/tombstone checks in the inner loop!
+    // Build compact active-only transition adjacency lists once, coalescing parallel
+    // transitions (u -> v) into a single summed weight so power iterations scan tightly
+    // packed memory and stay immune to 1-ULP float64 forward-vs-reverse summation order drift!
     let tr_offsets = Vec.filled<u32>(active_count + 1u64, 0u32)
     let tr_targets: Vec<u32> = []
     let tr_weights: Vec<f64> = []
@@ -87,6 +88,8 @@ priv fn csr_pagerank_impl(
         let u = active_nodes[ai]
         let u_idx = u.to_u64()
         let sum_w = 0.0f64
+        let edge_map: Map<u32, f64> = Map.new<u32, f64>()
+        let unique_targets: Vec<u32> = []
         for_each_semantic_edge(g, u, fwd_mask, inv_mask, resolve_identity) { target, eid, slot_w, _rev =>
             if target < g.node_count && scope[target.to_u64()] != 0u8 {
                 let raw_w = if use_edge_weights {
@@ -108,10 +111,22 @@ priv fn csr_pagerank_impl(
                 } else {
                     if use_edge_weights { 2.0f64 * raw_w } else { 1.0f64 }
                 }
-                tr_targets.push(target)
-                tr_weights.push(tw)
+                let prev_opt = edge_map.lookup(target)
+                if prev_opt is .Some(prev) {
+                    edge_map.insert(target, prev + tw)
+                } else {
+                    edge_map.insert(target, tw)
+                    unique_targets.push(target)
+                }
                 sum_w += tw
             }
+        }
+        unique_targets.sort()
+        for ti in 0u64..unique_targets.len() {
+            let v = unique_targets[ti]
+            let w = edge_map.get(v) ?? 0.0f64
+            tr_targets.push(v)
+            tr_weights.push(w)
         }
         out_weight[u_idx] = sum_w
     }

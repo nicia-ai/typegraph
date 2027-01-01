@@ -4,6 +4,8 @@ import {
   type TransactionBackend,
 } from "../../backend/types";
 import type { GraphDef } from "../../core/define-graph";
+import { resolveGraphVectorSlots } from "../../core/embedding";
+import { compileKindFilter } from "../../query/compiler/predicate-utils";
 import {
   resolveRevisionChangesTableName,
   type SqlSchema,
@@ -13,16 +15,25 @@ import {
   currentReadInstant,
   withPinnedReadInstant,
 } from "../../query/compiler/temporal";
+import { getDialect } from "../../query/dialect";
+import { jsonPointer } from "../../query/json-pointer";
 import { sql } from "../../query/sql-fragment";
 import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import type { KindRegistry } from "../../registry/kind-registry";
 import { isMissingTableError } from "../../utils/sql-errors";
+import {
+  type EdgeRow as StoreEdgeRow,
+  type NodeRow as StoreNodeRow,
+  rowToEdge,
+  rowToNode,
+} from "../row-mappers";
 import {
   type STORE_RUNTIME,
   storeBackend,
   type StoreRuntime,
   storeRuntime,
 } from "../runtime-port";
+import type { Edge, Node } from "../types";
 import type { AlgorithmContext } from "./context";
 import { createGraphAlgorithms, type ResolvedGraphAlgorithms } from "./index";
 import type {
@@ -193,9 +204,32 @@ export function withGraphAccelerator<
   });
 }
 
+/**
+ * Builds an {@link AlgorithmContext} bound to `store` so standalone accelerator
+ * methods (`vectorSearch`, `hybridGraphRag`, `triangleCount`) can sync and
+ * hydrate using the exact same dialect-portable read helpers as store algorithms.
+ */
+export function createAcceleratorContext<G extends GraphDef>(
+  store: AcceleratableStore<G>,
+): AlgorithmContext {
+  const backend = storeBackend(store);
+  const runtime = storeRuntime(store);
+  return {
+    graphId: store.graphId,
+    graph: store.graph,
+    registry: store.registry,
+    backend,
+    dialect: getDialect(backend.dialect),
+    schema: store.revisionSchema,
+    recordedReadBinding: runtime.recordedReadBinding,
+    defaultTemporalMode: store.graph.defaults.temporalMode,
+  };
+}
+
 export type AcceleratorNodeRow = Readonly<{
   id: string;
   kind: string;
+  embedding_raw?: unknown;
 }>;
 
 export type AcceleratorEdgeRow = Readonly<{
@@ -205,8 +239,48 @@ export type AcceleratorEdgeRow = Readonly<{
   from_id: string;
   to_kind: string;
   to_id: string;
-  props: string;
+  props?: string | undefined;
 }>;
+
+export type AcceleratorSnapshotReadOptions = Readonly<{
+  /** Optional top-level node embedding property to extract during hydration. */
+  vectorField?: string | undefined;
+  /** Whether to select `e.props` during hydration (defaults to `true`). */
+  includeEdgeProps?: boolean | undefined;
+}>;
+
+export type AcceleratorEdgeWeightRow = Readonly<{
+  id: string;
+  kind: string;
+  weight_raw: unknown;
+}>;
+
+export type AcceleratorHydratedEntities = Readonly<{
+  nodes: readonly Node[];
+  edges: readonly Edge[];
+}>;
+
+export type AcceleratorVectorSlot = Readonly<{
+  nodeKind: string;
+  fieldPath: string;
+  dimensions: number;
+  metric: "cosine" | "l2" | "inner_product";
+}>;
+
+/**
+ * Discovers every `embedding(dims, { metric })` field declared across the
+ * graph's node schemas via TypeGraph's canonical {@link resolveGraphVectorSlots}.
+ */
+export function resolveAcceleratorVectorSlots(
+  graph: GraphDef,
+): readonly AcceleratorVectorSlot[] {
+  return resolveGraphVectorSlots(graph).map((slot) => ({
+    nodeKind: slot.nodeKind,
+    fieldPath: slot.fieldPath,
+    dimensions: slot.dimensions,
+    metric: slot.metric,
+  }));
+}
 
 export type AcceleratorIdentityClosureRow = Readonly<{
   member_kind: string;
@@ -277,12 +351,19 @@ async function readIdentityClosureSafe(
  */
 export async function readAcceleratorGraphSnapshot(
   ctx: AlgorithmContext,
+  options: AcceleratorSnapshotReadOptions = {},
 ): Promise<AcceleratorGraphSnapshot> {
   const journalReady =
     (await ctx.backend.revisionChangesJournalReady?.()) === true;
   const revisionTable = sql.identifier(
     resolveRevisionChangesTableName(ctx.schema.tables),
   );
+  const vectorColumn =
+    options.vectorField === undefined ?
+      sql.empty()
+    : sql`, ${ctx.dialect.jsonExtract(sql.raw("n.props"), jsonPointer([options.vectorField]))} AS embedding_raw`;
+  const edgePropsColumn =
+    options.includeEdgeProps === false ? sql.empty() : sql`, e.props`;
   const queries = withPinnedReadInstant(() => {
     const now = currentReadInstant();
     const nodeFilter = compileTemporalFilter({
@@ -297,13 +378,13 @@ export async function readAcceleratorGraphSnapshot(
     });
     return {
       nodesQuery: sql`
-        SELECT n.id, n.kind
+        SELECT n.id, n.kind${vectorColumn}
         FROM ${ctx.schema.nodesTable} n
         WHERE n.graph_id = ${ctx.graphId}
           AND ${nodeFilter}
       `,
       edgesQuery: sql`
-        SELECT e.id, e.kind, e.from_kind, e.from_id, e.to_kind, e.to_id, e.props
+        SELECT e.id, e.kind, e.from_kind, e.from_id, e.to_kind, e.to_id${edgePropsColumn}
         FROM ${ctx.schema.edgesTable} e
         WHERE e.graph_id = ${ctx.graphId}
           AND ${edgeFilter}
@@ -441,12 +522,17 @@ export async function readAcceleratorRevisionDelta(
 export async function readAcceleratorNodesByKeys(
   ctx: AlgorithmContext,
   keys: readonly Readonly<{ kind: string; id: string }>[],
+  options: Readonly<{ vectorField?: string | undefined }> = {},
 ): Promise<readonly AcceleratorNodeRow[]> {
   if (keys.length === 0) return [];
   const uniqueIds = [...new Set(keys.map((key) => key.id))];
   const requestedKeys = new Set(
     keys.map((key) => JSON.stringify([key.kind, key.id])),
   );
+  const vectorColumn =
+    options.vectorField === undefined ?
+      sql.empty()
+    : sql`, ${ctx.dialect.jsonExtract(sql.raw("n.props"), jsonPointer([options.vectorField]))} AS embedding_raw`;
   const query = withPinnedReadInstant(() => {
     const nodeFilter = compileTemporalFilter({
       mode: "current",
@@ -459,7 +545,7 @@ export async function readAcceleratorNodesByKeys(
       { negated: false, elementType: undefined },
     );
     return sql`
-      SELECT n.id, n.kind
+      SELECT n.id, n.kind${vectorColumn}
       FROM ${ctx.schema.nodesTable} n
       WHERE n.graph_id = ${ctx.graphId}
         AND ${idFilter}
@@ -478,12 +564,15 @@ export async function readAcceleratorNodesByKeys(
 export async function readAcceleratorEdgesByKeys(
   ctx: AlgorithmContext,
   keys: readonly Readonly<{ kind: string; id: string }>[],
+  options: Readonly<{ includeEdgeProps?: boolean | undefined }> = {},
 ): Promise<readonly AcceleratorEdgeRow[]> {
   if (keys.length === 0) return [];
   const uniqueIds = [...new Set(keys.map((key) => key.id))];
   const requestedKeys = new Set(
     keys.map((key) => JSON.stringify([key.kind, key.id])),
   );
+  const edgePropsColumn =
+    options.includeEdgeProps === false ? sql.empty() : sql`, e.props`;
   const query = withPinnedReadInstant(() => {
     const edgeFilter = compileTemporalFilter({
       mode: "current",
@@ -496,7 +585,7 @@ export async function readAcceleratorEdgesByKeys(
       { negated: false, elementType: undefined },
     );
     return sql`
-      SELECT e.id, e.kind, e.from_kind, e.from_id, e.to_kind, e.to_id, e.props
+      SELECT e.id, e.kind, e.from_kind, e.from_id, e.to_kind, e.to_id${edgePropsColumn}
       FROM ${ctx.schema.edgesTable} e
       WHERE e.graph_id = ${ctx.graphId}
         AND ${idFilter}
@@ -508,6 +597,141 @@ export async function readAcceleratorEdgesByKeys(
   );
   return rows.filter((row) =>
     requestedKeys.has(JSON.stringify([row.kind, row.id])),
+  );
+}
+
+/**
+ * Lazy dialect-portable weight extraction for dynamic/undeclared edge
+ * `weightProperty` queries without retaining raw `e.props` in JS memory.
+ */
+export async function readAcceleratorEdgeWeightsByProperty(
+  ctx: AlgorithmContext,
+  weightProperty: string,
+  edgeKinds: readonly string[],
+): Promise<readonly AcceleratorEdgeWeightRow[]> {
+  if (edgeKinds.length === 0) return [];
+  const query = withPinnedReadInstant(() => {
+    const edgeFilter = compileTemporalFilter({
+      mode: "current",
+      tableAlias: "e",
+      currentTimestamp: currentReadInstant(),
+    });
+    const kindFilter = compileKindFilter(sql.raw("e.kind"), edgeKinds);
+    return sql`
+      SELECT e.id, e.kind, e.props
+      FROM ${ctx.schema.edgesTable} e
+      WHERE e.graph_id = ${ctx.graphId}
+        AND ${kindFilter}
+        AND ${edgeFilter}
+    `;
+  });
+  const rows = await ctx.backend.execute<
+    Readonly<{
+      id: string;
+      kind: string;
+      props: string | Record<string, unknown>;
+    }>
+  >(asCompiledReadRowsSql(query));
+  return rows.map((row) => {
+    const parsed =
+      typeof row.props === "string" ?
+        (JSON.parse(row.props) as Record<string, unknown>)
+      : row.props;
+    return {
+      id: row.id,
+      kind: row.kind,
+      weight_raw: parsed[weightProperty],
+    };
+  });
+}
+
+/**
+ * Hydrates full TypeGraph `Node` and `Edge` records for a retrieved subgraph
+ * using at most one batched SQL statement per table.
+ */
+export async function readAcceleratorEntitiesForHydration(
+  ctx: AlgorithmContext,
+  nodeKeys: readonly Readonly<{ kind: string; id: string }>[],
+  edgeKeys: readonly Readonly<{ kind: string; id: string }>[],
+): Promise<AcceleratorHydratedEntities> {
+  const uniqueNodeIds = [...new Set(nodeKeys.map((key) => key.id))];
+  const uniqueEdgeIds = [...new Set(edgeKeys.map((key) => key.id))];
+  const requestedNodes = new Set(
+    nodeKeys.map((key) => JSON.stringify([key.kind, key.id])),
+  );
+  const requestedEdges = new Set(
+    edgeKeys.map((key) => JSON.stringify([key.kind, key.id])),
+  );
+
+  const queries = withPinnedReadInstant(() => {
+    const now = currentReadInstant();
+    const nodeFilter = compileTemporalFilter({
+      mode: "current",
+      tableAlias: "n",
+      currentTimestamp: now,
+    });
+    const edgeFilter = compileTemporalFilter({
+      mode: "current",
+      tableAlias: "e",
+      currentTimestamp: now,
+    });
+    return {
+      nodesQuery:
+        uniqueNodeIds.length === 0 ?
+          undefined
+        : sql`
+          SELECT n.id, n.kind, n.props, n.version, n.valid_from, n.valid_to, n.created_at, n.updated_at, n.deleted_at
+          FROM ${ctx.schema.nodesTable} n
+          WHERE n.graph_id = ${ctx.graphId}
+            AND ${ctx.dialect.inListParameter(sql`n.id`, sql`${ctx.dialect.packListValue(uniqueNodeIds)}`, { negated: false, elementType: undefined })}
+            AND ${nodeFilter}
+        `,
+      edgesQuery:
+        uniqueEdgeIds.length === 0 ?
+          undefined
+        : sql`
+          SELECT e.id, e.kind, e.from_kind, e.from_id, e.to_kind, e.to_id, e.props, e.valid_from, e.valid_to, e.created_at, e.updated_at, e.deleted_at
+          FROM ${ctx.schema.edgesTable} e
+          WHERE e.graph_id = ${ctx.graphId}
+            AND ${ctx.dialect.inListParameter(sql`e.id`, sql`${ctx.dialect.packListValue(uniqueEdgeIds)}`, { negated: false, elementType: undefined })}
+            AND ${edgeFilter}
+        `,
+    };
+  });
+
+  return runOptionallyInTransaction(
+    ctx.backend,
+    async (target) => {
+      const nodes: Node[] = [];
+      if (queries.nodesQuery !== undefined) {
+        const rows = await target.execute<StoreNodeRow>(
+          asCompiledReadRowsSql(queries.nodesQuery),
+        );
+        for (const row of rows) {
+          if (requestedNodes.has(JSON.stringify([row.kind, row.id]))) {
+            nodes.push(rowToNode(row));
+          }
+        }
+      }
+      const edges: Edge[] = [];
+      if (queries.edgesQuery !== undefined) {
+        const rows = await target.execute<StoreEdgeRow>(
+          asCompiledReadRowsSql(queries.edgesQuery),
+        );
+        for (const row of rows) {
+          if (requestedEdges.has(JSON.stringify([row.kind, row.id]))) {
+            edges.push(rowToEdge(row));
+          }
+        }
+      }
+      return { nodes, edges };
+    },
+    {
+      transaction: {
+        isolationLevel: "repeatable_read",
+        accessMode: "read_only",
+      },
+    },
   );
 }
 

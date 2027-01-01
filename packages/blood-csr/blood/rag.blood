@@ -1,0 +1,385 @@
+// Fused Single-Call Hybrid GraphRAG Kernel:
+// Stage 1: Multi-modal seed fusion (SIMD128 SQ8 vector search + explicit/lexical seeds via RRF or weighted sum)
+// Stage 2: Semantic Personalized PageRank activation spreading over ontology + identity masks
+// Stage 3: Induced subgraph extraction + bounded shortest witness paths from non-seed top-K hits back to active seeds
+
+pub const FUSION_RRF: u32 = 0u32
+pub const FUSION_WEIGHTED_SUM: u32 = 1u32
+
+@derive(Copy)
+pub struct RagResultEntry {
+    pub node: u32
+    pub score: f64
+    pub has_vector_score: bool
+    pub vector_score: f64
+    pub seed_weight: f64
+}
+
+@derive(Copy)
+pub struct RagSubgraphEdge {
+    pub edge_slot: u32
+    pub from_node: u32
+    pub to_node: u32
+}
+
+pub struct RagWitnessPath {
+    pub seed: u32
+    pub target: u32
+    pub nodes: Vec<u32>
+}
+
+pub struct HybridGraphRagOut {
+    pub results: Vec<RagResultEntry>
+    pub subgraph_nodes: Vec<u32>
+    pub subgraph_edges: Vec<RagSubgraphEdge>
+    pub paths: Vec<RagWitnessPath>
+}
+
+pub struct HybridGraphRagParams {
+    pub vector_col_idx: u32
+    pub metric: u32
+    pub vector_seed_k: u32
+    pub has_min_score: bool
+    pub min_score: f64
+    pub seed_node_kind_mask: u64
+    pub fusion_mode: u32
+    pub rrf_k: f64
+    pub vector_weight: f64
+    pub seed_weight: f64
+    pub node_kind_mask: u64
+    pub fwd_mask: u64
+    pub inv_mask: u64
+    pub is_both: bool
+    pub resolve_identity: bool
+    pub damping: f64
+    pub tolerance: f64
+    pub max_iters: u32
+    pub top_k: u32
+    pub max_bridge_hops: u32
+}
+
+// Finds shortest path [seed, ..., target] within max_hops by expanding reverse edges from target.
+priv fn find_witness_path_to_seed(
+    g: SemanticCsr,
+    target: u32,
+    is_seed: [u8],
+    scope: [u8],
+    max_hops: u32,
+    fwd_mask: u64,
+    inv_mask: u64,
+    resolve_identity: bool
+) -> Option<RagWitnessPath> {
+    if max_hops == 0u32 || target >= g.node_count {
+        return .None
+    }
+    let n = g.node_count.to_u64()
+    let depth = Vec.filled<u32>(n, INVALID_U32)
+    let child_next = Vec.filled<u32>(n, INVALID_U32)
+    depth[target.to_u64()] = 0u32
+    let frontier: Vec<u32> = [target]
+
+    let cur_d: u32 = 0u32
+    let found_seed = INVALID_U32
+
+    while cur_d < max_hops && frontier.len() > 0u64 && found_seed == INVALID_U32 {
+        let next_d = cur_d + 1u32
+        let next_frontier: Vec<u32> = []
+        // Sort frontier by vertex_rank so child tie-breaking is deterministic
+        frontier.sort_by { a, b =>
+            let ra = g.vertex_rank[a.to_u64()]
+            let rb = g.vertex_rank[b.to_u64()]
+            if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater } else { Ordering.Equal }
+        }
+        for fi in 0u64..frontier.len() {
+            let u = frontier[fi]
+            // Traverse backwards from target towards seed: flip (fwd_mask, inv_mask)
+            for_each_semantic_edge(g, u, inv_mask, fwd_mask, resolve_identity) { prev_node, _eid, _w, _rev =>
+                if prev_node < g.node_count {
+                    let p_idx = prev_node.to_u64()
+                    if scope[p_idx] != 0u8 && depth[p_idx] == INVALID_U32 {
+                        depth[p_idx] = next_d
+                        child_next[p_idx] = u
+                        next_frontier.push(prev_node)
+                        if is_seed[p_idx] != 0u8 {
+                            if found_seed == INVALID_U32 || g.vertex_rank[p_idx] < g.vertex_rank[found_seed.to_u64()] {
+                                found_seed = prev_node
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        frontier = next_frontier
+        cur_d = next_d
+    }
+
+    if found_seed == INVALID_U32 {
+        return .None
+    }
+
+    let nodes: Vec<u32> = []
+    let cur = found_seed
+    while cur != INVALID_U32 {
+        nodes.push(cur)
+        if cur == target {
+            break
+        }
+        cur = child_next[cur.to_u64()]
+    }
+    .Some(RagWitnessPath { seed: found_seed, target: target, nodes: nodes })
+}
+
+pub fn csr_hybrid_graph_rag_impl(
+    g: SemanticCsr,
+    query_vec: [f32],
+    explicit_seeds: [u32],
+    explicit_seed_weights: [f64],
+    params: HybridGraphRagParams
+) -> Result<HybridGraphRagOut, i32> {
+    if explicit_seeds.len() != explicit_seed_weights.len() {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    let n = g.node_count.to_u64()
+    if n == 0u64 {
+        return .Ok(HybridGraphRagOut { results: [], subgraph_nodes: [], subgraph_edges: [], paths: [] })
+    }
+
+    let scope = compute_active_scope(g, params.node_kind_mask, params.resolve_identity)
+
+    // Stage 1: Multi-Modal Seed Fusion
+    let has_vec_score = Vec.filled<u8>(n, 0u8)
+    let vec_scores = Vec.filled<f64>(n, 0.0f64)
+    let fused_mass = Vec.filled<f64>(n, 0.0f64)
+
+    // 1a. SIMD128 SQ8 vector search (when query_vec is provided)
+    if query_vec.len() > 0u64 && params.vector_col_idx != INVALID_U32 && params.vector_seed_k > 0u32 {
+        let vec_res = csr_vector_search_impl(
+            g,
+            query_vec,
+            VectorSearchParams {
+                col_idx: params.vector_col_idx.to_u64(),
+                metric: params.metric,
+                node_kind_mask: params.seed_node_kind_mask,
+                resolve_identity: params.resolve_identity,
+                k: params.vector_seed_k,
+                has_min_score: params.has_min_score,
+                min_score: params.min_score,
+            }
+        )
+        let hits = match move vec_res {
+            .Ok(v) => v
+            .Err(code) => { return .Err(code) }
+        }
+        if hits.len() > 0u64 {
+            // For weighted_sum, convert metric scores into positive relevance weights
+            let total_rel = 0.0f64
+            let rels: Vec<f64> = Vec.with_capacity<f64>(hits.len())
+            for i in 0u64..hits.len() {
+                let h = hits[i]
+                let h_idx = h.node.to_u64()
+                has_vec_score[h_idx] = 1u8
+                vec_scores[h_idx] = h.score
+                let rel = if params.metric == METRIC_L2 {
+                    1.0f64 / (1.0f64 + h.score)
+                } else if params.metric == METRIC_COSINE {
+                    let shifted = (h.score + 1.0f64) * 0.5f64
+                    if shifted > 1e-9f64 { shifted } else { 1e-9f64 }
+                } else {
+                    if h.score > 1e-9f64 { h.score } else { 1e-9f64 }
+                }
+                rels.push(rel)
+                if scope[h_idx] != 0u8 {
+                    total_rel += rel
+                }
+            }
+            for i in 0u64..hits.len() {
+                let h = hits[i]
+                let h_idx = h.node.to_u64()
+                if scope[h_idx] == 0u8 {
+                    continue
+                }
+                if params.fusion_mode == FUSION_RRF {
+                    let rank_1 = (i + 1u64).to_f64()
+                    fused_mass[h_idx] = fused_mass[h_idx] + params.vector_weight / (params.rrf_k + rank_1)
+                } else if total_rel > 0.0f64 {
+                    fused_mass[h_idx] = fused_mass[h_idx] + params.vector_weight * (rels[i] / total_rel)
+                }
+            }
+        }
+    }
+
+    // 1b. Explicit / lexical seeds
+    if explicit_seeds.len() > 0u64 {
+        let seed_total = 0.0f64
+        for i in 0u64..explicit_seeds.len() {
+            let raw_u = explicit_seeds[i]
+            if !is_node_alive(g, raw_u) {
+                continue
+            }
+            let rep = canonical_of(g, raw_u, params.resolve_identity)
+            if rep < g.node_count && scope[rep.to_u64()] != 0u8 && explicit_seed_weights[i] > 0.0f64 {
+                seed_total += explicit_seed_weights[i]
+            }
+        }
+        if seed_total > 0.0f64 {
+            for i in 0u64..explicit_seeds.len() {
+                let raw_u = explicit_seeds[i]
+                if !is_node_alive(g, raw_u) {
+                    continue
+                }
+                let rep = canonical_of(g, raw_u, params.resolve_identity)
+                if rep >= g.node_count || scope[rep.to_u64()] == 0u8 {
+                    continue
+                }
+                let w = explicit_seed_weights[i]
+                if w <= 0.0f64 {
+                    continue
+                }
+                let r_idx = rep.to_u64()
+                if params.fusion_mode == FUSION_RRF {
+                    let rank_1 = (i + 1u64).to_f64()
+                    fused_mass[r_idx] = fused_mass[r_idx] + params.seed_weight / (params.rrf_k + rank_1)
+                } else {
+                    fused_mass[r_idx] = fused_mass[r_idx] + params.seed_weight * (w / seed_total)
+                }
+            }
+        }
+    }
+
+    // Normalize fused teleport distribution
+    let total_mass = 0.0f64
+    let fused_seed_nodes: Vec<u32> = []
+    for u in 0u64..n {
+        if fused_mass[u] > 0.0f64 {
+            total_mass += fused_mass[u]
+            fused_seed_nodes.push(u.to_u32())
+        }
+    }
+    if fused_seed_nodes.len() == 0u64 || total_mass <= 0.0f64 {
+        return .Ok(HybridGraphRagOut { results: [], subgraph_nodes: [], subgraph_edges: [], paths: [] })
+    }
+
+    let fused_seed_weights: Vec<f64> = Vec.with_capacity<f64>(fused_seed_nodes.len())
+    let norm_seed_weight = Vec.filled<f64>(n, 0.0f64)
+    let is_seed = Vec.filled<u8>(n, 0u8)
+    for i in 0u64..fused_seed_nodes.len() {
+        let u = fused_seed_nodes[i].to_u64()
+        let nw = fused_mass[u] / total_mass
+        fused_seed_weights.push(nw)
+        norm_seed_weight[u] = nw
+        is_seed[u] = 1u8
+    }
+
+    // Stage 2: Semantic Personalized PageRank
+    let empty_ew: Vec<f64> = []
+    let pr_res = csr_pagerank_impl(
+        g,
+        params.node_kind_mask,
+        params.fwd_mask,
+        params.inv_mask,
+        params.is_both,
+        params.resolve_identity,
+        params.damping,
+        params.tolerance,
+        params.max_iters,
+        params.top_k,
+        fused_seed_nodes.view_of(),
+        fused_seed_weights.view_of(),
+        empty_ew.view_of(),
+        false
+    )
+    let pr_entries = match move pr_res {
+        .Ok(v) => v
+        .Err(code) => { return .Err(code) }
+    }
+
+    let results: Vec<RagResultEntry> = Vec.with_capacity<RagResultEntry>(pr_entries.len())
+    let in_subgraph = Vec.filled<u8>(n, 0u8)
+    for i in 0u64..pr_entries.len() {
+        let entry = pr_entries[i]
+        let u_idx = entry.node.to_u64()
+        in_subgraph[u_idx] = 1u8
+        results.push(RagResultEntry {
+            node: entry.node,
+            score: entry.score,
+            has_vector_score: has_vec_score[u_idx] != 0u8,
+            vector_score: vec_scores[u_idx],
+            seed_weight: norm_seed_weight[u_idx],
+        })
+    }
+
+    // Stage 3: Witness paths from non-seed top-K nodes back to closest active seed
+    let paths: Vec<RagWitnessPath> = []
+    if params.max_bridge_hops > 0u32 {
+        for i in 0u64..results.len() {
+            let target = results[i].node
+            if is_seed[target.to_u64()] != 0u8 {
+                continue
+            }
+            let path_opt = find_witness_path_to_seed(
+                g,
+                target,
+                is_seed.view_of(),
+                scope.view_of(),
+                params.max_bridge_hops,
+                params.fwd_mask,
+                params.inv_mask,
+                params.resolve_identity
+            )
+            if path_opt is .Some(wp) {
+                for pi in 0u64..wp.nodes.len() {
+                    let bn = wp.nodes[pi]
+                    if bn < g.node_count {
+                        in_subgraph[bn.to_u64()] = 1u8
+                    }
+                }
+                paths.push(move wp)
+            }
+        }
+    }
+
+    // Collect induced subgraph nodes & edges
+    let subgraph_nodes: Vec<u32> = []
+    for u in 0u64..n {
+        if in_subgraph[u] != 0u8 {
+            subgraph_nodes.push(u.to_u32())
+        }
+    }
+    subgraph_nodes.sort_by { a, b =>
+        let ra = g.vertex_rank[a.to_u64()]
+        let rb = g.vertex_rank[b.to_u64()]
+        if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    // Collect unique matching physical edges connecting any two nodes in subgraph_nodes
+    let seen_edges: Map<u32, RagSubgraphEdge> = Map.new<u32, RagSubgraphEdge>()
+    for si in 0u64..subgraph_nodes.len() {
+        let u = subgraph_nodes[si]
+        for_each_semantic_edge(g, u, params.fwd_mask, params.inv_mask, params.resolve_identity) { target, eid, _w, reversed =>
+            if target < g.node_count && in_subgraph[target.to_u64()] != 0u8 {
+                if !seen_edges.contains(eid) {
+                    // Store physical (from_node, to_node) orientation matching the physical edge
+                    let f_node = if reversed { target } else { u }
+                    let t_node = if reversed { u } else { target }
+                    seen_edges.insert(eid, RagSubgraphEdge { edge_slot: eid, from_node: f_node, to_node: t_node })
+                }
+            }
+        }
+    }
+    let subgraph_edges: Vec<RagSubgraphEdge> = []
+    seen_edges.for_each { _eid, rec =>
+        subgraph_edges.push(rec)
+    }
+    subgraph_edges.sort_by { a, b =>
+        let ra = if a.edge_slot.to_u64() < g.edge_rank.len() { g.edge_rank[a.edge_slot.to_u64()] } else { a.edge_slot }
+        let rb = if b.edge_slot.to_u64() < g.edge_rank.len() { g.edge_rank[b.edge_slot.to_u64()] } else { b.edge_slot }
+        if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    .Ok(HybridGraphRagOut {
+        results: results,
+        subgraph_nodes: subgraph_nodes,
+        subgraph_edges: subgraph_edges,
+        paths: paths,
+    })
+}

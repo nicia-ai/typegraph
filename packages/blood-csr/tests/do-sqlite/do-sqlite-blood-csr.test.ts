@@ -25,6 +25,7 @@ import {
   defineEdge,
   defineGraph,
   defineNode,
+  embedding,
   implies,
   inverseOf,
   subClassOf,
@@ -280,6 +281,165 @@ describe("Cloudflare Durable Objects workerd + Blood WASM Semantic CSR", () => {
       );
       expect(recoveredWcc).toEqual(wcc);
       expect(accelerator.stats().trapRecoveries).toBe(1);
+    });
+  });
+
+  it("runs SIMD128 SQ8 vectorSearch and fused single-call hybridGraphRag with TGCSR002 cold-load inside workerd DO storage", async () => {
+    await inDurableObject("do-blood-csr-graph-rag", async (storage) => {
+      const DIMS = 16;
+      const Doc = defineNode("Doc", {
+        schema: z.object({
+          title: z.string(),
+          vec: embedding(DIMS, { metric: "cosine" }).optional(),
+        }),
+      });
+      const Paper = defineNode("Paper", {
+        schema: z.object({
+          title: z.string(),
+          vec: embedding(DIMS, { metric: "cosine" }).optional(),
+        }),
+      });
+      const Topic = defineNode("Topic", {
+        schema: z.object({ name: z.string() }),
+      });
+      const cites = defineEdge("cites", { schema: z.object({}) });
+      const citedBy = defineEdge("citedBy", { schema: z.object({}) });
+      const covers = defineEdge("covers", { schema: z.object({}) });
+
+      const DoRagGraph = defineGraph({
+        id: "do-blood-csr-rag",
+        nodes: {
+          Doc: { type: Doc },
+          Paper: { type: Paper },
+          Topic: { type: Topic },
+        },
+        edges: {
+          cites: { type: cites, from: [Doc, Paper], to: [Doc, Paper] },
+          citedBy: { type: citedBy, from: [Doc, Paper], to: [Doc, Paper] },
+          covers: { type: covers, from: [Doc, Paper], to: [Doc, Paper, Topic] },
+        },
+        ontology: [
+          subClassOf(Paper, Doc),
+          inverseOf(citedBy, cites),
+          implies(cites, covers),
+        ],
+      });
+
+      const db = drizzle(storage);
+      const backend = createSqliteBackend(db, { tables: defaultTables });
+      const [rawStore] = await createAdapterStoreWithSchema(
+        DoRagGraph,
+        backend,
+      );
+
+      const makeVec = (idx: number): number[] =>
+        Array.from({ length: DIMS }, (_, i) => (i === idx ? 1 : 0));
+
+      const p1 = await rawStore.nodes.Paper.create(
+        { title: "SIMD128 Quantized GraphRAG", vec: makeVec(0) as never },
+        { id: "p1" },
+      );
+      const p2 = await rawStore.nodes.Paper.create(
+        { title: "Zero-V8-Heap CSR Snapshots", vec: makeVec(1) as never },
+        { id: "p2" },
+      );
+      const t1 = await rawStore.nodes.Topic.create(
+        { name: "Edge AI Memory" },
+        { id: "t1" },
+      );
+      await rawStore.nodes.Doc.create(
+        { title: "Unrelated Note", vec: makeVec(2) as never },
+        { id: "d_other" },
+      );
+
+      // p2 --citedBy--> p1 (inverseOf cites -> logical p1 -> p2 -> t1!)
+      await rawStore.edges.citedBy.create(p2, p1, {}, { id: "e_cb" });
+      await rawStore.edges.covers.create(p2, t1, {}, { id: "e_cov" });
+
+      const { accelerator } = withBloodCsr(rawStore, {
+        wasmModule: bloodCsrWasm,
+      });
+
+      // 1. SIMD128 SQ8 vectorSearch with ontology expansion inside workerd
+      const vecHits = await accelerator.vectorSearch({
+        query: makeVec(0),
+        k: 2,
+        nodeKinds: ["Doc"],
+        expandOntology: true,
+      });
+      expect(vecHits[0]?.id).toBe("p1");
+      expect(vecHits[0]?.score).toBeGreaterThan(0.99);
+
+      // 2. Fused single-call hybridGraphRag with batched DO SQLite entity hydration
+      const warmRag = await accelerator.hybridGraphRag({
+        query: makeVec(0),
+        vectorSeedK: 1,
+        minScore: 0.9,
+        edges: ["covers"],
+        direction: "out",
+        expandOntology: true,
+        topK: 3,
+        maxBridgeHops: 2,
+        hydrate: true,
+      });
+      expect(warmRag.results.map((r) => r.id)).toEqual(["p1", "p2", "t1"]);
+      expect(warmRag.results[0]?.node).toMatchObject({
+        id: "p1",
+        kind: "Paper",
+        title: "SIMD128 Quantized GraphRAG",
+      });
+      expect(warmRag.paths).toHaveLength(2);
+      const topicPath = warmRag.paths.find((p) => p.target.id === "t1");
+      expect(topicPath?.nodes.map((n) => n.id)).toEqual(["p1", "p2", "t1"]);
+
+      // 3. Persist self-contained 16-byte-aligned "TGCSR002" binary snapshot into DO SQLite BLOB
+      const exported = accelerator.exportSnapshot();
+      expect(new TextDecoder().decode(exported.subarray(0, 8))).toBe(
+        "TGCSR002",
+      );
+      expect(exported.byteLength % 16).toBe(0);
+
+      await db.run(
+        sql.raw(
+          "CREATE TABLE rag_snapshots (graph_id TEXT PRIMARY KEY, payload BLOB NOT NULL)",
+        ),
+      );
+      storage.sql.exec(
+        "INSERT INTO rag_snapshots (graph_id, payload) VALUES (?, ?)",
+        DoRagGraph.id,
+        exported,
+      );
+      const loadedRow = storage.sql
+        .exec(
+          "SELECT payload FROM rag_snapshots WHERE graph_id = ?",
+          DoRagGraph.id,
+        )
+        .one();
+      const loadedBytes = new Uint8Array(loadedRow["payload"] as ArrayBuffer);
+
+      // 4. Cold-load "TGCSR002" snapshot in manual sync mode and run hybridGraphRag
+      const { accelerator: coldAccel } = withBloodCsr(rawStore, {
+        wasmModule: bloodCsrWasm,
+        syncMode: "manual",
+      });
+      await coldAccel.loadSnapshot(loadedBytes);
+      expect(coldAccel.stats().hydrations).toBe(0);
+      expect(coldAccel.stats().vectorBytes).toBeGreaterThan(0);
+
+      const coldRag = await coldAccel.hybridGraphRag({
+        query: makeVec(0),
+        vectorSeedK: 1,
+        minScore: 0.9,
+        edges: ["covers"],
+        direction: "out",
+        expandOntology: true,
+        topK: 3,
+        maxBridgeHops: 2,
+        hydrate: false,
+      });
+      expect(coldRag.results.map((r) => r.id)).toEqual(["p1", "p2", "t1"]);
+      expect(coldRag.paths).toEqual(warmRag.paths);
+      expect(coldAccel.stats().hydrations).toBe(0);
     });
   });
 });

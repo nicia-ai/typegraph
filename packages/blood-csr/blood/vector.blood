@@ -1,0 +1,280 @@
+// SIMD128 SQ8 (std.simd.i8x16.sdot) quantized vector index for cosine, L2, and inner_product.
+
+@derive(Copy)
+pub struct VectorSearchEntry {
+    pub node: u32
+    pub score: f64
+}
+
+pub struct QuantizedVec {
+    pub codes: Vec<i8>
+    pub scale: f32
+    pub norm_sq: f32
+}
+
+pub fn has_vector(vc: VectorColumn, u: u32) -> bool {
+    let word_idx = (u / 64u32).to_u64()
+    if word_idx >= vc.has_vec_words.len() {
+        return false
+    }
+    let bit = (u % 64u32).to_u64()
+    ((vc.has_vec_words[word_idx] >> bit) & 1u64) != 0u64
+}
+
+pub fn set_has_vector(mut vc: VectorColumn, u: u32, present: bool) {
+    let word_idx = (u / 64u32).to_u64()
+    if vc.has_vec_words.len() <= word_idx {
+        vc.has_vec_words.reserve(word_idx + 1u64 - vc.has_vec_words.len())
+        while vc.has_vec_words.len() <= word_idx {
+            vc.has_vec_words.push(0u64)
+        }
+    }
+    let bit = 1u64 << (u % 64u32).to_u64()
+    if present {
+        vc.has_vec_words[word_idx] = vc.has_vec_words[word_idx] | bit
+    } else {
+        vc.has_vec_words[word_idx] = vc.has_vec_words[word_idx] & (bit ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    }
+}
+
+// Quantizes a float32 vector into 16-byte-padded i8 SQ8 codes in [-127, 127],
+// returning (codes, scale = max_abs / 127.0, norm_sq = ||x||^2).
+pub fn quantize_f32_sq8(input: [f32], dims: u32, stride: u32) -> QuantizedVec {
+    let d_u64 = dims.to_u64()
+    let s_u64 = stride.to_u64()
+    let codes = Vec.filled<i8>(s_u64, 0i8)
+    let max_abs = 0.0f32
+    let norm_sq = 0.0f32
+    for i in 0u64..d_u64 {
+        let v = input[i]
+        let av = if v < 0.0f32 { 0.0f32 - v } else { v }
+        if av > max_abs {
+            max_abs = av
+        }
+        norm_sq += v * v
+    }
+    if max_abs <= 0.0f32 {
+        return QuantizedVec { codes: codes, scale: 0.0f32, norm_sq: 0.0f32 }
+    }
+    let scale = max_abs / 127.0f32
+    let inv_scale = 127.0f32 / max_abs
+    for i in 0u64..d_u64 {
+        let q = std.f32.round(input[i] * inv_scale)
+        let clamped = if q > 127.0f32 {
+            127.0f32
+        } else if q < -127.0f32 {
+            -127.0f32
+        } else {
+            q
+        }
+        codes[i] = clamped.to_i8()
+    }
+    QuantizedVec { codes: codes, scale: scale, norm_sq: norm_sq }
+}
+
+// SIMD128 i8x16.sdot inner product kernel (16 int8 lanes per step -> i32x4 accumulator).
+pub fn sdot_sq8(q_codes: [i8], node_codes: [i8], base: u64, stride: u64) -> i32 {
+    let acc = std.simd.i32x4.splat(0i32)
+    let pos: u64 = 0u64
+    while pos + 16u64 <= stride {
+        let va = std.simd.i8x16.load_slice(q_codes, pos)
+        let vb = std.simd.i8x16.load_slice(node_codes, base + pos)
+        acc = std.simd.i8x16.sdot(acc, va, vb)
+        pos += 16u64
+    }
+    std.simd.i32x4.reduce_add(acc)
+}
+
+priv fn set_column_vertex_sq8(
+    mut vc: VectorColumn,
+    u: u32,
+    present: bool,
+    codes: [i8],
+    scale: f32,
+    norm_sq: f32
+) {
+    let stride = vc.stride.to_u64()
+    let u_idx = u.to_u64()
+    let base = u_idx * stride
+    if !present || codes.len() < stride {
+        set_has_vector(mut vc, u, false)
+        vc.vec_scale[u_idx] = 0.0f32
+        vc.vec_norm_sq[u_idx] = 0.0f32
+        for i in 0u64..stride {
+            vc.sq8_codes[base + i] = 0i8
+        }
+    } else {
+        set_has_vector(mut vc, u, true)
+        vc.vec_scale[u_idx] = scale
+        vc.vec_norm_sq[u_idx] = norm_sq
+        for i in 0u64..stride {
+            vc.sq8_codes[base + i] = codes[i]
+        }
+    }
+}
+
+pub fn set_vertex_vector_sq8(
+    mut g: SemanticCsr,
+    col_idx: u64,
+    u: u32,
+    present: bool,
+    codes: [i8],
+    scale: f32,
+    norm_sq: f32
+) {
+    if col_idx >= g.vector_columns.len() || u >= g.node_count {
+        return
+    }
+    set_column_vertex_sq8(mut g.vector_columns[col_idx], u, present, codes, scale, norm_sq)
+}
+
+priv fn is_better_vector_score(metric: u32, cand: f64, existing: f64) -> bool {
+    if metric == METRIC_L2 {
+        cand < existing
+    } else {
+        cand > existing
+    }
+}
+
+@derive(Copy)
+pub struct VectorSearchParams {
+    pub col_idx: u64
+    pub metric: u32
+    pub node_kind_mask: u64
+    pub resolve_identity: bool
+    pub k: u32
+    pub has_min_score: bool
+    pub min_score: f64
+}
+
+// SIMD128 SQ8 vector search with ontology nodeKind bitmask, sameAs canonical collapse,
+// exact zero-norm cosine exclusion, minScore filtering, and deterministic tie-breaks.
+pub fn csr_vector_search_impl(
+    g: SemanticCsr,
+    query_f32: [f32],
+    params: VectorSearchParams
+) -> Result<Vec<VectorSearchEntry>, i32> {
+    if params.col_idx >= g.vector_columns.len() || params.k == 0u32 || params.metric > METRIC_INNER_PRODUCT {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    let vc = g.vector_columns[params.col_idx]
+    if query_f32.len() != vc.dims.to_u64() {
+        return .Err(STATUS_INVALID_ARG)
+    }
+    for i in 0u64..query_f32.len() {
+        if !std.f32.is_finite(query_f32[i]) {
+            return .Err(STATUS_INVALID_ARG)
+        }
+    }
+
+    let qv = quantize_f32_sq8(query_f32, vc.dims, vc.stride)
+    let q_norm_sq = qv.norm_sq.to_f64()
+
+    // TypeGraph cosine contract: zero-norm query vector matches nothing.
+    if params.metric == METRIC_COSINE && q_norm_sq <= 0.0f64 {
+        return .Ok([])
+    }
+
+    let n = g.node_count.to_u64()
+    if n == 0u64 {
+        return .Ok([])
+    }
+    let stride = vc.stride.to_u64()
+    let q_codes = qv.codes.view_of()
+    let q_scale = qv.scale.to_f64()
+    let q_norm = if q_norm_sq > 0.0f64 { std.f64.sqrt(q_norm_sq) } else { 0.0f64 }
+    let node_codes = vc.sq8_codes.view_of()
+
+    // Per-canonical-node best score tracking when resolve_identity is enabled
+    let seen = Vec.filled<u8>(n, 0u8)
+    let best_scores = Vec.filled<f64>(n, 0.0f64)
+    let matched_nodes: Vec<u32> = []
+
+    for u_idx in 0u64..n {
+        let u = u_idx.to_u32()
+        if !is_node_alive(g, u) {
+            continue
+        }
+        if !kind_matches_mask(g.node_kinds[u_idx], params.node_kind_mask) {
+            continue
+        }
+        if !has_vector(vc, u) {
+            continue
+        }
+
+        let x_norm_sq = vc.vec_norm_sq[u_idx].to_f64()
+        if params.metric == METRIC_COSINE && x_norm_sq <= 0.0f64 {
+            continue
+        }
+
+        let x_scale = vc.vec_scale[u_idx].to_f64()
+        let dot = if q_scale == 0.0f64 || x_scale == 0.0f64 {
+            0.0f64
+        } else {
+            let dot_i32 = sdot_sq8(q_codes, node_codes, u_idx * stride, stride)
+            dot_i32.to_f64() * q_scale * x_scale
+        }
+
+        let score = if params.metric == METRIC_COSINE {
+            let denom = q_norm * std.f64.sqrt(x_norm_sq)
+            let raw = if denom > 0.0f64 { dot / denom } else { 0.0f64 }
+            if raw > 1.0f64 {
+                1.0f64
+            } else if raw < -1.0f64 {
+                -1.0f64
+            } else {
+                raw
+            }
+        } else if params.metric == METRIC_L2 {
+            let d2 = q_norm_sq + x_norm_sq - 2.0f64 * dot
+            if d2 <= 0.0f64 { 0.0f64 } else { std.f64.sqrt(d2) }
+        } else {
+            dot
+        }
+
+        if params.has_min_score {
+            let passes = if params.metric == METRIC_L2 { score <= params.min_score } else { score >= params.min_score }
+            if !passes {
+                continue
+            }
+        }
+
+        let rep = canonical_of(g, u, params.resolve_identity)
+        if rep >= g.node_count {
+            continue
+        }
+        let r_idx = rep.to_u64()
+        if seen[r_idx] == 0u8 {
+            seen[r_idx] = 1u8
+            best_scores[r_idx] = score
+            matched_nodes.push(rep)
+        } else if is_better_vector_score(params.metric, score, best_scores[r_idx]) {
+            best_scores[r_idx] = score
+        }
+    }
+
+    let results: Vec<VectorSearchEntry> = Vec.with_capacity<VectorSearchEntry>(matched_nodes.len())
+    for i in 0u64..matched_nodes.len() {
+        let rep = matched_nodes[i]
+        results.push(VectorSearchEntry { node: rep, score: best_scores[rep.to_u64()] })
+    }
+
+    results.sort_by { a, b =>
+        if a.score != b.score {
+            if params.metric == METRIC_L2 {
+                if a.score < b.score { Ordering.Less } else { Ordering.Greater }
+            } else {
+                if a.score > b.score { Ordering.Less } else { Ordering.Greater }
+            }
+        } else {
+            let ra = g.vertex_rank[a.node.to_u64()]
+            let rb = g.vertex_rank[b.node.to_u64()]
+            if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+
+    if params.k.to_u64() < results.len() {
+        results.truncate(params.k.to_u64())
+    }
+    .Ok(results)
+}

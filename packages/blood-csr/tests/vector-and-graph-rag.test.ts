@@ -1,0 +1,685 @@
+import {
+  ConfigurationError,
+  createStore,
+  createStoreWithSchema,
+  defineEdge,
+  defineGraph,
+  defineNode,
+  embedding,
+  implies,
+  inverseOf,
+  subClassOf,
+} from "@nicia-ai/typegraph";
+import { createLocalSqliteBackend } from "@nicia-ai/typegraph/adapters/drizzle/sqlite/local";
+import { InvalidEdgeWeightError } from "@nicia-ai/typegraph/errors";
+import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+
+import type { BloodCsrStatusError } from "../src";
+import { STATUS_INVALID_SNAPSHOT, withBloodCsr } from "../src";
+
+const DIMS = 20; // Deliberately non-multiple of 16 -> stride 32 padding!
+
+const Document = defineNode("Document", {
+  schema: z.object({
+    title: z.string(),
+    body: z.string(),
+    vec: embedding(DIMS, { metric: "cosine" }).optional(),
+  }),
+});
+
+const ResearchPaper = defineNode("ResearchPaper", {
+  schema: z.object({
+    title: z.string(),
+    body: z.string(),
+    vec: embedding(DIMS, { metric: "cosine" }).optional(),
+  }),
+});
+
+const Concept = defineNode("Concept", {
+  schema: z.object({
+    label: z.string(),
+  }),
+});
+
+const cites = defineEdge("cites", {
+  schema: z.object({
+    cost: z.number().optional(),
+  }),
+});
+
+const citedBy = defineEdge("citedBy", {
+  schema: z.object({
+    cost: z.number().optional(),
+  }),
+});
+
+const mentions = defineEdge("mentions", {
+  schema: z.object({
+    cost: z.number().optional(),
+  }),
+});
+
+const RagGraph = defineGraph({
+  id: "blood-csr-rag-test",
+  nodes: {
+    Document: { type: Document },
+    ResearchPaper: { type: ResearchPaper },
+    Concept: { type: Concept },
+  },
+  edges: {
+    cites: {
+      type: cites,
+      from: [Document, ResearchPaper],
+      to: [Document, ResearchPaper],
+    },
+    citedBy: {
+      type: citedBy,
+      from: [Document, ResearchPaper],
+      to: [Document, ResearchPaper],
+    },
+    mentions: {
+      type: mentions,
+      from: [Document, ResearchPaper],
+      to: [Document, ResearchPaper, Concept],
+    },
+  },
+  ontology: [
+    subClassOf(ResearchPaper, Document),
+    inverseOf(citedBy, cites),
+    implies(cites, mentions),
+  ],
+  identity: { sameIdAcrossKinds: "ignore" },
+});
+
+function makeBasisVector(
+  dims: number,
+  components: readonly (readonly [number, number])[],
+): number[] {
+  const out = Array.from({ length: dims }, () => 0);
+  for (const [index, value] of components) {
+    out[index] = value;
+  }
+  return out;
+}
+
+function exactCosine(a: readonly number[], b: readonly number[]): number {
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (const [index, element] of a.entries()) {
+    const vb = b[index] ?? 0;
+    dot += element * vb;
+    na += element * element;
+    nb += vb * vb;
+  }
+  if (na === 0 || nb === 0) return Number.NaN;
+  return dot / Math.sqrt(na * nb);
+}
+
+function exactL2(a: readonly number[], b: readonly number[]): number {
+  let sum = 0;
+  for (const [index, element] of a.entries()) {
+    const diff = element - (b[index] ?? 0);
+    sum += diff * diff;
+  }
+  return Math.sqrt(sum);
+}
+
+function exactDot(a: readonly number[], b: readonly number[]): number {
+  let sum = 0;
+  for (const [index, element] of a.entries()) {
+    sum += element * (b[index] ?? 0);
+  }
+  return sum;
+}
+
+describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & Hybrid GraphRAG", () => {
+  it("scores cosine, L2, and inner_product via SIMD128 SQ8 with exact zero-norm exclusion, ontology expansion, identity collapse, and delta updates", async () => {
+    const { backend } = createLocalSqliteBackend();
+    await backend.bootstrapTables?.();
+
+    const [baseStore] = await createStoreWithSchema(RagGraph, backend, {
+      revisionTracking: true,
+    });
+    const { accelerator } = withBloodCsr(baseStore);
+
+    try {
+      const vDocument1 = makeBasisVector(DIMS, [
+        [0, 1],
+        [1, 0],
+      ]);
+      const vDocument2 = makeBasisVector(DIMS, [
+        [0, 0.8],
+        [1, 0.6],
+      ]);
+      const vPaper1 = makeBasisVector(DIMS, [
+        [0, 0.9],
+        [2, 0.4359],
+      ]);
+      const vAlias = makeBasisVector(DIMS, [
+        [0, 0.95],
+        [3, 0.3122],
+      ]);
+      const vZero = makeBasisVector(DIMS, []);
+
+      const document1 = await baseStore.nodes.Document.create(
+        { title: "Doc 1", body: "Intro", vec: vDocument1 },
+        { id: "doc1" },
+      );
+      await baseStore.nodes.Document.create(
+        { title: "Doc 2", body: "Related", vec: vDocument2 },
+        { id: "doc2" },
+      );
+      await baseStore.nodes.ResearchPaper.create(
+        { title: "Paper 1", body: "Subclass hit", vec: vPaper1 },
+        { id: "paper1" },
+      );
+      const documentAlias = await baseStore.nodes.Document.create(
+        { title: "Doc 1 Alias", body: "Mirror", vec: vAlias },
+        { id: "doc1_alias" },
+      );
+      await baseStore.nodes.Document.create(
+        { title: "Zero Vec", body: "Zero norm", vec: vZero },
+        { id: "doc_zero" },
+      );
+      await baseStore.nodes.Concept.create(
+        { label: "GraphRAG" },
+        { id: "concept_rag" },
+      );
+
+      // Link doc1_alias sameAs doc1
+      await baseStore.identity.assertSame(documentAlias, document1);
+
+      const query = makeBasisVector(DIMS, [[0, 1]]);
+
+      // 1. Cosine without ontology expansion: only Document kind (excludes ResearchPaper!)
+      //    Zero-norm doc_zero MUST be excluded from cosine!
+      const cosDocumentsOnly = await accelerator.vectorSearch({
+        query,
+        k: 10,
+        metric: "cosine",
+        nodeKinds: ["Document"],
+        expandOntology: false,
+      });
+      expect(cosDocumentsOnly.map((hit) => hit.id)).toEqual([
+        "doc1",
+        "doc1_alias",
+        "doc2",
+      ]);
+      expect(cosDocumentsOnly.some((hit) => hit.id === "doc_zero")).toBe(false);
+      expect(cosDocumentsOnly.some((hit) => hit.id === "paper1")).toBe(false);
+      expect(
+        Math.abs(
+          (cosDocumentsOnly[0]?.score ?? 0) - exactCosine(query, vDocument1),
+        ),
+      ).toBeLessThan(0.02);
+      expect(
+        Math.abs(
+          (cosDocumentsOnly[2]?.score ?? 0) - exactCosine(query, vDocument2),
+        ),
+      ).toBeLessThan(0.02);
+
+      // 2. Cosine WITH ontology expansion: Document includes ResearchPaper!
+      const cosExpanded = await accelerator.vectorSearch({
+        query,
+        k: 10,
+        metric: "cosine",
+        nodeKinds: ["Document"],
+        expandOntology: true,
+      });
+      expect(cosExpanded.map((hit) => hit.id)).toEqual([
+        "doc1",
+        "doc1_alias",
+        "paper1",
+        "doc2",
+      ]);
+
+      // 3. Cosine WITH identity collapse: doc1_alias merges into canonical doc1 (keeping best score!)
+      const cosResolved = await accelerator.vectorSearch({
+        query,
+        k: 10,
+        metric: "cosine",
+        nodeKinds: ["Document"],
+        expandOntology: true,
+        resolveIdentity: true,
+      });
+      expect(cosResolved.map((hit) => hit.id)).toEqual([
+        "doc1",
+        "paper1",
+        "doc2",
+      ]);
+
+      // 4. Zero-norm query MUST return empty results for cosine
+      const zeroCos = await accelerator.vectorSearch({
+        query: vZero,
+        k: 10,
+        metric: "cosine",
+      });
+      expect(zeroCos).toEqual([]);
+
+      // 5. L2 distance INCLUDES zero-norm doc_zero (distance 1.0) and filters with minScore (<=)
+      const l2Hits = await accelerator.vectorSearch({
+        query,
+        k: 10,
+        metric: "l2",
+        minScore: 1.05,
+      });
+      expect(l2Hits.map((hit) => hit.id)).toEqual([
+        "doc1",
+        "doc1_alias",
+        "paper1",
+        "doc2",
+        "doc_zero",
+      ]);
+      expect(
+        Math.abs((l2Hits[3]?.score ?? 0) - exactL2(query, vDocument2)),
+      ).toBeLessThan(0.04);
+      expect(
+        Math.abs((l2Hits[4]?.score ?? 0) - exactL2(query, vZero)),
+      ).toBeLessThan(0.01);
+
+      // 6. Inner product respects minScore (>=) and matches exact dot product within SQ8 tolerance
+      const scaledQuery = makeBasisVector(DIMS, [
+        [0, 3],
+        [1, 2],
+      ]);
+      const ipHits = await accelerator.vectorSearch({
+        query: scaledQuery,
+        k: 2,
+        metric: "inner_product",
+        minScore: 2.5,
+      });
+      expect(ipHits).toHaveLength(2);
+      expect(ipHits[0]?.id).toBe("doc2"); // 3*0.8 + 2*0.6 = 3.6
+      expect(
+        Math.abs((ipHits[0]?.score ?? 0) - exactDot(scaledQuery, vDocument2)),
+      ).toBeLessThan(0.08);
+
+      // 7. Incremental revisionChanges delta sync updates SQ8 vectors without re-hydrating!
+      const statsBefore = accelerator.stats();
+      expect(statsBefore.hydrations).toBe(1);
+      expect(statsBefore.vectorBytes).toBeGreaterThan(0);
+
+      const vPaper2 = makeBasisVector(DIMS, [
+        [0, 0.99],
+        [4, 0.14],
+      ]);
+      await baseStore.nodes.ResearchPaper.create(
+        { title: "Paper 2", body: "Added via delta", vec: vPaper2 },
+        { id: "paper2" },
+      );
+
+      const afterDelta = await accelerator.vectorSearch({
+        query,
+        k: 3,
+        metric: "cosine",
+        nodeKinds: ["Document"],
+        expandOntology: true,
+        resolveIdentity: true,
+      });
+      expect(afterDelta.map((hit) => hit.id)).toEqual([
+        "doc1",
+        "paper2",
+        "paper1",
+      ]);
+      const statsAfter = accelerator.stats();
+      expect(statsAfter.hydrations).toBe(1);
+      expect(statsAfter.deltaSyncs).toBeGreaterThanOrEqual(1);
+
+      // 8. Input validation errors
+      await expect(
+        accelerator.vectorSearch({ query: [1, 2, 3], k: 5 }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+      await expect(
+        accelerator.vectorSearch({
+          query: makeBasisVector(DIMS, [[0, Number.NaN]]),
+          k: 5,
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("executes fused single-call hybridGraphRag with multi-hop PPR, witness paths, single-batch SQL hydration, and 0-SQL TGCSR002 cold-load", async () => {
+    const { backend: rawBackend } = createLocalSqliteBackend();
+    await rawBackend.bootstrapTables?.();
+
+    const executeSpy = vi.spyOn(rawBackend, "execute");
+    const [baseStore] = await createStoreWithSchema(RagGraph, rawBackend);
+    const { accelerator } = withBloodCsr(baseStore);
+
+    try {
+      // Multi-hop knowledge graph:
+      // paper_seed (vec = [1, 0, ...])
+      //   <--citedBy-- paper_hop1 (vec = [0, 1, ...] orthogonal to query!)
+      //                  --cites--> doc_hop2 (no embedding!)
+      //                               --mentions--> concept_target (no embedding!)
+      // paper_isolated (vec = [0, 0, 1, ...] orthogonal and disconnected)
+      const paperSeed = await baseStore.nodes.ResearchPaper.create(
+        {
+          title: "Seed Paper",
+          body: "SIMD128 Quantized CSR",
+          vec: makeBasisVector(DIMS, [[0, 1]]),
+        },
+        { id: "paper_seed" },
+      );
+      const paperHop1 = await baseStore.nodes.ResearchPaper.create(
+        {
+          title: "Hop 1 Paper",
+          body: "Cites seed via inverseOf citedBy",
+          vec: makeBasisVector(DIMS, [[1, 1]]),
+        },
+        { id: "paper_hop1" },
+      );
+      const documentHop2 = await baseStore.nodes.Document.create(
+        {
+          title: "Hop 2 Doc",
+          body: "No embedding, only reachable structurally",
+        },
+        { id: "doc_hop2" },
+      );
+      const conceptTarget = await baseStore.nodes.Concept.create(
+        { label: "Witness Path Concept" },
+        { id: "concept_target" },
+      );
+      await baseStore.nodes.ResearchPaper.create(
+        {
+          title: "Isolated",
+          body: "Unrelated topic",
+          vec: makeBasisVector(DIMS, [[2, 1]]),
+        },
+        { id: "paper_isolated" },
+      );
+
+      // paper_hop1 --citedBy--> paper_seed (inverseOf cites => logical paper_seed --cites--> paper_hop1!)
+      await baseStore.edges.citedBy.create(
+        paperHop1,
+        paperSeed,
+        { cost: 1 },
+        { id: "e_cited_by" },
+      );
+      await baseStore.edges.cites.create(
+        paperHop1,
+        documentHop2,
+        { cost: 2 },
+        { id: "e_cites" },
+      );
+      await baseStore.edges.mentions.create(
+        documentHop2,
+        conceptTarget,
+        { cost: 1 },
+        { id: "e_mentions" },
+      );
+
+      const query = makeBasisVector(DIMS, [[0, 1]]);
+
+      // Warm up CSR once
+      const warmRag = await accelerator.hybridGraphRag({
+        query,
+        vectorSeedK: 1,
+        minScore: 0.9,
+        edges: ["mentions"],
+        direction: "out",
+        expandOntology: true,
+        fusion: "rrf",
+        topK: 4,
+        maxBridgeHops: 3,
+        hydrate: true,
+      });
+
+      // Stage 2 PPR discovers paper_hop1, doc_hop2, and concept_target purely through
+      // semantic ontology traversal (inverseOf(citedBy, cites) + implies(cites, mentions))!
+      const rankedIds = warmRag.results.map((entry) => entry.id);
+      expect(rankedIds[0]).toBe("paper_seed");
+      expect(rankedIds).toContain("paper_hop1");
+      expect(rankedIds).toContain("doc_hop2");
+      expect(rankedIds).toContain("concept_target");
+      expect(rankedIds).not.toContain("paper_isolated");
+
+      // Seed carries vectorScore; multi-hop structural discoveries do not
+      expect(warmRag.results[0]?.vectorScore).toBeGreaterThan(0.95);
+      expect(warmRag.results[0]?.seedWeight).toBeCloseTo(1, 6);
+
+      // Stage 3 extracts induced subgraph and witness paths back to paper_seed
+      expect(warmRag.subgraph.nodes.map((node) => node.id)).toContain(
+        "concept_target",
+      );
+      expect(warmRag.subgraph.edges.map((edge) => edge.id).toSorted()).toEqual([
+        "e_cited_by",
+        "e_cites",
+        "e_mentions",
+      ]);
+      const conceptPath = warmRag.paths.find(
+        (path) => path.target.id === "concept_target",
+      );
+      expect(conceptPath?.nodes.map((node) => node.id)).toEqual([
+        "paper_seed",
+        "paper_hop1",
+        "doc_hop2",
+        "concept_target",
+      ]);
+
+      // Hydrated full TypeGraph Node & Edge entities carry props at top level!
+      expect(warmRag.results[0]?.node).toMatchObject({
+        id: "paper_seed",
+        kind: "ResearchPaper",
+        title: "Seed Paper",
+      });
+      expect(warmRag.subgraph.hydratedNodes).toHaveLength(4);
+      expect(warmRag.subgraph.hydratedEdges).toHaveLength(3);
+
+      // Export self-contained 16-byte-aligned .tgcsr v2 snapshot ("TGCSR002")
+      const snapshot = accelerator.exportSnapshot();
+      expect(new TextDecoder().decode(snapshot.subarray(0, 8))).toBe(
+        "TGCSR002",
+      );
+      expect(snapshot.byteLength % 16).toBe(0);
+
+      // Cold-load into a fresh manual-sync accelerator and assert ZERO SQL queries!
+      const { store: coldStore, accelerator: coldAccel } = withBloodCsr(
+        baseStore,
+        { syncMode: "manual" },
+      );
+      await coldAccel.loadSnapshot(snapshot);
+
+      executeSpy.mockClear();
+
+      // 1. hybridGraphRag({ hydrate: false }) runs with ZERO SQL queries!
+      const coldRagZeroSql = await coldAccel.hybridGraphRag({
+        query,
+        vectorSeedK: 1,
+        minScore: 0.9,
+        edges: ["mentions"],
+        direction: "out",
+        expandOntology: true,
+        fusion: "weighted_sum",
+        topK: 4,
+        maxBridgeHops: 3,
+        hydrate: false,
+      });
+      expect(executeSpy).toHaveBeenCalledTimes(0);
+      expect(coldRagZeroSql.results.map((entry) => entry.id)).toEqual(
+        rankedIds,
+      );
+      expect(coldRagZeroSql.paths).toEqual(warmRag.paths);
+      expect(coldRagZeroSql.subgraph.hydratedNodes).toBeUndefined();
+
+      // 2. vectorSearch on cold-loaded snapshot runs with ZERO SQL queries!
+      const coldVec = await coldAccel.vectorSearch({
+        query,
+        k: 2,
+      });
+      expect(executeSpy).toHaveBeenCalledTimes(0);
+      expect(coldVec[0]?.id).toBe("paper_seed");
+
+      // 3. weightedShortestPath on schema-declared `cost` column runs with ZERO SQL queries!
+      const coldWeighted = await coldStore.algorithms.weightedShortestPath(
+        "paper_seed",
+        "concept_target",
+        {
+          edges: ["mentions"],
+          expandOntology: true,
+          weightProperty: "cost",
+        },
+      );
+      expect(executeSpy).toHaveBeenCalledTimes(0);
+      expect(coldWeighted?.totalWeight).toBe(4);
+      expect(coldWeighted?.nodes.map((node) => node.id)).toEqual([
+        "paper_seed",
+        "paper_hop1",
+        "doc_hop2",
+        "concept_target",
+      ]);
+
+      // 4. hybridGraphRag({ hydrate: true }) on cold-loaded snapshot issues at most 2 SQL statements
+      //    (1 batched nodes query + 1 batched edges query; inside 1 read-only tx)
+      executeSpy.mockClear();
+      const coldRagHydrated = await coldAccel.hybridGraphRag({
+        query,
+        vectorSeedK: 1,
+        minScore: 0.9,
+        edges: ["mentions"],
+        direction: "out",
+        expandOntology: true,
+        topK: 4,
+        maxBridgeHops: 3,
+        hydrate: true,
+      });
+      expect(executeSpy.mock.calls.length).toBeLessThanOrEqual(2);
+      expect(coldRagHydrated.subgraph.hydratedNodes).toHaveLength(4);
+      expect(coldRagHydrated.subgraph.hydratedEdges).toHaveLength(3);
+
+      // 5. Malformed .tgcsr v2 snapshot is refused cleanly without trapping WASM
+      await expect(
+        coldAccel.loadSnapshot(snapshot.subarray(0, 48)),
+      ).rejects.toMatchObject({
+        name: "BloodCsrStatusError",
+        status: STATUS_INVALID_SNAPSHOT,
+      } satisfies Partial<BloodCsrStatusError>);
+
+      const wrongMagic = new Uint8Array(snapshot);
+      wrongMagic[7] = "1".codePointAt(0) ?? 49;
+      await expect(coldAccel.loadSnapshot(wrongMagic)).rejects.toMatchObject({
+        name: "BloodCsrStatusError",
+        status: STATUS_INVALID_SNAPSHOT,
+      } satisfies Partial<BloodCsrStatusError>);
+    } finally {
+      await rawBackend.close();
+    }
+  });
+
+  it("audits WASM columnar edge weights with exact InvalidEdgeWeightError parity and supports lazy SQL fallback for undeclared dynamic weight properties", async () => {
+    const { backend } = createLocalSqliteBackend();
+    await backend.bootstrapTables?.();
+
+    const DynamicEdge = defineEdge("link", {
+      schema: z.looseObject({
+        declaredCost: z.number().optional(),
+      }),
+    });
+    const Node = defineNode("Node", {
+      schema: z.object({ name: z.string() }),
+    });
+    const WeightGraph = defineGraph({
+      id: "blood-csr-weight-audit",
+      nodes: { Node: { type: Node } },
+      edges: { link: { type: DynamicEdge, from: [Node], to: [Node] } },
+    });
+
+    const baseStore = createStore(WeightGraph, backend);
+    const { store: fastStore } = withBloodCsr(baseStore);
+
+    try {
+      const a = await baseStore.nodes.Node.create({ name: "A" }, { id: "a" });
+      const b = await baseStore.nodes.Node.create({ name: "B" }, { id: "b" });
+      const c = await baseStore.nodes.Node.create({ name: "C" }, { id: "c" });
+
+      // e_b has negative declaredCost; e_a has missing declaredCost -> code-point order picks e_a first!
+      await baseStore.edges.link.create(
+        a,
+        b,
+        { dynamicWeight: 2.5 },
+        {
+          id: "e_a",
+        },
+      );
+      await baseStore.edges.link.create(
+        b,
+        c,
+        { declaredCost: -3, dynamicWeight: 1.5 },
+        { id: "e_b" },
+      );
+
+      // Missing declaredCost without defaultWeight -> fails on e_a (first in code-point order)
+      let sqlErr: unknown;
+      let csrErr: unknown;
+      try {
+        await baseStore.algorithms.weightedShortestPath("a", "c", {
+          edges: ["link"],
+          weightProperty: "declaredCost",
+        });
+      } catch (error) {
+        sqlErr = error;
+      }
+      try {
+        await fastStore.algorithms.weightedShortestPath("a", "c", {
+          edges: ["link"],
+          weightProperty: "declaredCost",
+        });
+      } catch (error) {
+        csrErr = error;
+      }
+      expect(sqlErr).toBeInstanceOf(InvalidEdgeWeightError);
+      expect(csrErr).toBeInstanceOf(InvalidEdgeWeightError);
+      expect((csrErr as InvalidEdgeWeightError).details).toMatchObject({
+        edgeId: "e_a",
+        edgeKind: "link",
+        property: "declaredCost",
+        reason: "missing",
+      });
+
+      // With defaultWeight: 5 -> e_a gets 5, e_b fails on negative!
+      let csrNegErr: unknown;
+      try {
+        await fastStore.algorithms.weightedShortestPath("a", "c", {
+          edges: ["link"],
+          weightProperty: "declaredCost",
+          defaultWeight: 5,
+        });
+      } catch (error) {
+        csrNegErr = error;
+      }
+      expect(csrNegErr).toBeInstanceOf(InvalidEdgeWeightError);
+      expect((csrNegErr as InvalidEdgeWeightError).details).toMatchObject({
+        edgeId: "e_b",
+        edgeKind: "link",
+        property: "declaredCost",
+        reason: "negative",
+      });
+
+      // Undeclared dynamic weightProperty ("dynamicWeight") falls back lazily to SQL and succeeds!
+      const dynamicSql = await baseStore.algorithms.weightedShortestPath(
+        "a",
+        "c",
+        {
+          edges: ["link"],
+          weightProperty: "dynamicWeight",
+        },
+      );
+      const dynamicCsr = await fastStore.algorithms.weightedShortestPath(
+        "a",
+        "c",
+        {
+          edges: ["link"],
+          weightProperty: "dynamicWeight",
+        },
+      );
+      expect(dynamicCsr).toEqual(dynamicSql);
+      expect(dynamicCsr?.totalWeight).toBe(4);
+    } finally {
+      await backend.close();
+    }
+  });
+});

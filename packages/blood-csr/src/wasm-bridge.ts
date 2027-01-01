@@ -1,4 +1,4 @@
-// Portable WebAssembly bridge + latch circuit breaker for Blood Semantic CSR.
+// Portable WebAssembly bridge + latch circuit breaker for Blood Semantic CSR v2.
 
 export const STATUS_OK = 0;
 export const STATUS_INVALID_HANDLE = 1;
@@ -9,9 +9,28 @@ export const STATUS_OSCILLATING = 5;
 export const STATUS_SEARCH_LIMIT = 6;
 export const STATUS_INVALID_SNAPSHOT = 7;
 export const STATUS_NOT_FOUND = 8;
+export const STATUS_INVALID_EDGE_WEIGHT = 9;
+
+export const WEIGHT_OK = 0;
+export const WEIGHT_MISSING = 1;
+export const WEIGHT_NON_NUMERIC = 2;
+export const WEIGHT_NEGATIVE = 3;
+export const WEIGHT_OUT_OF_RANGE = 4;
+
+export const METRIC_COSINE = 0;
+export const METRIC_L2 = 1;
+export const METRIC_INNER_PRODUCT = 2;
+
+export const FUSION_RRF = 0;
+export const FUSION_WEIGHTED_SUM = 1;
+
+export const INVALID_U32 = 0xff_ff_ff_ff;
 
 const DEFAULT_SCRATCH_BYTES = 64 * 1024;
 const ALIGN_16 = 16;
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
 
 export class WasmTrappedError extends Error {
   readonly operation: string;
@@ -43,6 +62,50 @@ type BloodCsrExports = Readonly<{
   csr_node_count: (handle: bigint) => number;
   csr_edge_count: (handle: bigint) => number;
   csr_revision: (handle: bigint) => bigint;
+  csr_graph_info: (
+    handle: bigint,
+    outPtr: number,
+    outCap: number,
+    outLengthPtr: number,
+  ) => number;
+  csr_lookup_node: (
+    handle: bigint,
+    kind: number,
+    idPtr: number,
+    idLength: number,
+    outIndexPtr: number,
+  ) => number;
+  csr_lookup_edge: (
+    handle: bigint,
+    kind: number,
+    idPtr: number,
+    idLength: number,
+    outSlotPtr: number,
+  ) => number;
+  csr_lookup_nodes_by_id: (
+    handle: bigint,
+    idPtr: number,
+    idLength: number,
+    outPtr: number,
+    outCap: number,
+    outLengthPtr: number,
+  ) => number;
+  csr_decode_nodes: (
+    handle: bigint,
+    indicesPtr: number,
+    indicesLength: number,
+    outPtr: number,
+    outCap: number,
+    outLengthPtr: number,
+  ) => number;
+  csr_decode_edges: (
+    handle: bigint,
+    slotsPtr: number,
+    slotsLength: number,
+    outPtr: number,
+    outCap: number,
+    outLengthPtr: number,
+  ) => number;
   csr_apply_delta: (
     handle: bigint,
     deltaPtr: number,
@@ -88,6 +151,16 @@ type BloodCsrExports = Readonly<{
     fwdMask: bigint,
     invMask: bigint,
     resolveIdentity: number,
+    outPtr: number,
+    outCap: number,
+    outLengthPtr: number,
+  ) => number;
+  csr_audit_weight_column: (
+    handle: bigint,
+    colIndex: number,
+    edgeKindMask: bigint,
+    hasDefault: number,
+    defaultWeight: number,
     outPtr: number,
     outCap: number,
     outLengthPtr: number,
@@ -190,6 +263,35 @@ type BloodCsrExports = Readonly<{
     resolveIdentity: number,
     outCountPtr: number,
   ) => number;
+  csr_vector_search: (
+    handle: bigint,
+    colIndex: number,
+    queryPtr: number,
+    queryLength: number,
+    metric: number,
+    nodeKindMask: bigint,
+    resolveIdentity: number,
+    k: number,
+    hasMinScore: number,
+    minScore: number,
+    outPtr: number,
+    outCap: number,
+    outLengthPtr: number,
+  ) => number;
+  csr_hybrid_graph_rag: (
+    handle: bigint,
+    configPtr: number,
+    configLength: number,
+    queryPtr: number,
+    queryLength: number,
+    seedsPtr: number,
+    seedsLength: number,
+    seedWeightsPtr: number,
+    seedWeightsLength: number,
+    outPtr: number,
+    outCap: number,
+    outLengthPtr: number,
+  ) => number;
 }>;
 
 export type WasmSource = Readonly<{
@@ -197,6 +299,28 @@ export type WasmSource = Readonly<{
   wasmModule?: WebAssembly.Module | undefined;
   /** Raw WASM bytes (works in Node.js, browsers, and tests). */
   wasmBytes?: Uint8Array | ArrayBuffer | undefined;
+}>;
+
+export type DecodedEntityRef = Readonly<{ id: string; kind: string }>;
+
+type RawVectorColumnInfo = Readonly<{
+  field: string;
+  dims: number;
+  stride: number;
+  defaultMetric: number;
+}>;
+
+export type RawGraphInfo = Readonly<{
+  revision: bigint;
+  nodeCount: number;
+  totalEdgeSlots: number;
+  strArenaBytes: number;
+  vectorBytes: number;
+  graphId: string;
+  nodeKindNames: readonly string[];
+  edgeKindNames: readonly string[];
+  weightColumnNames: readonly string[];
+  vectorColumns: readonly RawVectorColumnInfo[];
 }>;
 
 export type RawReachableEntry = Readonly<{ node: number; depth: number }>;
@@ -225,6 +349,39 @@ export type RawFindCyclesResult = Readonly<{
   cycles: readonly RawCycleRecord[];
 }>;
 export type RawLabelEntry = Readonly<{ node: number; label: number }>;
+
+export type RawAuditWeightResult =
+  | Readonly<{ ok: true; weights: Float64Array }>
+  | Readonly<{ ok: false; edgeSlot: number; reason: number }>;
+
+export type RawVectorSearchEntry = Readonly<{ node: number; score: number }>;
+
+type RawRagResultEntry = Readonly<{
+  node: number;
+  score: number;
+  hasVectorScore: boolean;
+  vectorScore: number;
+  seedWeight: number;
+}>;
+
+type RawRagSubgraphEdge = Readonly<{
+  edgeSlot: number;
+  fromNode: number;
+  toNode: number;
+}>;
+
+type RawRagWitnessPath = Readonly<{
+  seed: number;
+  target: number;
+  nodes: readonly number[];
+}>;
+
+export type RawHybridGraphRagResult = Readonly<{
+  results: readonly RawRagResultEntry[];
+  subgraphNodes: readonly number[];
+  subgraphEdges: readonly RawRagSubgraphEdge[];
+  paths: readonly RawRagWitnessPath[];
+}>;
 
 let cachedDefaultModule: Promise<WebAssembly.Module> | undefined;
 
@@ -365,6 +522,18 @@ export class BloodCsrWasmEngine {
     return { ptr, len: values.length, bytes };
   }
 
+  #copyF32In(
+    values: Float32Array,
+  ): Readonly<{ ptr: number; len: number; bytes: number }> {
+    if (values.length === 0) return { ptr: 0, len: 0, bytes: 0 };
+    const bytes = values.length * 4;
+    const ptr = this.#alloc(bytes, ALIGN_16);
+    new Float32Array(this.#exports.memory.buffer, ptr, values.length).set(
+      values,
+    );
+    return { ptr, len: values.length, bytes };
+  }
+
   #copyF64In(
     values: Float64Array,
   ): Readonly<{ ptr: number; len: number; bytes: number }> {
@@ -377,10 +546,11 @@ export class BloodCsrWasmEngine {
     return { ptr, len: values.length, bytes };
   }
 
-  #callIntoScratch(
+  #callIntoScratchWithStatus(
     operation: string,
+    allowedExtraStatus: number | undefined,
     invoke: (outPtr: number, outCap: number, outLengthPtr: number) => number,
-  ): Uint8Array {
+  ): Readonly<{ status: number; bytes: Uint8Array }> {
     return this.#runGuarded(operation, () => {
       let status = invoke(this.#scratchPtr, this.#scratchCap, this.#outLenPtr);
       if (status === STATUS_BUFFER_TOO_SMALL) {
@@ -391,19 +561,29 @@ export class BloodCsrWasmEngine {
         this.#ensureScratch(required);
         status = invoke(this.#scratchPtr, this.#scratchCap, this.#outLenPtr);
       }
-      if (status !== STATUS_OK) {
+      if (status !== STATUS_OK && status !== allowedExtraStatus) {
         throw new BloodCsrStatusError(operation, status);
       }
       const written = new DataView(this.#exports.memory.buffer).getUint32(
         this.#outLenPtr,
         true,
       );
-      return new Uint8Array(
-        this.#exports.memory.buffer,
-        this.#scratchPtr,
-        written,
-      ).slice();
+      return {
+        status,
+        bytes: new Uint8Array(
+          this.#exports.memory.buffer,
+          this.#scratchPtr,
+          written,
+        ).slice(),
+      };
     });
+  }
+
+  #callIntoScratch(
+    operation: string,
+    invoke: (outPtr: number, outCap: number, outLengthPtr: number) => number,
+  ): Uint8Array {
+    return this.#callIntoScratchWithStatus(operation, undefined, invoke).bytes;
   }
 
   create(payload: Uint8Array): bigint {
@@ -446,6 +626,209 @@ export class BloodCsrWasmEngine {
     return this.#runGuarded("csr_revision", () =>
       this.#exports.csr_revision(handle),
     );
+  }
+
+  graphInfo(handle: bigint): RawGraphInfo {
+    const out = this.#callIntoScratch("csr_graph_info", (ptr, cap, lengthPtr) =>
+      this.#exports.csr_graph_info(handle, ptr, cap, lengthPtr),
+    );
+    const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    let offset = 0;
+    const revision = view.getBigUint64(offset, true);
+    offset += 8;
+    const nodeCount = view.getUint32(offset, true);
+    offset += 4;
+    const totalEdgeSlots = view.getUint32(offset, true);
+    offset += 4;
+    const stringArenaBytes = view.getUint32(offset, true);
+    offset += 4;
+    const vectorBytes = view.getUint32(offset, true);
+    offset += 4;
+
+    const graphIdLength = view.getUint32(offset, true);
+    offset += 4;
+    const graphId = utf8Decoder.decode(
+      out.subarray(offset, offset + graphIdLength),
+    );
+    offset += graphIdLength;
+
+    const readStringList = (): string[] => {
+      const count = view.getUint32(offset, true);
+      offset += 4;
+      const items: string[] = [];
+      for (let index = 0; index < count; index++) {
+        const length = view.getUint16(offset, true);
+        offset += 2;
+        items.push(utf8Decoder.decode(out.subarray(offset, offset + length)));
+        offset += length;
+      }
+      return items;
+    };
+
+    const nodeKindNames = readStringList();
+    const edgeKindNames = readStringList();
+    const weightColumnNames = readStringList();
+
+    const vcCount = view.getUint32(offset, true);
+    offset += 4;
+    const vectorColumns: RawVectorColumnInfo[] = [];
+    for (let index = 0; index < vcCount; index++) {
+      const dims = view.getUint32(offset, true);
+      const stride = view.getUint32(offset + 4, true);
+      const defaultMetric = view.getUint32(offset + 8, true);
+      const fieldLength = view.getUint16(offset + 12, true);
+      offset += 14;
+      const field = utf8Decoder.decode(
+        out.subarray(offset, offset + fieldLength),
+      );
+      offset += fieldLength;
+      vectorColumns.push({ field, dims, stride, defaultMetric });
+    }
+
+    return {
+      revision,
+      nodeCount,
+      totalEdgeSlots,
+      strArenaBytes: stringArenaBytes,
+      vectorBytes,
+      graphId,
+      nodeKindNames,
+      edgeKindNames,
+      weightColumnNames,
+      vectorColumns,
+    };
+  }
+
+  lookupNode(handle: bigint, kindBit: number, id: string): number | undefined {
+    const idBytes = utf8Encoder.encode(id);
+    return this.#runGuarded("csr_lookup_node", () => {
+      const buf = this.#copyU8In(idBytes);
+      try {
+        const status = this.#exports.csr_lookup_node(
+          handle,
+          kindBit,
+          buf.ptr,
+          buf.len,
+          this.#outLenPtr,
+        );
+        if (status !== STATUS_OK) {
+          throw new BloodCsrStatusError("csr_lookup_node", status);
+        }
+        const index = new DataView(this.#exports.memory.buffer).getUint32(
+          this.#outLenPtr,
+          true,
+        );
+        return index === INVALID_U32 ? undefined : index;
+      } finally {
+        this.#free(buf.ptr, buf.len);
+      }
+    });
+  }
+
+  lookupEdge(handle: bigint, kindBit: number, id: string): number | undefined {
+    const idBytes = utf8Encoder.encode(id);
+    return this.#runGuarded("csr_lookup_edge", () => {
+      const buf = this.#copyU8In(idBytes);
+      try {
+        const status = this.#exports.csr_lookup_edge(
+          handle,
+          kindBit,
+          buf.ptr,
+          buf.len,
+          this.#outLenPtr,
+        );
+        if (status !== STATUS_OK) {
+          throw new BloodCsrStatusError("csr_lookup_edge", status);
+        }
+        const slot = new DataView(this.#exports.memory.buffer).getUint32(
+          this.#outLenPtr,
+          true,
+        );
+        return slot === INVALID_U32 ? undefined : slot;
+      } finally {
+        this.#free(buf.ptr, buf.len);
+      }
+    });
+  }
+
+  lookupNodesById(handle: bigint, id: string): Uint32Array {
+    const idBytes = utf8Encoder.encode(id);
+    const buf = this.#copyU8In(idBytes);
+    try {
+      const out = this.#callIntoScratch(
+        "csr_lookup_nodes_by_id",
+        (ptr, cap, lengthPtr) =>
+          this.#exports.csr_lookup_nodes_by_id(
+            handle,
+            buf.ptr,
+            buf.len,
+            ptr,
+            cap,
+            lengthPtr,
+          ),
+      );
+      const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+      const count = view.getUint32(0, true);
+      const indices = new Uint32Array(count);
+      for (let index = 0; index < count; index++) {
+        indices[index] = view.getUint32(4 + index * 4, true);
+      }
+      return indices;
+    } finally {
+      if (!this.#latched) this.#free(buf.ptr, buf.len);
+    }
+  }
+
+  decodeNodes(
+    handle: bigint,
+    indices: Uint32Array,
+    nodeKindNames: readonly string[],
+  ): readonly DecodedEntityRef[] {
+    if (indices.length === 0) return [];
+    const buf = this.#copyU32In(indices);
+    try {
+      const out = this.#callIntoScratch(
+        "csr_decode_nodes",
+        (ptr, cap, lengthPtr) =>
+          this.#exports.csr_decode_nodes(
+            handle,
+            buf.ptr,
+            buf.len,
+            ptr,
+            cap,
+            lengthPtr,
+          ),
+      );
+      return parseDecodedEntities(out, nodeKindNames);
+    } finally {
+      if (!this.#latched) this.#free(buf.ptr, buf.bytes);
+    }
+  }
+
+  decodeEdges(
+    handle: bigint,
+    slots: Uint32Array,
+    edgeKindNames: readonly string[],
+  ): readonly DecodedEntityRef[] {
+    if (slots.length === 0) return [];
+    const buf = this.#copyU32In(slots);
+    try {
+      const out = this.#callIntoScratch(
+        "csr_decode_edges",
+        (ptr, cap, lengthPtr) =>
+          this.#exports.csr_decode_edges(
+            handle,
+            buf.ptr,
+            buf.len,
+            ptr,
+            cap,
+            lengthPtr,
+          ),
+      );
+      return parseDecodedEntities(out, edgeKindNames);
+    } finally {
+      if (!this.#latched) this.#free(buf.ptr, buf.bytes);
+    }
   }
 
   applyDelta(handle: bigint, deltaBytes: Uint8Array): void {
@@ -493,6 +876,43 @@ export class BloodCsrWasmEngine {
         this.#free(buf.ptr, buf.len);
       }
     });
+  }
+
+  auditWeightColumn(
+    handle: bigint,
+    colIndex: number,
+    edgeKindMask: bigint,
+    defaultWeight: number | undefined,
+  ): RawAuditWeightResult {
+    const { status, bytes } = this.#callIntoScratchWithStatus(
+      "csr_audit_weight_column",
+      STATUS_INVALID_EDGE_WEIGHT,
+      (ptr, cap, lengthPtr) =>
+        this.#exports.csr_audit_weight_column(
+          handle,
+          colIndex,
+          edgeKindMask,
+          defaultWeight === undefined ? 0 : 1,
+          defaultWeight ?? 0,
+          ptr,
+          cap,
+          lengthPtr,
+        ),
+    );
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (status === STATUS_INVALID_EDGE_WEIGHT) {
+      return {
+        ok: false,
+        edgeSlot: view.getUint32(0, true),
+        reason: view.getUint8(4),
+      };
+    }
+    const count = bytes.byteLength / 8;
+    const weights = new Float64Array(count);
+    for (let index = 0; index < count; index++) {
+      weights[index] = view.getFloat64(index * 8, true);
+    }
+    return { ok: true, weights };
   }
 
   degree(
@@ -898,8 +1318,8 @@ export class BloodCsrWasmEngine {
       const bufA = this.#copyU32In(a);
       const bufB = this.#copyU32In(b);
       const capElements = Math.min(a.length, b.length);
-      const capBytes = Math.max(4, capElements * 4);
-      const outPtr = this.#alloc(capBytes, ALIGN_16);
+      const outBytes = Math.max(4, capElements * 4);
+      const outPtr = this.#alloc(outBytes, ALIGN_16);
       try {
         const status = this.#exports.csr_intersect_sorted_u32(
           bufA.ptr,
@@ -913,19 +1333,19 @@ export class BloodCsrWasmEngine {
         if (status !== STATUS_OK) {
           throw new BloodCsrStatusError("csr_intersect_sorted_u32", status);
         }
-        const count = new DataView(this.#exports.memory.buffer).getUint32(
+        const written = new DataView(this.#exports.memory.buffer).getUint32(
           this.#outLenPtr,
           true,
         );
         return new Uint32Array(
           this.#exports.memory.buffer,
           outPtr,
-          count,
+          written,
         ).slice();
       } finally {
         this.#free(bufA.ptr, bufA.bytes);
         this.#free(bufB.ptr, bufB.bytes);
-        this.#free(outPtr, capBytes);
+        this.#free(outPtr, outBytes);
       }
     });
   }
@@ -947,11 +1367,221 @@ export class BloodCsrWasmEngine {
       if (status !== STATUS_OK) {
         throw new BloodCsrStatusError("csr_triangle_count", status);
       }
-      const count = new DataView(this.#exports.memory.buffer).getBigUint64(
+      const value = new DataView(this.#exports.memory.buffer).getBigUint64(
         this.#outLenPtr,
         true,
       );
-      return Number(count);
+      return Number(value);
     });
   }
+
+  vectorSearch(
+    handle: bigint,
+    params: Readonly<{
+      colIdx: number;
+      query: Float32Array;
+      metric: number;
+      nodeKindMask: bigint;
+      resolveIdentity: boolean;
+      k: number;
+      minScore?: number | undefined;
+    }>,
+  ): readonly RawVectorSearchEntry[] {
+    const queryBuf = this.#copyF32In(params.query);
+    try {
+      const out = this.#callIntoScratch(
+        "csr_vector_search",
+        (ptr, cap, lengthPtr) =>
+          this.#exports.csr_vector_search(
+            handle,
+            params.colIdx,
+            queryBuf.ptr,
+            queryBuf.len,
+            params.metric,
+            params.nodeKindMask,
+            params.resolveIdentity ? 1 : 0,
+            params.k,
+            params.minScore === undefined ? 0 : 1,
+            params.minScore ?? 0,
+            ptr,
+            cap,
+            lengthPtr,
+          ),
+      );
+      const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+      const count = view.getUint32(0, true);
+      const results: RawVectorSearchEntry[] = [];
+      for (let index = 0; index < count; index++) {
+        const base = 4 + index * 12;
+        results.push({
+          node: view.getUint32(base, true),
+          score: view.getFloat64(base + 4, true),
+        });
+      }
+      return results;
+    } finally {
+      if (!this.#latched) this.#free(queryBuf.ptr, queryBuf.bytes);
+    }
+  }
+
+  hybridGraphRag(
+    handle: bigint,
+    params: Readonly<{
+      vectorColIdx: number;
+      metric: number;
+      vectorSeedK: number;
+      minScore?: number | undefined;
+      seedNodeKindMask: bigint;
+      fusionMode: number;
+      rrfK: number;
+      vectorWeight: number;
+      seedWeight: number;
+      nodeKindMask: bigint;
+      fwdMask: bigint;
+      invMask: bigint;
+      isBoth: boolean;
+      resolveIdentity: boolean;
+      damping: number;
+      tolerance: number;
+      maxIters: number;
+      topK: number;
+      maxBridgeHops: number;
+      query: Float32Array;
+      explicitSeeds: Uint32Array;
+      explicitSeedWeights: Float64Array;
+    }>,
+  ): RawHybridGraphRagResult {
+    const config = new Uint8Array(124);
+    const cv = new DataView(config.buffer);
+    cv.setUint32(0, params.vectorColIdx >>> 0, true);
+    cv.setUint32(4, params.metric >>> 0, true);
+    cv.setUint32(8, params.vectorSeedK >>> 0, true);
+    cv.setUint32(12, params.minScore === undefined ? 0 : 1, true);
+    cv.setFloat64(16, params.minScore ?? 0, true);
+    cv.setBigUint64(24, params.seedNodeKindMask, true);
+    cv.setUint32(32, params.fusionMode >>> 0, true);
+    cv.setUint32(36, 0, true);
+    cv.setFloat64(40, params.rrfK, true);
+    cv.setFloat64(48, params.vectorWeight, true);
+    cv.setFloat64(56, params.seedWeight, true);
+    cv.setBigUint64(64, params.nodeKindMask, true);
+    cv.setBigUint64(72, params.fwdMask, true);
+    cv.setBigUint64(80, params.invMask, true);
+    cv.setUint32(88, params.isBoth ? 1 : 0, true);
+    cv.setUint32(92, params.resolveIdentity ? 1 : 0, true);
+    cv.setFloat64(96, params.damping, true);
+    cv.setFloat64(104, params.tolerance, true);
+    cv.setUint32(112, params.maxIters >>> 0, true);
+    cv.setUint32(116, params.topK >>> 0, true);
+    cv.setUint32(120, params.maxBridgeHops >>> 0, true);
+
+    const cfgBuf = this.#copyU8In(config);
+    const queryBuf = this.#copyF32In(params.query);
+    const seedsBuf = this.#copyU32In(params.explicitSeeds);
+    const seedWeightsBuf = this.#copyF64In(params.explicitSeedWeights);
+    try {
+      const out = this.#callIntoScratch(
+        "csr_hybrid_graph_rag",
+        (ptr, cap, lengthPtr) =>
+          this.#exports.csr_hybrid_graph_rag(
+            handle,
+            cfgBuf.ptr,
+            cfgBuf.len,
+            queryBuf.ptr,
+            queryBuf.len,
+            seedsBuf.ptr,
+            seedsBuf.len,
+            seedWeightsBuf.ptr,
+            seedWeightsBuf.len,
+            ptr,
+            cap,
+            lengthPtr,
+          ),
+      );
+      const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+      let offset = 0;
+
+      const resultCount = view.getUint32(offset, true);
+      offset += 4;
+      const results: RawRagResultEntry[] = [];
+      for (let index = 0; index < resultCount; index++) {
+        const node = view.getUint32(offset, true);
+        const score = view.getFloat64(offset + 4, true);
+        const hasVectorScore = view.getUint8(offset + 12) !== 0;
+        const vectorScore = view.getFloat64(offset + 13, true);
+        const seedWeight = view.getFloat64(offset + 21, true);
+        offset += 29;
+        results.push({
+          node,
+          score,
+          hasVectorScore,
+          vectorScore,
+          seedWeight,
+        });
+      }
+
+      const subNodeCount = view.getUint32(offset, true);
+      offset += 4;
+      const subgraphNodes: number[] = [];
+      for (let index = 0; index < subNodeCount; index++) {
+        subgraphNodes.push(view.getUint32(offset, true));
+        offset += 4;
+      }
+
+      const subEdgeCount = view.getUint32(offset, true);
+      offset += 4;
+      const subgraphEdges: RawRagSubgraphEdge[] = [];
+      for (let index = 0; index < subEdgeCount; index++) {
+        const edgeSlot = view.getUint32(offset, true);
+        const fromNode = view.getUint32(offset + 4, true);
+        const toNode = view.getUint32(offset + 8, true);
+        offset += 12;
+        subgraphEdges.push({ edgeSlot, fromNode, toNode });
+      }
+
+      const pathCount = view.getUint32(offset, true);
+      offset += 4;
+      const paths: RawRagWitnessPath[] = [];
+      for (let index = 0; index < pathCount; index++) {
+        const seed = view.getUint32(offset, true);
+        const target = view.getUint32(offset + 4, true);
+        const length = view.getUint32(offset + 8, true);
+        offset += 12;
+        const nodes: number[] = [];
+        for (let nodeIndex = 0; nodeIndex < length; nodeIndex++) {
+          nodes.push(view.getUint32(offset, true));
+          offset += 4;
+        }
+        paths.push({ seed, target, nodes });
+      }
+
+      return { results, subgraphNodes, subgraphEdges, paths };
+    } finally {
+      if (!this.#latched) {
+        this.#free(cfgBuf.ptr, cfgBuf.len);
+        this.#free(queryBuf.ptr, queryBuf.bytes);
+        this.#free(seedsBuf.ptr, seedsBuf.bytes);
+        this.#free(seedWeightsBuf.ptr, seedWeightsBuf.bytes);
+      }
+    }
+  }
+}
+
+function parseDecodedEntities(
+  out: Uint8Array,
+  kindNames: readonly string[],
+): readonly DecodedEntityRef[] {
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  const count = view.getUint32(0, true);
+  let offset = 4;
+  const results: DecodedEntityRef[] = [];
+  for (let index = 0; index < count; index++) {
+    const kindBit = view.getUint16(offset, true);
+    const idLength = view.getUint16(offset + 2, true);
+    offset += 4;
+    const id = utf8Decoder.decode(out.subarray(offset, offset + idLength));
+    offset += idLength;
+    results.push({ id, kind: kindNames[kindBit] ?? "" });
+  }
+  return results;
 }
