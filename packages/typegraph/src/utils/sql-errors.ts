@@ -787,6 +787,22 @@ export function isSqliteNotAuthorizedError(error: unknown): boolean {
 }
 
 /**
+ * Whether SQLite refused a statement because the connection or the database
+ * file is read-only.
+ */
+export function isSqliteReadOnlyError(error: unknown): boolean {
+  return [...errorChain(error)].some((link) => {
+    const code = sqliteErrorCode(link);
+    return (
+      (typeof code === "string" && code.startsWith("SQLITE_READONLY")) ||
+      messageProperty(link)
+        ?.toLowerCase()
+        .includes("attempt to write a readonly database") === true
+    );
+  });
+}
+
+/**
  * Whether this connection can never write planner statistics: its authorizer
  * keeps `sqlite_stat1` to itself (Cloudflare D1, Durable Objects), the
  * database is open read-only, or the server parses no `ANALYZE` at all, which
@@ -794,17 +810,11 @@ export function isSqliteNotAuthorizedError(error: unknown): boolean {
  * another connection is not such a refusal, since a later attempt can succeed.
  */
 export function isSqliteStatisticsRefusal(error: unknown): boolean {
-  if (isSqliteNotAuthorizedError(error)) return true;
+  if (isSqliteNotAuthorizedError(error) || isSqliteReadOnlyError(error))
+    return true;
   for (const link of errorChain(error)) {
-    const code = sqliteErrorCode(link);
-    if (typeof code === "string" && code.startsWith("SQLITE_READONLY"))
-      return true;
     const message = messageProperty(link)?.toLowerCase();
-    if (
-      message?.includes("unsupported statement") === true ||
-      message?.includes("attempt to write a readonly database") === true
-    )
-      return true;
+    if (message?.includes("unsupported statement") === true) return true;
   }
   return false;
 }
