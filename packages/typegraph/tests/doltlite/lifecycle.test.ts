@@ -6,7 +6,12 @@ import { DatabaseSync } from "@dolthub/doltlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { createStoreWithSchema, defineGraph, defineNode } from "../../src";
+import {
+  createStoreWithSchema,
+  defineEdge,
+  defineGraph,
+  defineNode,
+} from "../../src";
 import {
   commitDoltlite,
   createDoltliteBackend,
@@ -25,10 +30,11 @@ import { isSqliteWriterSlotBusy } from "../../src/utils/sql-errors";
 const Item = defineNode("Item", {
   schema: z.object({ name: z.string(), count: z.number() }),
 });
+const precedes = defineEdge("precedes");
 const graph = defineGraph({
   id: "doltlite_lifecycle",
   nodes: { Item: { type: Item } },
-  edges: {},
+  edges: { precedes: { type: precedes, from: [Item], to: [Item] } },
 });
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -39,6 +45,18 @@ async function databasePath(): Promise<string> {
   const directory = await mkdtemp(path.join(tmpdir(), "doltlite-lifecycle-"));
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
   return path.join(directory, "graph.db");
+}
+
+/** Every TypeGraph table with its columns, whatever order they were added in. */
+function tableColumns(connection: DatabaseSync): readonly unknown[] {
+  return connection
+    .prepare(
+      `SELECT tables.name AS "table", columns.name AS "column", columns.type AS "type"
+       FROM sqlite_master AS tables, pragma_table_info(tables.name) AS columns
+       WHERE tables.type = 'table' AND tables.name LIKE 'typegraph_%'
+       ORDER BY 1, 2`,
+    )
+    .all();
 }
 
 describe("DoltLite lifecycle", () => {
@@ -129,7 +147,7 @@ describe("DoltLite lifecycle", () => {
       statements: ['DROP TABLE "typegraph_base_schema_versions"'],
     },
   ])(
-    "upgrades $from on open, keeping rows and history",
+    "upgrades $from on a writable open, keeping nodes, edges and history",
     async ({ statements, version = 9 }) => {
       const filename = await databasePath();
       const store = await createDoltliteStore(graph, {
@@ -140,9 +158,12 @@ describe("DoltLite lifecycle", () => {
       const instant = await store.recordedNow();
       if (instant === undefined) throw new Error("Expected history");
       await store.nodes.Item.update(item.id, { name: "After" });
+      const next = await store.nodes.Item.create({ name: "Next", count: 0 });
+      const edge = await store.edges.precedes.create(item, next);
       await store.close();
 
       const old = new DatabaseSync(filename);
+      const currentColumns = tableColumns(old);
       old.exec(
         [
           `UPDATE "typegraph_base_schema_versions" SET version = ${version}`,
@@ -150,6 +171,7 @@ describe("DoltLite lifecycle", () => {
           ...statements,
         ].join(";"),
       );
+      expect(tableColumns(old)).not.toEqual(currentColumns);
       old.close();
       await expect(
         createDoltliteStore(graph, { path: filename, openMode: "read-only" }),
@@ -159,14 +181,27 @@ describe("DoltLite lifecycle", () => {
         path: filename,
         store: { history: true },
       });
-      await upgraded.nodes.Item.create({ name: "New", count: 1 });
+      const added = await upgraded.nodes.Item.create({ name: "New", count: 1 });
+      await expect(
+        upgraded.edges.precedes.getById(edge.id),
+      ).resolves.toMatchObject({ fromId: item.id, toId: next.id });
       await expect(upgraded.nodes.Item.getById(item.id)).resolves.toMatchObject(
         { name: "After" },
       );
       await expect(
         upgraded.asOfRecorded(instant).nodes.Item.getById(item.id),
       ).resolves.toMatchObject({ name: "Before" });
+      const hash = commitDoltlite(upgraded, "after the upgrade");
       await upgraded.close();
+
+      const reader = await createDoltliteStore(graph, {
+        path: filename,
+        openMode: "read-only",
+      });
+      await expect(reader.nodes.Item.getById(added.id)).resolves.toMatchObject({
+        name: "New",
+      });
+      await reader.close();
 
       const current = new DatabaseSync(filename);
       expect(
@@ -174,6 +209,10 @@ describe("DoltLite lifecycle", () => {
           .prepare('SELECT version FROM "typegraph_base_schema_versions"')
           .get(),
       ).toEqual({ version: CURRENT_BASE_SCHEMA_VERSION });
+      expect(tableColumns(current)).toEqual(currentColumns);
+      expect(
+        current.prepare("SELECT commit_hash FROM dolt_log LIMIT 1").get(),
+      ).toEqual({ commit_hash: hash });
       current.close();
     },
   );
