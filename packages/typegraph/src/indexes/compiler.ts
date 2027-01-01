@@ -1,5 +1,6 @@
 import { ConfigurationError } from "../errors";
 import { type ValueType } from "../query/ast";
+import { type IndexedProperties } from "../query/compiler";
 import { getDialect } from "../query/dialect";
 import { type SqlDialect } from "../query/dialect/types";
 import { type JsonPointer, jsonPointer } from "../query/json-pointer";
@@ -229,7 +230,8 @@ export type IndexPropertyRead = Readonly<{
  * type it is extracted as.
  *
  * The one enumeration behind {@link findDateIndexExpression},
- * {@link indexedDatePointers} and {@link indexNeedsOwnKind}. It walks exactly
+ * {@link indexedProperties}, {@link indexExpressionRevisions} and
+ * {@link indexNeedsOwnKind}. It walks exactly
  * the `(pointer, valueType)` pairs the DDL compilation above hands to
  * {@link compileIndexKeyValue} (through {@link pairIndexFieldValueTypes}, so it
  * refuses the same mismatched declarations) and
@@ -278,77 +280,86 @@ export function findDateIndexExpression(
 }
 
 /**
- * Whether `index` must be limited to the rows of its own kind: it reads a
- * property through an extraction that can fail on another kind's rows
- * (`fallibleIndexTypes`).
- *
- * The one decision both sides take: {@link compileIndexPredicate} writes the
- * kind into the index, and a scan that should use such an index writes its
- * kind in the statement ({@link declaredIndexNeedsOwnKind}).
+ * Whether `index` must be limited to the rows of its own kind: it reads a date,
+ * whose indexable extraction can fail on another kind's rows
+ * (`indexableDateCanFail`).
  */
 export function indexNeedsOwnKind(
   index: RelationalIndexDeclaration,
   dialect: SqlDialect,
 ): boolean {
-  const { fallibleIndexTypes } = getDialect(dialect);
-  return indexPropertyReads(index).some(
-    ({ valueType }) =>
-      valueType !== undefined && fallibleIndexTypes.has(valueType),
+  return (
+    getDialect(dialect).indexableDateCanFail &&
+    findDateIndexExpression(index) !== undefined
   );
 }
 
-const needsOwnKindByIndexes = {
-  sqlite: new WeakMap<readonly IndexDeclaration[], boolean>(),
-  postgres: new WeakMap<readonly IndexDeclaration[], boolean>(),
-} as const satisfies Record<SqlDialect, unknown>;
-
 /**
- * Whether any of a graph's declared indexes is limited to its own kind
- * ({@link indexNeedsOwnKind}). Derived once per `indexes` array, because every
- * query asks.
+ * The `indexExpressionRevisions` of the value types `index` reads, or
+ * `undefined` when none of their expressions ever changed.
  */
-export function declaredIndexNeedsOwnKind(
-  indexes: readonly IndexDeclaration[] | undefined,
+export function indexExpressionRevisions(
+  index: RelationalIndexDeclaration,
   dialect: SqlDialect,
-): boolean {
-  if (indexes === undefined) return false;
-  const known = needsOwnKindByIndexes[dialect].get(indexes);
-  if (known !== undefined) return known;
-  const needed = indexes.some(
-    (index) => index.entity !== "vector" && indexNeedsOwnKind(index, dialect),
-  );
-  needsOwnKindByIndexes[dialect].set(indexes, needed);
-  return needed;
+): Readonly<Partial<Record<ValueType, number>>> | undefined {
+  const { indexExpressionRevisions: revisions } = getDialect(dialect);
+  const read = indexPropertyReads(index).flatMap(({ valueType }) => {
+    const revision = valueType === undefined ? undefined : revisions[valueType];
+    return valueType === undefined || revision === undefined ?
+        []
+      : [[valueType, revision] as const];
+  });
+  return read.length === 0 ? undefined : Object.fromEntries(read);
 }
 
-const datePointersByIndexes = new WeakMap<
-  readonly IndexDeclaration[],
-  ReadonlySet<JsonPointer>
->();
+const INDEXABLE_TYPES = [
+  "number",
+  "boolean",
+  "date",
+] as const satisfies readonly (keyof IndexedProperties)[];
+
+const propertiesByIndexes = {
+  withDates: new WeakMap<readonly IndexDeclaration[], IndexedProperties>(),
+  withoutDates: new WeakMap<readonly IndexDeclaration[], IndexedProperties>(),
+} as const;
 
 /**
- * The date properties a graph's declared indexes read, or `undefined` when
- * they read none. Derived once per `indexes` array: every query asks, and the
- * statement cache recognises an unchanged answer by identity.
+ * The {@link IndexedProperties} of a graph's declared indexes, or `undefined`
+ * when they read none. `dates: false` leaves out dates, for a backend that
+ * cannot index them. Derived once per `indexes` array: every query asks, and
+ * the statement cache recognises an unchanged answer by identity.
  */
-export function indexedDatePointers(
+export function indexedProperties(
   indexes: readonly IndexDeclaration[] | undefined,
-): ReadonlySet<JsonPointer> | undefined {
+  options: Readonly<{ dates: boolean }>,
+): IndexedProperties | undefined {
   if (indexes === undefined) return undefined;
-  const known = datePointersByIndexes.get(indexes);
-  const pointers =
-    known ??
-    new Set(
-      indexes.flatMap((index) =>
-        index.entity === "vector" ?
-          []
-        : indexPropertyReads(index).flatMap(({ field, valueType }) =>
-            valueType === "date" ? [field] : [],
-          ),
-      ),
-    );
-  if (known === undefined) datePointersByIndexes.set(indexes, pointers);
-  return pointers.size === 0 ? undefined : pointers;
+  const cache =
+    options.dates ?
+      propertiesByIndexes.withDates
+    : propertiesByIndexes.withoutDates;
+  const known = cache.get(indexes);
+  const properties = known ?? collectIndexedProperties(indexes, options.dates);
+  if (known === undefined) cache.set(indexes, properties);
+  return Object.keys(properties).length === 0 ? undefined : properties;
+}
+
+function collectIndexedProperties(
+  indexes: readonly IndexDeclaration[],
+  dates: boolean,
+): IndexedProperties {
+  const reads = indexes.flatMap((index) =>
+    index.entity === "vector" ? [] : indexPropertyReads(index),
+  );
+  return Object.fromEntries(
+    INDEXABLE_TYPES.flatMap((type) => {
+      if (type === "date" && !dates) return [];
+      const pointers = reads.flatMap(({ field, valueType }) =>
+        valueType === type ? [field] : [],
+      );
+      return pointers.length === 0 ? [] : [[type, new Set(pointers)]];
+    }),
+  );
 }
 
 function whereOperandReads(
@@ -395,10 +406,10 @@ function compileIndexKeyValue(
 ): SqlFragment {
   switch (valueType) {
     case "number": {
-      return dialect.jsonExtractNumber(propsColumn, pointer);
+      return dialect.jsonExtractIndexableNumber(propsColumn, pointer);
     }
     case "boolean": {
-      return dialect.jsonExtractBoolean(propsColumn, pointer);
+      return dialect.jsonExtractIndexableBoolean(propsColumn, pointer);
     }
     case "date": {
       return dialect.jsonExtractIndexableDate(propsColumn, pointer);
@@ -449,9 +460,7 @@ function isIndexWhereLiteralList(
 /**
  * The complete predicate of an index: its declared `where`, and the kind it is
  * declared on when an expression it evaluates can fail on another kind's rows
- * ({@link indexNeedsOwnKind}). The kind comes first: the database evaluates the
- * conditions in order, and stops before the declared `where` reads a row of
- * another kind. `undefined` for an index over every row.
+ * ({@link indexNeedsOwnKind}). `undefined` for an index over every row.
  */
 export function compileIndexPredicate(
   ctx: IndexCompilationContext,
@@ -533,10 +542,10 @@ function compileIndexWhereOperand(
 
   switch (operand.valueType) {
     case "number": {
-      return adapter.jsonExtractNumber(ctx.propsColumn, pointer);
+      return adapter.jsonExtractIndexableNumber(ctx.propsColumn, pointer);
     }
     case "boolean": {
-      return adapter.jsonExtractBoolean(ctx.propsColumn, pointer);
+      return adapter.jsonExtractIndexableBoolean(ctx.propsColumn, pointer);
     }
     case "date": {
       return adapter.jsonExtractIndexableDate(ctx.propsColumn, pointer);

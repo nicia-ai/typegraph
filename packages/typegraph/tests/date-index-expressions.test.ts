@@ -28,12 +28,7 @@ import {
 import { parseSerializedSchema, serializeSchema } from "../src/schema";
 
 const Event = defineNode("Event", {
-  schema: z.object({
-    at: z.date(),
-    label: z.string(),
-    attendees: z.number(),
-    open: z.boolean(),
-  }),
+  schema: z.object({ at: z.date(), label: z.string() }),
 });
 
 const scheduled = defineEdge("scheduled", {
@@ -64,20 +59,10 @@ describe("dateIndexExpressions outside the store", () => {
     }).toThrow(UnsupportedBackendCapabilityError);
   });
 
-  it("every PostgreSQL DDL path limits an index over a date, number or boolean to its own kind, and no other", () => {
+  it("every PostgreSQL DDL path limits a date index to its own kind, and only a date index", () => {
     const labelIndex = defineNodeIndex(Event, {
       name: "event_label",
       fields: ["label"],
-    });
-    const attendeesIndex = defineNodeIndex(Event, {
-      name: "event_attendees",
-      fields: ["label"],
-      coveringFields: ["attendees"],
-    });
-    const openIndex = defineNodeIndex(Event, {
-      name: "event_open",
-      fields: ["label"],
-      where: (where) => where.open.eq(true),
     });
     const recent = defineNodeIndex(Event, {
       name: "event_recent",
@@ -102,14 +87,6 @@ describe("dateIndexExpressions outside the store", () => {
     );
     expect(generateIndexDDL(labelIndex, "postgres")).not.toContain("WHERE");
     expect(generateIndexDDL(atIndex, "sqlite")).not.toContain("WHERE");
-    expect(generateIndexDDL(attendeesIndex, "postgres")).toMatch(
-      / WHERE "kind" = 'Event';$/,
-    );
-    expect(generateIndexDDL(openIndex, "postgres")).toMatch(
-      / WHERE "kind" = 'Event' AND .*::boolean = TRUE;$/i,
-    );
-    expect(generateIndexDDL(attendeesIndex, "sqlite")).not.toContain("WHERE");
-    expect(generateIndexDDL(openIndex, "sqlite")).not.toContain("'Event'");
     expect(schemaDdl.find((text) => text.includes(`"event_at"`))).toMatch(
       /"kind" = 'Event'/,
     );
@@ -119,6 +96,33 @@ describe("dateIndexExpressions outside the store", () => {
     expect(
       schemaDdl.find((text) => text.includes(`"event_label"`)),
     ).not.toContain("WHERE");
+  });
+});
+
+describe("number and boolean index expressions", () => {
+  const Meter = defineNode("Meter", {
+    schema: z.object({ x: z.number(), on: z.boolean(), label: z.string() }),
+  });
+  const index = defineNodeIndex(Meter, {
+    name: "meter_x",
+    fields: ["label"],
+    coveringFields: ["x"],
+    where: (where) => where.on.eq(true),
+  });
+
+  it("every PostgreSQL DDL path guards the cast and keeps the index over every kind", () => {
+    const guardedNumber = `CASE WHEN jsonb_typeof("props" #> ARRAY['x']) = 'number' THEN ("props" #>> ARRAY['x'])::numeric END`;
+    const guardedBoolean = `CASE WHEN jsonb_typeof("props" #> ARRAY['on']) = 'boolean' THEN ("props" #>> ARRAY['on'])::boolean END`;
+    const schemaDdl = generatePostgresDDL(
+      createPostgresTables({}, { indexes: [index] }),
+    ).find((text) => text.includes(`"meter_x"`));
+
+    for (const ddl of [generateIndexDDL(index, "postgres"), schemaDdl]) {
+      expect(ddl).toContain(`(${guardedNumber})`);
+      expect(ddl).toMatch(/ WHERE CASE /);
+      expect(ddl).toContain(`WHERE ${guardedBoolean} = TRUE`);
+    }
+    expect(generateIndexDDL(index, "sqlite")).not.toContain("CASE");
   });
 });
 

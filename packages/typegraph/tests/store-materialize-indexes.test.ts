@@ -26,11 +26,15 @@ import { defineGraph } from "../src/core/define-graph";
 import { defineNode } from "../src/core/node";
 import { ConfigurationError } from "../src/errors";
 import { defineNodeIndex } from "../src/indexes";
+import { type IndexDeclaration } from "../src/indexes/types";
+import { sortedReplacer } from "../src/schema/canonical";
+import { serializeIndexDeclaration } from "../src/schema/serializer";
 import {
   computeIndexSignature,
   dropInvalidIndexLeftover,
 } from "../src/store/materialize-indexes";
 import { createStore, createStoreWithSchema } from "../src/store/store";
+import { sha256Hex } from "../src/utils/hash";
 import { requireDefined } from "../src/utils/presence";
 import { createTestBackend } from "./test-utils";
 
@@ -189,6 +193,24 @@ describe("Store.materializeIndexes — status table", () => {
   });
 });
 
+/** What every release up to 0.77 recorded for `index`. */
+function signatureBeforeRevisions(
+  dialect: "sqlite" | "postgres",
+  index: IndexDeclaration,
+): Promise<string> {
+  return sha256Hex(
+    JSON.stringify(
+      {
+        dialect,
+        targetTableName: "typegraph_nodes",
+        declaration: serializeIndexDeclaration(index),
+      },
+      sortedReplacer,
+    ),
+    16,
+  );
+}
+
 describe("Store.materializeIndexes — signature drift", () => {
   it("detects signature drift and reports failed without re-creating", async () => {
     const backend = createTestBackend();
@@ -219,6 +241,48 @@ describe("Store.materializeIndexes — signature drift", () => {
     expect(drifted?.status).toBe("failed");
     expect(drifted?.error?.message).toContain("different signature");
     expect(drifted?.error?.message).toContain("some_other_graph");
+  });
+
+  it("only a PostgreSQL index over a number or boolean changed its signature with the guarded expressions", async () => {
+    const Meter = defineNode("Meter", {
+      schema: z.object({
+        x: z.number(),
+        on: z.boolean(),
+        at: z.date(),
+        label: z.string(),
+      }),
+    });
+    const indexes = {
+      text: defineNodeIndex(Meter, { name: "i", fields: ["label"] }),
+      date: defineNodeIndex(Meter, { name: "i", fields: ["at"] }),
+      number: defineNodeIndex(Meter, { name: "i", fields: ["x"] }),
+      boolean: defineNodeIndex(Meter, {
+        name: "i",
+        fields: ["label"],
+        where: (where) => where.on.eq(true),
+      }),
+    };
+    const unchanged = (dialect: "sqlite" | "postgres") =>
+      Promise.all(
+        Object.entries(indexes).map(async ([label, index]) => [
+          label,
+          (await computeIndexSignature(dialect, "typegraph_nodes", index)) ===
+            (await signatureBeforeRevisions(dialect, index)),
+        ]),
+      );
+
+    expect(Object.fromEntries(await unchanged("postgres"))).toEqual({
+      text: true,
+      date: true,
+      number: false,
+      boolean: false,
+    });
+    expect(Object.fromEntries(await unchanged("sqlite"))).toEqual({
+      text: true,
+      date: true,
+      number: true,
+      boolean: true,
+    });
   });
 
   it("stopOnError halts on first failure", async () => {

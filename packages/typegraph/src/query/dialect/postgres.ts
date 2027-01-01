@@ -251,6 +251,20 @@ function fulltextRankComparisonKey(
   return sql`ROW(CASE WHEN ${isFloat} THEN CAST(${value} AS DOUBLE PRECISION) ELSE CAST(0 AS DOUBLE PRECISION) END, CASE WHEN ${isFloat} THEN CAST(0 AS NUMERIC) ELSE CAST(${value} AS NUMERIC) END)`;
 }
 
+/**
+ * `extracted`, evaluated only where the JSON value at `pointer` has the given
+ * type, and NULL elsewhere. `CASE` is what keeps a failing cast from running:
+ * the order of `AND` operands is not guaranteed.
+ */
+function whenStoredAs(
+  jsonType: "number" | "boolean",
+  column: SqlFragment,
+  pointer: JsonPointer,
+  extracted: SqlFragment,
+): SqlFragment {
+  return sql`CASE WHEN jsonb_typeof(${column} #> ${toPostgresPath(pointer)}) = ${sql.raw(`'${jsonType}'`)} THEN ${extracted} END`;
+}
+
 export const postgresDialect: BuiltinDialectAdapter = {
   dateValue(value) {
     return sql`CAST(${value} AS ${sql.raw(SCALAR_SQL_TYPES.date)})`;
@@ -494,7 +508,28 @@ export const postgresDialect: BuiltinDialectAdapter = {
     return immutableInstant(sql`(${column} #>> ${toPostgresPath(pointer)})`);
   },
 
-  fallibleIndexTypes: new Set(["number", "boolean", "date"]),
+  jsonExtractIndexableNumber(column, pointer) {
+    return whenStoredAs(
+      "number",
+      column,
+      pointer,
+      postgresDialect.jsonExtractNumber(column, pointer),
+    );
+  },
+
+  jsonExtractIndexableBoolean(column, pointer) {
+    return whenStoredAs(
+      "boolean",
+      column,
+      pointer,
+      postgresDialect.jsonExtractBoolean(column, pointer),
+    );
+  },
+
+  // 1: the guard of `whenStoredAs`. Releases up to 0.77 indexed the bare cast.
+  indexExpressionRevisions: { number: 1, boolean: 1 },
+
+  indexableDateCanFail: true,
 
   // ============================================================
   // JSON Array Operations

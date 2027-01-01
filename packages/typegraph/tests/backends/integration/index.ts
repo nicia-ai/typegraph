@@ -116,12 +116,12 @@ export { registerNativeTransactionHandleProbeTests } from "./native-transaction-
 export { registerNodeBulkHardDeleteIntegrationTests } from "./node-bulk-hard-delete";
 export { registerPortableNodeCreateIntegrityTests } from "./node-create-portable-integrity";
 export { registerNodeHardDeleteClaimReleaseIntegrationTests } from "./node-hard-delete-claim-release";
+export { registerNumberBooleanIndexIntegrationTests } from "./number-boolean-indexes";
 export { registerOntologyEquivalenceIntegrationTests } from "./ontology-equivalence";
 export { registerOntologyTighteningIntegrationTests } from "./ontology-tightening";
 export { registerOntologyTypedSubsumptionIntegrationTests } from "./ontology-typed-subsumption";
 export { registerOptionalTraversalRelevanceIntegrationTests } from "./optional-traversal-relevance";
 export { registerOrderingIntegrationTests } from "./ordering";
-export { registerOwnKindIndexIntegrationTests } from "./own-kind-indexes";
 export { registerOwnerClaimReleaseIntegrationTests } from "./owner-claim-release";
 export { registerPaginationIntegrationTests } from "./pagination";
 export { registerKeysetPaginationPropertyTests } from "./pagination-keyset-property";

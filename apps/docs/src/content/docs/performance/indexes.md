@@ -175,9 +175,8 @@ Index `scope` controls which TypeGraph system columns are prefixed ahead of your
 - `"graph"`: prefixes with `graph_id` only (rare; useful for cross-kind queries within a graph).
 - `"none"`: no system prefix (rare; usually only correct for global queries).
 
-On PostgreSQL, an index that reads a number, boolean or date property covers only the kind it is
-declared on, whatever its `scope`. See
-[Number, boolean and date indexes on PostgreSQL](#number-boolean-and-date-indexes-on-postgresql).
+On PostgreSQL, an index that reads a date property covers only the kind it is declared on, whatever
+its `scope`. See [Limitations](#limitations).
 
 ### Keying on system columns (`keySystemColumns`)
 
@@ -219,60 +218,78 @@ This makes it easy to create indexes that match `.traverse()` patterns.
 - `"in"`: optimize inbound traversals that join on `to_id` (end node → edges).
 - `"none"`: for edge queries not anchored by a traversal join key (less common).
 
-## Number, boolean and date indexes on PostgreSQL
+## Number and boolean indexes on PostgreSQL
 
-All kinds share one table, and PostgreSQL reads a number, boolean or date property by converting its
-stored text, which fails on text of another form. An index that reads such a property, as a key, as a
-covering field or in its `where`, therefore covers only the kind it is declared on:
+All kinds share one table, and PostgreSQL reads a number or boolean property by converting its stored
+text, which fails on other text. An index that reads such a property, as a key, as a covering field or
+in its `where`, therefore converts only values that are stored with that type:
 
 ```sql
-CREATE INDEX idx_product_price ON typegraph_nodes
-  (graph_id, kind, ((props #>> ARRAY['price'])::numeric))
-  WHERE kind = 'Product';
+CREATE INDEX idx_product_price ON typegraph_nodes (graph_id, kind, (
+  CASE WHEN jsonb_typeof(props #> ARRAY['price']) = 'number'
+       THEN (props #>> ARRAY['price'])::numeric END
+));
 ```
 
-Another kind can then store any text in a property of the same name. Indexes that read only string
-properties, and all indexes on SQLite, still cover every kind. This has three effects on PostgreSQL:
+Another kind can store text in a property of the same name, and the index still covers every kind, so
+it also serves queries on a supertype. Queries read each property that a declared number or boolean
+index reads through the same expression. An index or a query you write by hand needs exactly this
+expression too.
 
-- **Queries on a supertype that expands to several kinds do not use the index** to find or order
-  rows by the property, even when every one of those kinds declares it. They return the same rows, but
-  read every row of those kinds. On 100,000 nodes in two kinds, each with an index on the property, an
-  equality query on the supertype took about 30 ms, against 0.5 ms for the same query on one kind.
-  Query each kind separately where this matters.
-- **A `unique` index compares only rows of its own kind**, also with `scope: "graph"` or
-  `scope: "none"`. On SQLite such an index still compares all kinds. Use a
-  [uniqueness constraint](/core-concepts#uniqueness-constraints) when several kinds must share one set of values.
-- **The index is not limited to one graph.** Two graphs that share the tables and use the same kind
-  name must still agree on the type of the property.
+PostgreSQL spends more time on this expression than on a bare conversion. You notice it only where a
+query tests very many rows: counting 47,500 nodes by an equality that most of them match took 34 ms
+instead of 23 ms. Looking up rows through the index is as fast as before.
 
-### Upgrading indexes built by 0.77 or earlier
+### Rebuilding number and boolean indexes on PostgreSQL
 
-Releases up to 0.77 built number and boolean indexes over every kind, so a write of another kind with
-text in a property of the same name failed with `invalid input syntax for type numeric` (or
-`boolean`). Upgrading does not change an index that is already built: `store.materializeIndexes()`
-reports it as `alreadyMaterialized`, queries keep using it, and such writes keep failing. Rebuild it
-if you need those writes. Find the indexes:
+:::caution
+After you upgrade from 0.77 or earlier, **queries do not use your existing number and boolean indexes
+until you rebuild them**. On 100,000 nodes, an equality query went from under 1 ms to about 40 ms.
+:::
+
+Releases up to 0.77 built these indexes from a bare conversion, which also made a write fail with
+`invalid input syntax for type numeric` (or `boolean`) when another kind stored text in a property of
+the same name. Results stay correct before the rebuild, but the queries are slow and those writes keep
+failing. Nothing is dropped or rebuilt automatically: `store.materializeIndexes()` reports each such
+index as `failed`, with an error that names the index and the steps. Opening a store does not check
+them. `evolve(..., { eager: {} })` builds indexes too, so it throws `EagerMaterializationError` after
+its schema commit while an outdated index remains. Indexes that read only strings or dates, and all
+indexes on SQLite, are not affected.
+
+Find the indexes:
 
 ```sql
-SELECT indexname FROM pg_indexes
+SELECT indexname, indexdef FROM pg_indexes
 WHERE tablename IN ('typegraph_nodes', 'typegraph_edges')
   AND (indexdef LIKE '%::numeric%' OR indexdef LIKE '%::boolean%')
-  AND indexdef NOT LIKE '%(kind = %';
+  AND indexdef NOT LIKE '%jsonb_typeof%';
 ```
 
-When every instance of your application runs the new version, drop each one, outside a transaction,
-then call `store.materializeIndexes()`, which builds every declared index that is missing:
+To rebuild without a slow period, build the new index before the new version serves traffic. For each
+index:
 
-```sql
-DROP INDEX CONCURRENTLY "idx_product_price";
-```
+1. Rename the old one. The running release keeps using it, because PostgreSQL matches an index by its
+   expression and not by its name:
 
-Until the new index is built, queries on the property scan the kind. If you have queries on a
-supertype that rely on the old index, you can also keep it.
+   ```sql
+   ALTER INDEX "idx_product_price" RENAME TO "idx_product_price_old";
+   ```
 
-If you manage the schema with drizzle-kit, the next `drizzle-kit generate` drops and creates these
-indexes for you. Its plain `CREATE INDEX` blocks writes to the table while it runs; edit the migration
-to use `CONCURRENTLY` on a large table.
+2. Call `store.materializeIndexes()` from the new version, for example in a deployment step. It builds
+   every declared index that is missing, without blocking writes.
+3. Deploy the new version everywhere, then drop the old index, outside a transaction. Until you do, it
+   keeps refusing text from other kinds:
+
+   ```sql
+   DROP INDEX CONCURRENTLY "idx_product_price_old";
+   ```
+
+If a slow period is acceptable, deploy first, run `DROP INDEX CONCURRENTLY "idx_product_price"`, then
+call `store.materializeIndexes()`.
+
+If you manage the schema with drizzle-kit, generate a migration, which should replace these indexes
+with the new expression. Check it before you run it: a plain `CREATE INDEX` blocks writes to the table
+while it builds.
 
 ## Partial Indexes (WHERE)
 
@@ -553,9 +570,10 @@ const profiler = new QueryProfiler({
   [`method: "trigram"`](#trigram-indexes-substring-and-case-insensitive-matching--postgresql-only)
   declarations.
 - **Date properties on PostgreSQL.** An index on a `z.date()` property serves equality, range,
-  membership and order queries on both backends. Besides
-  [covering only its own kind](#number-boolean-and-date-indexes-on-postgresql), a few things are
-  specific to PostgreSQL:
+  membership and order queries on both backends. A few things are specific to PostgreSQL:
+  - The index covers only the kind it is declared on (`WHERE "kind" = '…'`). A query on a supertype
+    that expands to several kinds returns the same rows but does not use the index, and a `unique`
+    index compares only rows of its own kind, whatever its `scope`.
   - A stored date must state its UTC offset. Every date the store writes does, and so does text such as
     `2024-01-01T01:00:00+01:00` left by a release before 0.76, which is read as the instant it names.
     Text without an offset (`2024-01-01`, `2024-01-01T00:00:00`) names a different instant in every

@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { defineEdge, defineGraph, defineNode, subClassOf } from "../../../src";
+import {
+  count,
+  defineEdge,
+  defineGraph,
+  defineNode,
+  max,
+  subClassOf,
+  sum,
+} from "../../../src";
 import {
   andWhere,
   defineEdgeIndex,
@@ -17,7 +25,7 @@ import {
  * A declared index that reads a number or boolean property must leave every
  * other kind free to store text under the same property name: all kinds share
  * one table, and PostgreSQL extracts these properties with a cast that fails on
- * such text. Date indexes are covered by `date-index-queries.ts`.
+ * such text unless it is guarded. Date indexes are covered by `date-index-queries.ts`.
  */
 
 const Quantity = defineNode("IndexedQuantity", {
@@ -61,7 +69,7 @@ function buildGraph(id: string, indexes: readonly IndexDeclaration[]) {
   });
 }
 
-type OwnKindGraph = ReturnType<typeof buildGraph>;
+type IndexedGraph = ReturnType<typeof buildGraph>;
 
 const DECLARATIONS: readonly Readonly<{
   label: string;
@@ -135,12 +143,12 @@ let sequence = 0;
 
 function uniqueName(): string {
   sequence += 1;
-  return `idx_own_kind_${Date.now().toString(36)}_${sequence}`;
+  return `idx_number_boolean_${Date.now().toString(36)}_${sequence}`;
 }
 
 /** Writes text under every indexed property name, on other kinds. */
 async function writeForeignText(
-  store: InspectableStore<OwnKindGraph>,
+  store: InspectableStore<IndexedGraph>,
 ): Promise<void> {
   const note = await store.nodes.IndexedNote.create({
     label: "note",
@@ -157,7 +165,7 @@ async function writeForeignText(
 
 const VALUES = [3, 0, -2.5, 10, 9, 1e21, 0.1, 3] as const;
 
-async function seed(store: InspectableStore<OwnKindGraph>): Promise<void> {
+async function seed(store: InspectableStore<IndexedGraph>): Promise<void> {
   const created = await store.nodes.IndexedMeasured.bulkCreate([
     ...VALUES.map((x, index) => ({
       props: { label: `m${index}`, x, on: index % 2 === 0 },
@@ -197,7 +205,31 @@ async function outcome(
   }
 }
 
-async function answers(store: InspectableStore<OwnKindGraph>) {
+/** Every page of an order by the indexed number, two rows at a time. */
+async function pagedLabels(
+  store: InspectableStore<IndexedGraph>,
+): Promise<readonly string[]> {
+  const query = store
+    .query()
+    .from("IndexedMeasured", "m")
+    .whereNode("m", (m) => m.x.isNotNull())
+    .select((c) => ({ label: c.m.label, x: c.m.x }))
+    .orderBy("m", "x", "asc")
+    .orderBy("m", "label", "asc");
+  const labels: string[] = [];
+  let after: string | undefined;
+  for (;;) {
+    const page = await query.paginate({
+      first: 2,
+      ...(after === undefined ? {} : { after }),
+    });
+    labels.push(...page.data.map(({ label }) => label));
+    if (!page.hasNextPage || page.nextCursor === undefined) return labels;
+    after = page.nextCursor;
+  }
+}
+
+async function answers(store: InspectableStore<IndexedGraph>) {
   const measured = () => store.query().from("IndexedMeasured", "m");
   return {
     equal: await sorted(
@@ -233,6 +265,25 @@ async function answers(store: InspectableStore<OwnKindGraph>) {
         .whereNode("q", (q) => q.x.gte(9))
         .select((c) => `${c.q.kind} ${c.q.x}`),
     ),
+    supertypeOrdered: await store
+      .query()
+      .from("IndexedQuantity", "q", { expansion: "subclasses" })
+      .whereNode("q", (q) => q.x.lt(5))
+      .select((c) => c.q.x)
+      .orderBy("q", "x", "desc")
+      .limit(5)
+      .execute(),
+    paged: await pagedLabels(store),
+    aggregated: await measured()
+      .groupByNode("m")
+      .aggregate({
+        total: count("m"),
+        on: count("m", { where: (m) => m.on.eq(true) }),
+        sum: sum("m", "x", { where: (m) => m.x.lt(100) }),
+        max: max("m", "x"),
+      })
+      .execute()
+      .then((rows) => rows.map((row) => JSON.stringify(row)).toSorted()),
     traversed: await sorted(
       measured()
         .traverse("indexedRated", "r", { expand: "none" })
@@ -251,14 +302,14 @@ async function answers(store: InspectableStore<OwnKindGraph>) {
   };
 }
 
-export function registerOwnKindIndexIntegrationTests(
+export function registerNumberBooleanIndexIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("indexes over number and boolean properties", () => {
     for (const { label, build } of DECLARATIONS) {
       it(`${label} accepts text in another kind's property of the same name`, async () => {
         const store = await context.createStore(
-          buildGraph("own_kind_indexes", [build(uniqueName())]),
+          buildGraph("number_boolean_indexes", [build(uniqueName())]),
         );
 
         const { results } = await store.materializeIndexes();
@@ -273,7 +324,7 @@ export function registerOwnKindIndexIntegrationTests(
 
       it(`${label} builds over another kind's existing text`, async () => {
         const store = await context.createStore(
-          buildGraph("own_kind_indexes", [build(uniqueName())]),
+          buildGraph("number_boolean_indexes", [build(uniqueName())]),
         );
         await writeForeignText(store);
 
@@ -287,11 +338,11 @@ export function registerOwnKindIndexIntegrationTests(
 
     it("queries return what they return without the indexes, before and after they are built", async () => {
       const plain = await context.createStore(
-        buildGraph("own_kind_indexes_plain", []),
+        buildGraph("number_boolean_indexes_plain", []),
       );
       const indexed = await context.createStore(
         buildGraph(
-          "own_kind_indexes",
+          "number_boolean_indexes",
           DECLARATIONS.map(({ build }) => build(uniqueName())),
         ),
       );
@@ -315,6 +366,8 @@ export function registerOwnKindIndexIntegrationTests(
           "IndexedSampled 1e+21",
           "IndexedSampled 9",
         ],
+        supertypeOrdered: [3, 3, 3, 3, 0.1],
+        paged: ["m2", "m1", "m6", "m0", "m7", "m4", "m3", "m5"],
       });
       expect(new Set(results.map((entry) => entry.status))).toEqual(
         new Set(["created"]),
@@ -326,7 +379,7 @@ export function registerOwnKindIndexIntegrationTests(
     it("bulkFindByIndex finds rows of its own kind by number and by absence", async () => {
       const name = uniqueName();
       const store = await context.createStore(
-        buildGraph("own_kind_indexes", [
+        buildGraph("number_boolean_indexes", [
           defineNodeIndex(Measured, { name, fields: ["x"] }),
         ]),
       );
@@ -344,9 +397,9 @@ export function registerOwnKindIndexIntegrationTests(
       ).toEqual([["m3"], ["missing"], []]);
     });
 
-    it("a unique number index across the graph compares the kinds its backend indexes", async () => {
+    it("a unique number index across the graph compares every kind", async () => {
       const store = await context.createStore(
-        buildGraph("own_kind_indexes_unique", [
+        buildGraph("number_boolean_indexes_unique", [
           defineNodeIndex(Measured, {
             name: uniqueName(),
             fields: ["x"],
@@ -364,10 +417,15 @@ export function registerOwnKindIndexIntegrationTests(
         store.nodes.IndexedSampled.create({ label: "other", x: 7 }),
       );
 
-      // SQLite needs no kind condition, so its index still spans the graph.
-      expect({ sameKind, otherKind }).toEqual({
+      const otherText = await outcome(() =>
+        store.nodes.IndexedNote.create({ label: "text", x: "7", on: "no" }),
+      );
+
+      // SQLite compares stored text with a number as different values.
+      expect({ sameKind, otherKind, otherText }).toEqual({
         sameKind: "refused",
-        otherKind: store.backend.dialect === "postgres" ? "stored" : "refused",
+        otherKind: "refused",
+        otherText: "stored",
       });
     });
   });

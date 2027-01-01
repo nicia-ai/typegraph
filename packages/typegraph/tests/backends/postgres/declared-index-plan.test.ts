@@ -1,10 +1,8 @@
 /**
- * Declared indexes limited to their own kind on server PostgreSQL: the
- * statements the Store sends are planned on them, and an index over a number
- * that a release before the kind condition built keeps working until it is
- * rebuilt. For dates (#927), the index expression also equals the
- * `timestamptz` cast for every stored form with an explicit offset, in any
- * session time zone.
+ * Declared indexes over numbers, booleans and dates on server PostgreSQL: each
+ * index expression equals the plain cast for every valid stored value, the
+ * statements the Store sends are planned on the index, and an index over a
+ * number that an earlier release built is reported until it is rebuilt.
  */
 import { drizzle } from "drizzle-orm/node-postgres";
 import fc from "fast-check";
@@ -17,14 +15,22 @@ import {
   defineEdge,
   defineGraph,
   defineNode,
+  subClassOf,
 } from "../../../src";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import { defineEdgeIndex, defineNodeIndex } from "../../../src/indexes";
 import { getDialect } from "../../../src/query/dialect";
 import { jsonPointer } from "../../../src/query/json-pointer";
-import { renderSqlInline, sql } from "../../../src/query/sql-fragment";
+import {
+  renderSqlInline,
+  sql,
+  type SqlFragment,
+} from "../../../src/query/sql-fragment";
+import { sortedReplacer } from "../../../src/schema/canonical";
+import { serializeIndexDeclaration } from "../../../src/schema/serializer";
 import { type MaterializeIndexesResult } from "../../../src/store/materialize-indexes";
+import { sha256Hex } from "../../../src/utils/hash";
 import { requireDefined } from "../../../src/utils/presence";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 
@@ -43,6 +49,12 @@ const graph = defineGraph({
   indexes: [defineNodeIndex(Event, { name: INDEX_NAME, fields: ["at"] })],
 });
 
+const Meter = defineNode("PlannedMeter", {
+  schema: z.object({ x: z.number().optional() }),
+});
+const Gauge = defineNode("PlannedGauge", {
+  schema: z.object({ x: z.number().optional() }),
+});
 const Reading = defineNode("PlannedReading", {
   schema: z.object({
     x: z.number().optional(),
@@ -61,12 +73,23 @@ const NUMBER_INDEX = "idx_planned_reading_x";
 const BOOLEAN_INDEX = "idx_planned_reading_on";
 const EDGE_INDEX = "idx_planned_weighs_w";
 
+const numberIndex = defineNodeIndex(Reading, {
+  name: NUMBER_INDEX,
+  fields: ["x"],
+});
+
 const readingGraph = defineGraph({
   id: "number_index_plan",
-  nodes: { PlannedReading: { type: Reading }, PlannedRemark: { type: Remark } },
+  nodes: {
+    PlannedMeter: { type: Meter },
+    PlannedReading: { type: Reading },
+    PlannedGauge: { type: Gauge },
+    PlannedRemark: { type: Remark },
+  },
   edges: { plannedWeighs: { type: weighs, from: [Reading], to: [Reading] } },
+  ontology: [subClassOf(Reading, Meter), subClassOf(Gauge, Meter)],
   indexes: [
-    defineNodeIndex(Reading, { name: NUMBER_INDEX, fields: ["x"] }),
+    numberIndex,
     defineNodeIndex(Reading, { name: BOOLEAN_INDEX, fields: ["on"] }),
     defineEdgeIndex(weighs, {
       name: EDGE_INDEX,
@@ -149,17 +172,129 @@ async function probeStatement(
   }
 }
 
+type IndexedStore = Readonly<{
+  materializeIndexes: () => Promise<MaterializeIndexesResult>;
+}>;
+
 async function materializedStatuses(
-  store: Readonly<{
-    materializeIndexes: () => Promise<MaterializeIndexesResult>;
-  }>,
+  store: IndexedStore,
 ): Promise<readonly string[]> {
   const { results } = await store.materializeIndexes();
   return results.map((entry) => entry.status);
 }
 
+function inlinePostgres(fragment: SqlFragment): string {
+  return renderSqlInline(fragment, "postgres");
+}
+
+/** Puts the number index back as releases up to 0.77 built and recorded it. */
+async function restoreOldNumberIndex(pool: Pool): Promise<void> {
+  await pool.query(`DROP INDEX "${NUMBER_INDEX}"`);
+  await pool.query(
+    `CREATE INDEX "${NUMBER_INDEX}" ON typegraph_nodes (graph_id, kind, (((props #>> ARRAY['x']))::numeric))`,
+  );
+  const signature = await sha256Hex(
+    JSON.stringify(
+      {
+        dialect: "postgres",
+        targetTableName: "typegraph_nodes",
+        declaration: serializeIndexDeclaration(numberIndex),
+      },
+      sortedReplacer,
+    ),
+    16,
+  );
+  await pool.query(
+    "UPDATE typegraph_index_materializations SET signature = $1 WHERE index_name = $2",
+    [signature, NUMBER_INDEX],
+  );
+}
+
 describe("PostgreSQL number and boolean indexes", () => {
-  it("serve the Store's own statements under a generic plan too, before and after an old index is rebuilt", async (ctx) => {
+  it("read every valid value as the plain cast does, and no other value", async (ctx) => {
+    if (pool === undefined) {
+      ctx.skip();
+      return;
+    }
+    const dialect = getDialect("postgres");
+    const props = sql.identifier("props");
+    const x = jsonPointer(["x"]);
+    const numbers = fc.sample(
+      fc.oneof(
+        fc.double({ noNaN: true, noDefaultInfinity: true }).map(String),
+        fc.maxSafeInteger().map(String),
+        fc.bigInt({ min: -(10n ** 60n), max: 10n ** 60n }).map(String),
+        fc.stringMatching(
+          /^-?(0|[1-9][0-9]{0,30})(\.[0-9]{1,30})?([eE][+-]?[0-9]{1,3})?$/,
+        ),
+        fc.constantFrom(
+          "-0",
+          "0.0",
+          "-0.00",
+          "1.50",
+          "5e-324",
+          "1.7976931348623157e308",
+        ),
+      ),
+      { seed: 1123, numRuns: 20_000 },
+    );
+    const types = {
+      number: {
+        plain: inlinePostgres(dialect.jsonExtractNumber(props, x)),
+        indexable: inlinePostgres(dialect.jsonExtractIndexableNumber(props, x)),
+        valid: numbers,
+        other: ["true", "false"],
+      },
+      boolean: {
+        plain: inlinePostgres(dialect.jsonExtractBoolean(props, x)),
+        indexable: inlinePostgres(
+          dialect.jsonExtractIndexableBoolean(props, x),
+        ),
+        valid: ["true", "false"],
+        other: ["0", "1", "1e400"],
+      },
+    };
+
+    for (const { plain, indexable, valid, other } of Object.values(types)) {
+      const compared = await pool.query<Record<string, unknown>>(
+        `SELECT count(*)::int AS compared,
+                count((${indexable}))::int AS present,
+                count(*) FILTER (WHERE (${plain})::text IS DISTINCT FROM (${indexable})::text)::int AS different
+           FROM (SELECT jsonb_build_object('x', stored::jsonb) AS props
+                   FROM unnest($1::text[]) AS stored) AS forms`,
+        [valid],
+      );
+      expect(compared.rows).toEqual([
+        { compared: valid.length, present: valid.length, different: 0 },
+      ]);
+
+      const foreign = await pool.query<Record<string, unknown>>(
+        `SELECT count((${indexable}))::int AS present
+           FROM unnest($1::text[]) AS props_text,
+                LATERAL (SELECT props_text::jsonb AS props) AS forms`,
+        [
+          [
+            "{}",
+            ...[
+              ...other,
+              "null",
+              '""',
+              '"hello"',
+              '"12"',
+              '"true"',
+              '"NaN"',
+              "[1]",
+              "[true]",
+              '{"x": 1}',
+            ].map((value) => `{"x": ${value}}`),
+          ],
+        ],
+      );
+      expect(foreign.rows).toEqual([{ present: 0 }]);
+    }
+  });
+
+  it("serve the Store's own statements under a generic plan too, and an old index is reported until it is rebuilt", async (ctx) => {
     if (pool === undefined) {
       ctx.skip();
       return;
@@ -179,6 +314,9 @@ describe("PostgreSQL number and boolean indexes", () => {
       })),
     );
     await store.nodes.PlannedReading.create({ on: false, label: "no x" });
+    await store.nodes.PlannedGauge.bulkCreate(
+      Array.from({ length: 5000 }, (_, x) => ({ props: { x } })),
+    );
     const hub = requireDefined(readings[0]);
     await store.edges.plannedWeighs.bulkCreate(
       readings.map((to, w) => ({ from: hub, to, props: { w } })),
@@ -190,6 +328,8 @@ describe("PostgreSQL number and boolean indexes", () => {
     ]);
 
     const query = () => store.query().from("PlannedReading", "r");
+    const meters = () =>
+      store.query().from("PlannedMeter", "m", { expansion: "subclasses" });
     const fromHub = () =>
       query()
         .whereNode("r", (r) => r.id.eq(hub.id))
@@ -225,6 +365,18 @@ describe("PostgreSQL number and boolean indexes", () => {
           .orderBy("r", "x", "desc")
           .limit(3),
       },
+      supertypeEquality: {
+        index: NUMBER_INDEX,
+        statement: meters()
+          .whereNode("m", (m) => m.x.eq(100))
+          .select((fields) => fields.m.x),
+      },
+      supertypeRange: {
+        index: NUMBER_INDEX,
+        statement: meters()
+          .whereNode("m", (m) => m.x.between(100, 110))
+          .select((fields) => fields.m.x),
+      },
       edge: {
         index: EDGE_INDEX,
         statement: fromHub()
@@ -239,63 +391,116 @@ describe("PostgreSQL number and boolean indexes", () => {
           .select((fields) => fields.t.label),
       },
     };
+    const absent = await probeStatement(activePool, () =>
+      store.nodes.PlannedReading.bulkFindByIndex(NUMBER_INDEX, [{ props: {} }]),
+    );
+    const present = await probeStatement(activePool, () =>
+      store.nodes.PlannedReading.bulkFindByIndex(NUMBER_INDEX, [
+        { props: { x: 100 } },
+      ]),
+    );
     const expectServed = async (state: string) => {
-      const absent = await probeStatement(activePool, () =>
-        store.nodes.PlannedReading.bulkFindByIndex(NUMBER_INDEX, [
-          { props: {} },
-        ]),
-      );
       // Half of a boolean's values match an unknown operand, so only a custom
       // plan, which sees the rare value, prefers this index.
       expect(
-        await explain(activePool, "force_custom_plan", rareBoolean.toSQL()),
+        seeks(
+          await explain(activePool, "force_custom_plan", rareBoolean.toSQL()),
+          BOOLEAN_INDEX,
+        ),
         `${state}: boolean`,
-      ).toContain(BOOLEAN_INDEX);
+      ).toContain("'boolean'");
       for (const mode of ["force_custom_plan", "force_generic_plan"]) {
-        for (const statement of [statements.ascending, statements.descending]) {
-          expect(
-            await explain(activePool, mode, statement.statement.toSQL()),
-            `${state}: ordered under ${mode}`,
-          ).not.toContain("Sort Key:");
-        }
-        for (const [label, { index, statement }] of Object.entries(
-          statements,
-        )) {
+        for (const { statement } of [
+          statements.ascending,
+          statements.descending,
+        ]) {
           const plan = await explain(activePool, mode, statement.toSQL());
-          expect(plan, `${state}: ${label} under ${mode}`).toContain(index);
+          expect(plan, `${state}: ordered under ${mode}`).toContain(
+            NUMBER_INDEX,
+          );
+          expect(plan, `${state}: ordered under ${mode}`).not.toContain(
+            "Sort Key:",
+          );
         }
-        expect(
-          await explain(activePool, mode, absent),
-          `${state}: bulkFindByIndex under ${mode}`,
-        ).toContain(NUMBER_INDEX);
+        const {
+          ascending: _ascending,
+          descending: _descending,
+          ...filtered
+        } = statements;
+        const seeking = {
+          ...Object.fromEntries(
+            Object.entries(filtered).map(([label, { index, statement }]) => [
+              label,
+              { index, statement: statement.toSQL() },
+            ]),
+          ),
+          bulkFindByIndex: { index: NUMBER_INDEX, statement: present },
+          bulkFindByIndexMissing: { index: NUMBER_INDEX, statement: absent },
+        };
+        for (const [label, { index, statement }] of Object.entries(seeking)) {
+          const plan = await explain(activePool, mode, statement);
+          expect(
+            seeks(plan, index),
+            `${state}: ${label} under ${mode}\n${plan}`,
+          ).toContain("'number'");
+        }
       }
     };
-
-    await expectServed("built");
-
-    // The definition every release before the kind condition built.
-    await activePool.query(`DROP INDEX "${NUMBER_INDEX}"`);
-    await activePool.query(
-      `CREATE INDEX "${NUMBER_INDEX}" ON typegraph_nodes (graph_id, kind, (((props #>> ARRAY['x']))::numeric))`,
-    );
-    await activePool.query("ANALYZE typegraph_nodes");
+    const matches = async () => {
+      const rows = await statements.supertypeRange.statement.execute();
+      return rows.length;
+    };
     const writeText = () => store.nodes.PlannedRemark.create({ x: "hello" });
 
+    await expectServed("built");
+    expect(await matches()).toBe(22);
+
+    await restoreOldNumberIndex(activePool);
+    // Reported on every run, not only the first.
+    for (const run of ["first", "second"]) {
+      const { results } = await store.materializeIndexes();
+      const statuses = results.map((entry) => entry.status);
+      expect({ run, statuses }).toEqual({
+        run,
+        statuses: ["failed", "alreadyMaterialized", "alreadyMaterialized"],
+      });
+      const message = results[0]?.error?.message;
+      expect(message).toContain("is outdated");
+      expect(message).toContain(`DROP INDEX CONCURRENTLY "${NUMBER_INDEX}"`);
+    }
+    expect(await matches()).toBe(22);
+    await expect(writeText()).rejects.toThrow();
+    // A store still opens over the outdated index.
+    await createStoreWithSchema(
+      readingGraph,
+      createPostgresBackend(drizzle(activePool)),
+    );
+
+    // Renamed, the old index keeps serving the old release meanwhile.
+    await activePool.query(
+      `ALTER INDEX "${NUMBER_INDEX}" RENAME TO "${NUMBER_INDEX}_old"`,
+    );
     expect(await materializedStatuses(store)).toEqual([
-      "alreadyMaterialized",
+      "created",
       "alreadyMaterialized",
       "alreadyMaterialized",
     ]);
-    await expectServed("old definition");
-    await expect(writeText()).rejects.toThrow();
+    await activePool.query(`DROP INDEX CONCURRENTLY "${NUMBER_INDEX}_old"`);
+    await expectServed("rebuilt beside the renamed index");
 
+    await restoreOldNumberIndex(activePool);
     await activePool.query(`DROP INDEX CONCURRENTLY "${NUMBER_INDEX}"`);
     expect(await materializedStatuses(store)).toEqual([
       "created",
       "alreadyMaterialized",
       "alreadyMaterialized",
     ]);
-    await expectServed("rebuilt");
+    await expectServed("rebuilt after a drop");
+    expect(await materializedStatuses(store)).toEqual([
+      "alreadyMaterialized",
+      "alreadyMaterialized",
+      "alreadyMaterialized",
+    ]);
     const written = await writeText();
     expect(written.x).toBe("hello");
   });
@@ -414,6 +619,23 @@ describe("PostgreSQL date index", () => {
     }
   });
 });
+
+/**
+ * The index conditions of every scan of `index` in `plan`. Naming the index is
+ * not enough: a scan can use it for its graph and kind columns alone.
+ */
+function seeks(plan: string, index: string): string {
+  const lines = plan.split("\n");
+  return lines
+    .filter(
+      (line, position) =>
+        line.includes("Index Cond:") &&
+        lines
+          .slice(Math.max(0, position - 1), position)
+          .some((scan) => scan.includes(index)),
+    )
+    .join("\n");
+}
 
 /** The plan of `statement` prepared and executed as a driver sends it. */
 async function explain(

@@ -268,18 +268,22 @@ export type CompileQueryOptions = Readonly<{
    */
   recursiveTraversal?: RecursiveTraversalVerdict | undefined;
   /**
-   * JSON pointers of the date properties a declared index reads. A query
-   * reads these through the expression the index is built from, so that the
-   * database can use it.
+   * JSON pointers of the number, boolean and date properties a declared index
+   * reads, per value type; a type no index reads is absent. A query reads these
+   * through the expression the index is built from, so that the database can
+   * use it.
    */
-  indexedDatePointers?: ReadonlySet<JsonPointer> | undefined;
-  /**
-   * Whether a scan of one kind writes the kind in its text instead of binding
-   * it, because a declared index is limited to its own kind and the database
-   * cannot match a bound kind to it in a generic plan.
-   */
-  spellScannedKind?: boolean | undefined;
+  indexedProperties?:
+    | Readonly<
+        Partial<Record<"number" | "boolean" | "date", ReadonlySet<JsonPointer>>>
+      >
+    | undefined;
 }>;
+
+/** {@link CompileQueryOptions.indexedProperties}, when an index reads any. */
+export type IndexedProperties = NonNullable<
+  CompileQueryOptions["indexedProperties"]
+>;
 
 /**
  * Every key {@link CompileQueryOptions} declares, kept in sync with the type
@@ -300,8 +304,7 @@ export const COMPILE_QUERY_OPTION_KEYS = [
   "identitySameIdAcrossKinds",
   "identityRegisteredKinds",
   "recursiveTraversal",
-  "indexedDatePointers",
-  "spellScannedKind",
+  "indexedProperties",
 ] as const;
 
 /**
@@ -491,7 +494,9 @@ function compileQueryInExpressionContext(
     schema,
     annIndexTypes,
     readInstant: options_.readInstant ?? "literal",
-    spellScannedKind: options_.spellScannedKind ?? false,
+    spellScannedKind:
+      options_.indexedProperties?.date !== undefined &&
+      getDialect(dialect).indexableDateCanFail,
     callerAlias: (alias) =>
       expressionContext.callerAliases?.get(alias) ?? alias,
     ...(options_.recordedReadBinding === undefined ?
@@ -805,16 +810,13 @@ export function compileSetOperation(
  */
 function resolveDialectAdapter(
   dialect: SqlDialect,
-  options: Pick<
-    CompileQueryOptions,
-    "fulltextStrategy" | "indexedDatePointers"
-  >,
+  options: Pick<CompileQueryOptions, "fulltextStrategy" | "indexedProperties">,
 ): DialectAdapter {
-  const { fulltextStrategy, indexedDatePointers } = options;
+  const { fulltextStrategy, indexedProperties } = options;
   const baseAdapter =
-    indexedDatePointers === undefined ?
+    indexedProperties === undefined ?
       getDialect(dialect)
-    : readingIndexedDates(getDialect(dialect), indexedDatePointers);
+    : readingIndexedProperties(getDialect(dialect), indexedProperties);
   if (fulltextStrategy === false) {
     return {
       ...baseAdapter,
@@ -830,17 +832,25 @@ function resolveDialectAdapter(
 }
 
 /**
- * `adapter` with every extraction of a date property in `indexedDatePointers`
- * written as the expression its declared index is built from.
+ * `adapter` with every extraction of a property in `indexedProperties` written
+ * as the expression its declared index is built from.
  */
-function readingIndexedDates(
+function readingIndexedProperties(
   adapter: BuiltinDialectAdapter,
-  indexedDatePointers: ReadonlySet<JsonPointer>,
+  indexedProperties: IndexedProperties,
 ): DialectAdapter {
   return {
     ...adapter,
+    jsonExtractNumber: (column, pointer) =>
+      indexedProperties.number?.has(pointer) === true ?
+        adapter.jsonExtractIndexableNumber(column, pointer)
+      : adapter.jsonExtractNumber(column, pointer),
+    jsonExtractBoolean: (column, pointer) =>
+      indexedProperties.boolean?.has(pointer) === true ?
+        adapter.jsonExtractIndexableBoolean(column, pointer)
+      : adapter.jsonExtractBoolean(column, pointer),
     jsonExtractDate: (column, pointer) =>
-      indexedDatePointers.has(pointer) ?
+      indexedProperties.date?.has(pointer) === true ?
         adapter.jsonExtractIndexableDate(column, pointer)
       : adapter.jsonExtractDate(column, pointer),
   };
@@ -942,12 +952,9 @@ export function propagateOptions(
     ...(options_.identityRegisteredKinds === undefined ?
       {}
     : { identityRegisteredKinds: options_.identityRegisteredKinds }),
-    ...(options_.indexedDatePointers === undefined ?
+    ...(options_.indexedProperties === undefined ?
       {}
-    : { indexedDatePointers: options_.indexedDatePointers }),
-    ...(options_.spellScannedKind === undefined ?
-      {}
-    : { spellScannedKind: options_.spellScannedKind }),
+    : { indexedProperties: options_.indexedProperties }),
   };
 }
 

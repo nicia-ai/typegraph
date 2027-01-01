@@ -29,7 +29,7 @@ export function buildCompileOptions(
       undefined
     : resolveBackendFulltext(config.backend);
   const vectorStrategy = config.backend?.vectorStrategy;
-  const { recordedReadBinding, indexedDatePointers, spellScannedKind } =
+  const { recordedReadBinding, indexedProperties } =
     getQueryBuilderInternalContext(config);
   return {
     dialect: config.dialect ?? "sqlite",
@@ -57,8 +57,7 @@ export function buildCompileOptions(
       {}
     : { vectorStrategy, vectorSlots: vectorSlots(config.registry) }),
     ...(recordedReadBinding === undefined ? {} : { recordedReadBinding }),
-    ...(indexedDatePointers === undefined ? {} : { indexedDatePointers }),
-    ...(spellScannedKind === undefined ? {} : { spellScannedKind }),
+    ...(indexedProperties === undefined ? {} : { indexedProperties }),
   };
 }
 

@@ -996,16 +996,44 @@ type BuiltinDialectMembers = Readonly<{
   ) => SqlFragment;
 
   /**
-   * The value types whose extraction fails with a database error on a stored
-   * value of another type. An index that reads one must be limited to the rows
-   * of its own kind: every kind shares one table, so the expression would
-   * otherwise be evaluated on another kind's property of the same name and
-   * refuse that kind's writes.
+   * Extracts the same number as {@link DialectAdapter.jsonExtractNumber}, and
+   * NULL from a stored value that is not a number. Every kind shares one
+   * table, so an index evaluates its expression on another kind's property of
+   * the same name too, and must not fail there. The declared index and every
+   * query that should use it must both be built from this one expression.
    *
-   * SQLite: none, because `json_extract` returns whatever is stored.
-   * PostgreSQL: every type extracted by casting the stored text.
+   * SQLite: the same expression, which cannot fail. PostgreSQL: the cast, made
+   * only when the stored JSON value is a number.
    */
-  fallibleIndexTypes: ReadonlySet<ValueType>;
+  jsonExtractIndexableNumber: (
+    this: void,
+    column: SqlFragment,
+    pointer: JsonPointer,
+  ) => SqlFragment;
+
+  /** {@link jsonExtractIndexableNumber} for a boolean. */
+  jsonExtractIndexableBoolean: (
+    this: void,
+    column: SqlFragment,
+    pointer: JsonPointer,
+  ) => SqlFragment;
+
+  /**
+   * How often the indexable extraction of a value type has changed its SQL
+   * since a release first built indexes from it; a type that is absent has
+   * never changed. An index built from an earlier expression no longer serves
+   * the queries, so the recorded signature of an index covers the revision of
+   * every type it reads. Raise the number whenever the SQL changes.
+   */
+  indexExpressionRevisions: Readonly<Partial<Record<ValueType, number>>>;
+
+  /**
+   * Whether an index built from {@link jsonExtractIndexableDate} must be
+   * limited to the rows of its own kind. Every kind shares one table, so an
+   * expression that can fail would otherwise be evaluated on another kind's
+   * property of the same name and refuse that kind's writes.
+   */
+  indexableDateCanFail: boolean;
 }>;
 
 /** Bundled dialects must support every operation consumed by the batch compiler. */

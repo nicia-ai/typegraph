@@ -236,10 +236,7 @@ import type {
   IdentityNode,
   IdentityReadFacade,
 } from "../identity/types";
-import {
-  declaredIndexNeedsOwnKind,
-  indexedDatePointers,
-} from "../indexes/compiler";
+import { indexedProperties } from "../indexes/compiler";
 import { type VectorIndexDeclaration } from "../indexes/types";
 import { exportGraphStream } from "../interchange/export";
 import { importGraph, importGraphStream } from "../interchange/import";
@@ -10203,11 +10200,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         }),
         // A backend that declares it cannot index a date reads every date
         // property through the ordinary cast.
-        ...(backend.capabilities.dateIndexExpressions !== false && {
-          indexedDatePointers: indexedDatePointers(this.#graph.indexes),
-        }),
-        ...(declaredIndexNeedsOwnKind(this.#graph.indexes, backend.dialect) && {
-          spellScannedKind: true,
+        indexedProperties: indexedProperties(this.#graph.indexes, {
+          dates: backend.capabilities.dateIndexExpressions !== false,
         }),
         ...(sealedCoordinate !== undefined && { sealedCoordinate }),
         ...(expectedSchemaVersion !== undefined && { expectedSchemaVersion }),
