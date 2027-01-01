@@ -1394,10 +1394,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2)), current_setting('transaction_isolation') AS transaction_isolation
     ["typegraph:recorded-graph-write","<graph1>"]
-sql SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $1
-    ["<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
+sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin, ( SELECT (SELECT "erasure_floor" FROM "typegraph_recorded_clock" WHERE graph_id = $1) FROM (SELECT CAST(NULL AS TEXT) AS "erasure_floor") AS without_erasure_floor ) AS history_erasure_floor FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $2 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $3
+    ["<graph1>","<graph1>","<graph1>"]
 sql COMMIT
 => ok unchanged
 revision +0
@@ -1408,12 +1406,10 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2)), current_setting('transaction_isolation') AS transaction_isolation
     ["typegraph:recorded-graph-write","<graph1>"]
-sql SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $1
-    ["<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql WITH changes AS ( SELECT revision, entity, kind, id, complete FROM "typegraph_revision_changes" WHERE graph_id = $1 AND revision > $2 AND revision <= $3 ), summary AS ( SELECT CAST(count(DISTINCT revision) AS text) AS revision_count, COALESCE(min(CASE WHEN ((complete AND entity IN ($4, $5)) OR entity = $6) THEN 1 ELSE 0 END), 1) AS all_complete FROM changes ) SELECT summary.revision_count, summary.all_complete, keys.entity, keys.kind, keys.id FROM summary LEFT JOIN ( SELECT DISTINCT entity, kind, id FROM changes WHERE entity IN ('node', 'edge') ) AS keys ON TRUE ORDER BY keys.entity, keys.kind, keys.id
-    ["<graph1>",1,2,"node","edge","identity"]
+sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin, ( SELECT (SELECT "erasure_floor" FROM "typegraph_recorded_clock" WHERE graph_id = $1) FROM (SELECT CAST(NULL AS TEXT) AS "erasure_floor") AS without_erasure_floor ) AS history_erasure_floor FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $2 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $3
+    ["<graph1>","<graph1>","<graph1>"]
+sql WITH changes AS ( SELECT revision, entity, kind, id, complete FROM "typegraph_revision_changes" WHERE graph_id = $1 AND revision > $2 AND revision <= $3 ), summary AS ( SELECT CAST(count(DISTINCT revision) AS text) AS revision_count, COALESCE(min(CASE WHEN ((complete AND entity IN ($4, $5)) OR entity = $6) THEN 1 ELSE 0 END), 1) AS all_complete FROM changes ) SELECT history.history_origin, history.history_erasure_floor, summary.revision_count, summary.all_complete, keys.entity, keys.kind, keys.id FROM ( SELECT (SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $7) AS history_origin, ( SELECT (SELECT "erasure_floor" FROM "typegraph_recorded_clock" WHERE graph_id = $8) FROM (SELECT CAST(NULL AS TEXT) AS "erasure_floor") AS without_erasure_floor ) AS history_erasure_floor ) AS history CROSS JOIN summary LEFT JOIN ( SELECT DISTINCT entity, kind, id FROM changes WHERE entity IN ('node', 'edge') ) AS keys ON TRUE ORDER BY keys.entity, keys.kind, keys.id
+    ["<graph1>",1,2,"node","edge","identity","<graph1>","<graph1>"]
 sql ROLLBACK
 => ReadSetChangedError[READ_SET_CHANGED]
 revision +0

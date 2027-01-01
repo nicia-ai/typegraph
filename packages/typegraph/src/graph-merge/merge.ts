@@ -315,6 +315,7 @@ import {
   batchPointReadVerdict,
   bindExtraIfReachable,
   compositionEdgeAttachesPart,
+  type ErasureFloor,
   findLiveCompositionAttachment,
   findLiveCompositionWhole,
   forceRecordedGraphRevision,
@@ -325,7 +326,9 @@ import {
   lockRecordedGraphWrite,
   orientCompositionEndpoints,
   planCompositionCascade,
+  precedesErasureFloor,
   readRecordedClock,
+  readRecordedHistory,
   readRevisionOrigin,
   recordedGraphLockMemoOf,
   runRetriedUnit,
@@ -6738,14 +6741,20 @@ async function assertRecordedForkPointAvailable<G extends GraphDef>(
       { details: { capability: "recordedForkPoint" } },
     );
   }
-  const [currentBase, origin, currentRecorded] = await settleRootCalls(
+  const [currentBase, origin, history] = await settleRootCalls(
     storeBackend(target),
     [
       () => computeBaseVersion(target),
       () => target.allocationOwner().then((owner) => owner.origin),
-      () => target.recordedNow(),
+      () =>
+        readRecordedHistory(
+          storeBackend(target),
+          target.revisionSchema,
+          target.graphId,
+        ),
     ],
   );
+  const currentRecorded = history.instant;
   const currentParts =
     currentRecorded === undefined ? undefined : (
       parseRecordedInstant(currentRecorded)
@@ -6771,6 +6780,33 @@ async function assertRecordedForkPointAvailable<G extends GraphDef>(
       },
     );
   }
+  assertForkPointNotErased(point, parts.revision, history.erasureFloor);
+}
+
+/**
+ * Refuses a recorded fork point older than the target's erasure floor. The
+ * ancestor read from it would lack what was erased, and a branch that still
+ * holds an erased entity would then look like one that created it. Asked when
+ * the plan starts, and again on the commit's own session: the plan's reads hold
+ * no lock, and a row erased and created again can carry the version the plan
+ * saw.
+ */
+function assertForkPointNotErased(
+  point: RecordedForkPoint,
+  revision: number,
+  erasureFloor: ErasureFloor | undefined,
+): void {
+  if (!precedesErasureFloor(revision, erasureFloor)) return;
+  throw new BaseVersionMismatchError(
+    "History was erased from the merge target after the recorded fork point, so the ancestor can no longer be read whole.",
+    {
+      details: {
+        forkPointBase: point.base,
+        reason: "recorded-fork-point-erased",
+      },
+      suggestion: "Create the branch again from the current target.",
+    },
+  );
 }
 
 type PreparedIncrementalForkPoint<G extends GraphDef> = Readonly<{
@@ -7717,12 +7753,12 @@ async function assertForkPointUnchanged<G extends GraphDef>(
       );
     } else {
       const { target, point } = precondition;
-      const [origin, recorded, version] = await settleAll([
+      const [history, version] = await settleAll([
         () =>
-          readRevisionOrigin(session, target.revisionSchema, target.graphId),
-        () => readRecordedClock(session, target.revisionSchema, target.graphId),
+          readRecordedHistory(session, target.revisionSchema, target.graphId),
         () => readActiveSchemaVersion(session, target.graphId),
       ]);
+      const { origin, instant: recorded } = history;
       const pointParts = parseRecordedInstant(point.recorded);
       const recordedParts =
         recorded === undefined ? undefined : parseRecordedInstant(recorded);
@@ -7743,6 +7779,11 @@ async function assertForkPointUnchanged<G extends GraphDef>(
           { details: { forkPointBase: point.base } },
         );
       }
+      assertForkPointNotErased(
+        point,
+        pointParts.revision,
+        history.erasureFloor,
+      );
     }
     return;
   }

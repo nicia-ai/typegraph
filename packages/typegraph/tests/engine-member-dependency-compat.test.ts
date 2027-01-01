@@ -65,6 +65,33 @@ describe("engine member dependency compatibility", () => {
     expect(ensureRecordedAnchorRetentionStorage).not.toHaveBeenCalled();
   });
 
+  it("accepts base-schema deps without the erasure floor and refuses version-10 adoption naming it", async () => {
+    const writeVersion = vi.fn((version: number) => Promise.resolve(version));
+    const deps: CreateBaseSchemaMembersDeps = {
+      baseSchemaVersionsTableDdl: "CREATE TABLE versions",
+      ensureTable: () => Promise.resolve(),
+      executeDdl: () => Promise.resolve(),
+      generateDdl: () => [],
+      readVersion: () => Promise.resolve(9),
+      writeVersion,
+      ensureGraphTemplatesTable: () => Promise.resolve(),
+      fencesTableDdl: "CREATE TABLE fences",
+      ensureEdgeMatchIdentityStorage: () => Promise.resolve(),
+      sinceIndexDdl: [],
+    };
+
+    await expect(
+      createBaseSchemaMembers(deps).adoptBaseSchema(),
+    ).rejects.toMatchObject({
+      code: "CONFIGURATION_ERROR",
+      details: {
+        missingDependencies: ["ensureRecordedErasureFloorStorage"],
+        adoptionVersion: 10,
+      },
+    });
+    expect(writeVersion).not.toHaveBeenCalled();
+  });
+
   it("accepts legacy identity deps and refuses journal setup before partial DDL", async () => {
     const ensureTable = vi.fn((_ddl: string): Promise<void> =>
       Promise.resolve(),

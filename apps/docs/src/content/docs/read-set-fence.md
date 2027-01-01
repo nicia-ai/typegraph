@@ -86,7 +86,7 @@ change counts, including one that was later reversed.
 |---------|---------|------------|
 | Resolves | No declared scope changed | Write |
 | [`ReadSetChangedError`](/errors/#readsetchangederror) | One or more scopes changed; `details.changes` lists each scope with its changed node and edge keys (see [Reported keys](#reported-keys)) | Re-read and retry with a new anchor |
-| [`ReadSetUnverifiableError`](/errors/#readsetunverifiableerror) | The lineage source could not prove the span: an unknown anchor, an anchor from before `store.clear()`, or a revision that left no evidence | Retrying with the same anchor cannot succeed. Take a new anchor and re-read |
+| [`ReadSetUnverifiableError`](/errors/#readsetunverifiableerror) | The lineage source could not prove the span: an unknown anchor, an anchor from before `store.clear()` or before the graph's [erasure floor](/backend-setup/#base-schema-version-10-the-erasure-floor), or a revision that left no evidence | Retrying with the same anchor cannot succeed. Take a new anchor and re-read |
 | `UnsupportedBackendCapabilityError` | The store cannot provide what the fence needs; `details.capability` names it | See below |
 
 The capability refusals, all raised with `operation: "tx.assertUnchangedSince()"`:

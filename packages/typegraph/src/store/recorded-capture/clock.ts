@@ -84,6 +84,12 @@ import {
   retainAnchorStatement,
 } from "./commit-statements";
 import {
+  decodeErasureFloor,
+  type ErasureFloor,
+  recordedErasureFloorValue,
+  type RecordedHistoryMark,
+} from "./erasure-floor";
+import {
   assertRecordedCaptureIsolation,
   assertRecordedCaptureTransactionIsolation,
   executeStatement,
@@ -102,25 +108,35 @@ export type RevisionOriginState = Readonly<{
 type RecordedClockState = Readonly<{
   clock: ClockRow | undefined;
   originRow: RevisionOriginRow | undefined;
+  erasureFloor: ErasureFloor | undefined;
 }>;
 
-/** One clock/origin observation; presence is separate from persisted values. */
+/**
+ * One clock/origin observation; presence is separate from persisted values.
+ * Only a consumer of recorded history asks for the erasure floor.
+ */
 async function readRecordedClockState(
   target: Pick<GraphBackend, "execute">,
   schema: SqlSchema,
   graphId: string,
+  observes: "clock" | "clock-and-erasure-floor" = "clock",
 ): Promise<RecordedClockState> {
+  const erasureFloorColumn =
+    observes === "clock" ?
+      sql``
+    : sql`, ${recordedErasureFloorValue(schema, graphId)} AS history_erasure_floor`;
   const [row] = await target.execute<
     ClockRow &
       RevisionOriginRow &
       Readonly<{
         clock_graph_id: unknown;
         origin_graph_id: unknown;
+        history_erasure_floor?: unknown;
       }>
   >(
     asCompiledReadRowsSql(sql`
       SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at,
-        origins.graph_id AS origin_graph_id, origins.origin
+        origins.graph_id AS origin_graph_id, origins.origin${erasureFloorColumn}
       FROM (SELECT 1) seed
       LEFT JOIN ${schema.recordedClockTable} clock ON clock.graph_id = ${graphId}
       LEFT JOIN ${schema.revisionOriginsTable} origins ON origins.graph_id = ${graphId}
@@ -129,6 +145,7 @@ async function readRecordedClockState(
   return {
     clock: typeof row?.clock_graph_id === "string" ? row : undefined,
     originRow: typeof row?.origin_graph_id === "string" ? row : undefined,
+    erasureFloor: decodeErasureFloor(row?.history_erasure_floor, graphId),
   };
 }
 
@@ -971,7 +988,61 @@ export async function readRecordedClock(
   schema: SqlSchema,
   graphId: string,
 ): Promise<RecordedInstant | undefined> {
-  const state = await readRecordedClockState(target, schema, graphId);
+  return recordedClockInstant(
+    await readRecordedClockState(target, schema, graphId),
+    schema,
+    graphId,
+  );
+}
+
+/**
+ * {@link readRecordedClock} with the graph's origin and erasure floor, in one
+ * statement: what a consumer of recorded history judges an anchor by.
+ */
+export async function readRecordedHistory(
+  target: Pick<StatementBackend, "execute">,
+  schema: SqlSchema,
+  graphId: string,
+): Promise<
+  RecordedHistoryMark & Readonly<{ instant: RecordedInstant | undefined }>
+> {
+  const state = await readRecordedClockState(
+    target,
+    schema,
+    graphId,
+    "clock-and-erasure-floor",
+  );
+  return {
+    origin: revisionOriginFromRow(state.originRow, graphId),
+    erasureFloor: state.erasureFloor,
+    instant: await recordedClockInstant(state, schema, graphId),
+  };
+}
+
+/** The graph's erasure floor as an instant of its current origin. */
+export async function readRecordedErasureFloor(
+  target: GraphBackend,
+  schema: SqlSchema,
+  graphId: string,
+): Promise<RecordedInstant | undefined> {
+  const { origin, erasureFloor } = await readRecordedHistory(
+    target,
+    schema,
+    graphId,
+  );
+  if (origin === undefined || erasureFloor === undefined) return undefined;
+  return createRecordedInstant(
+    erasureFloor.revision,
+    erasureFloor.recordedAt,
+    await recordedAnchorOwner(schema, origin),
+  );
+}
+
+async function recordedClockInstant(
+  state: RecordedClockState,
+  schema: SqlSchema,
+  graphId: string,
+): Promise<RecordedInstant | undefined> {
   if (state.clock === undefined || state.originRow === undefined)
     return undefined;
   const parts = recordedClockParts(state.clock);
@@ -1189,7 +1260,7 @@ async function initializeRevisionOriginRow(
  * one minted before the clear.
  */
 export async function resetRevisionOrigin(
-  target: RecordedClockBackend,
+  target: StatementBackend,
   schema: SqlSchema,
   graphId: string,
 ): Promise<void> {

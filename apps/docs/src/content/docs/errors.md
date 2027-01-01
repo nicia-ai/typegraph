@@ -2823,8 +2823,9 @@ Re-read the inputs and retry with a new anchor. See [Refusing a Write Whose Inpu
 ### `ReadSetUnverifiableError`
 
 Thrown by `tx.assertUnchangedSince()` when the lineage source cannot prove what
-changed since the anchor: an unknown anchor, one from before `store.clear()`, or
-a span containing a revision that left no evidence. Retrying with the same anchor
+changed since the anchor: an unknown anchor, one from before `store.clear()` or
+before the graph's [erasure floor](/backend-setup/#base-schema-version-10-the-erasure-floor),
+or a span containing a revision that left no evidence. Retrying with the same anchor
 cannot succeed; take a new anchor and re-read.
 
 ## Error Handling Patterns

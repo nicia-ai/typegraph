@@ -158,12 +158,18 @@ export {
   lockRecordedGraphWriteOfAdoption,
   readNextRecordedRevision,
   readRecordedClock,
+  readRecordedErasureFloor,
+  readRecordedHistory,
   readRevisionOrigin,
   recordedClockAdvisoryLockSql,
   recordedGraphWriteAdvisoryLockSql,
   recordedGraphWriteLockWrites,
   resetRevisionOrigin,
 } from "./recorded-capture/clock";
+export {
+  type ErasureFloor,
+  precedesErasureFloor,
+} from "./recorded-capture/erasure-floor";
 export { closeRecordedHardDeletedKind } from "./recorded-capture/flush";
 export {
   assertRecordedCaptureTransactionIsolation,

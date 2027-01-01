@@ -102,6 +102,16 @@ export const BASE_SCHEMA_RELEASES = [
         "41593e08cc5e3b8f15077f705ece8def6b24e8f344d4dad95b879227cb3c81da",
     },
   },
+  {
+    version: 10,
+    id: "recorded-erasure-floor",
+    orderedShapeDigests: {
+      postgres:
+        "c12bfce6ce7c001b4eda931629ee10e7ad65edfec13d53bc4f054dd8ae6c36a9",
+      sqlite:
+        "8eb0e020ba9192c017f5896271149e5f0d4679192a9eb173ba1f20aa7dc20e25",
+    },
+  },
 ] as const;
 
 function currentBaseSchemaVersion(): number {

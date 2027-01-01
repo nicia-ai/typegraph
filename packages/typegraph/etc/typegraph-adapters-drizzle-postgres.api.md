@@ -1564,6 +1564,23 @@ export function createPostgresTables(names?: Partial<PostgresTableNames>, option
                 identity: undefined;
                 generated: undefined;
             }, {}, {}>;
+            erasureFloor: drizzle_orm_pg_core.PgColumn<{
+                name: "erasure_floor";
+                tableName: string;
+                dataType: "string";
+                columnType: "PgText";
+                data: string;
+                driverParam: string;
+                notNull: false;
+                hasDefault: false;
+                isPrimaryKey: false;
+                isAutoincrement: false;
+                hasRuntimeDefault: false;
+                enumValues: [string, ...string[]];
+                baseColumn: never;
+                identity: undefined;
+                generated: undefined;
+            }, {}, {}>;
         };
         dialect: "pg";
     }>;
@@ -6402,6 +6419,23 @@ export const recordedClock: drizzle_orm_pg_core.PgTableWithColumns<{
             identity: undefined;
             generated: undefined;
         }, {}, {}>;
+        erasureFloor: drizzle_orm_pg_core.PgColumn<{
+            name: "erasure_floor";
+            tableName: string;
+            dataType: "string";
+            columnType: "PgText";
+            data: string;
+            driverParam: string;
+            notNull: false;
+            hasDefault: false;
+            isPrimaryKey: false;
+            isAutoincrement: false;
+            hasRuntimeDefault: false;
+            enumValues: [string, ...string[]];
+            baseColumn: never;
+            identity: undefined;
+            generated: undefined;
+        }, {}, {}>;
     };
     dialect: "pg";
 }>;
@@ -8686,6 +8720,23 @@ export const tables: {
             }, {}, {}>;
             anchorRetention: drizzle_orm_pg_core.PgColumn<{
                 name: "anchor_retention";
+                tableName: string;
+                dataType: "string";
+                columnType: "PgText";
+                data: string;
+                driverParam: string;
+                notNull: false;
+                hasDefault: false;
+                isPrimaryKey: false;
+                isAutoincrement: false;
+                hasRuntimeDefault: false;
+                enumValues: [string, ...string[]];
+                baseColumn: never;
+                identity: undefined;
+                generated: undefined;
+            }, {}, {}>;
+            erasureFloor: drizzle_orm_pg_core.PgColumn<{
+                name: "erasure_floor";
                 tableName: string;
                 dataType: "string";
                 columnType: "PgText";

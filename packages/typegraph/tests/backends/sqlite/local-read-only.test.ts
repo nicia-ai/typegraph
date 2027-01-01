@@ -175,6 +175,7 @@ const STORE_READ_METHODS = [
   "recordedNodeGetById",
   "recordedNodeGetByIds",
   "recordedNodeScan",
+  "recordedErasureFloor",
   "recordedNow",
   "recordedReadOwner",
   "refreshSchema",

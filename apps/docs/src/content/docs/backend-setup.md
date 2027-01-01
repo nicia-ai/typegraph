@@ -1445,6 +1445,50 @@ including tombstones. Export the affected edges, hard-delete them, publish the
 new schema, and import them again so every row receives a key under the new
 declaration.
 
+### Base-schema version 10: the erasure floor
+
+Version 10 adds one nullable TEXT column, `erasure_floor`, to the recorded clock
+(`typegraph_recorded_clock`, or its configured name). It holds the instant of the last commit that
+removed recorded history of the graph. It is NULL for every graph today: no operation of this
+release erases recorded history, and the adoption does not infer an earlier removal. The column
+ships first so that every process that reasons from recorded history honours it before anything can
+set it.
+
+Where the column holds an instant, an anchor before it no longer proves what changed since:
+
+- `store.changesSince(anchor)` answers `{ kind: "unbounded" }`;
+- `tx.assertUnchangedSince(anchor, ...)` throws `ReadSetUnverifiableError`;
+- `mergeIncremental()` and `planMergeIncremental()` refuse the fork point with
+  `BaseVersionMismatchError` and `details.reason === "recorded-fork-point-erased"`, when they start
+  and again in the commit's transaction;
+- a merge compares a branch in full instead of pruning its diff.
+
+Anchors at the instant or after it are unaffected. `store.recordedErasureFloor()` returns the
+instant, or `undefined`.
+
+`createStoreWithSchema()`, `createAdapterStoreWithSchema()` and `backend.adoptBaseSchema()` adopt the
+column in place, and the managed libSQL factory adopts on open. Adding a nullable column rewrites no
+rows. On PostgreSQL the `ALTER` takes the clock table's exclusive lock under the same one-second
+bound as [version 9's](#allocation-retention-watermark), and raises `BaseSchemaAdoptionTimeoutError`
+when it cannot get it. Externally managed DDL applies this statement and then advances the marker to
+10 with the monotonic `INSERT ... ON CONFLICT` shown above:
+
+```sql
+ALTER TABLE "typegraph_recorded_clock" ADD COLUMN "erasure_floor" TEXT;
+```
+
+Custom profiles supply the adoption step as `ensureRecordedErasureFloorStorage` (see
+[Base-schema adoption DDL](/backend-authoring/#base-schema-adoption-ddl-baseschemaruntime)).
+
+A database that has not adopted version 10 reads as one without an erasure, and a plain
+`createStore()` keeps working on it. Verified-schema loading, graph-template entry points, pruning
+and working-copy cloning refuse it with `BaseSchemaMigrationError` until it is adopted.
+
+Advancing the marker to 10 is one-way. A release that knows only version 9 or lower refuses such a
+database on those same entry points, but its plain `createStore()` does not read the marker. It keeps
+reading and writing, leaves the column as it is, and does not honour it. Upgrade every process that
+shares the database before you use a release that can erase history.
+
 ### Base-schema version 9: allocation retention and the identity transition log
 
 Version 9 is one release with two parts: a nullable retention column on the recorded clock, and

@@ -230,6 +230,7 @@ import {
 } from "../raw-sql-release-view";
 import {
   RECORDED_ANCHOR_RETENTION_COLUMN,
+  RECORDED_ERASURE_FLOOR_COLUMN,
   recordedAnchorAdoptionTimeoutBudget,
 } from "../recorded-storage";
 import { REVISION_JOURNAL_ENTITY } from "../revision-journal";
@@ -338,7 +339,8 @@ import {
   generatePostgresEdgeMatchIdentityUpgradeDDL,
   postgresContributions,
   postgresIdentifierRegclassName,
-  postgresRecordedAnchorRetentionAdoptionDDL,
+  postgresRecordedClockColumnAdoptionDDL,
+  type RecordedClockAddedColumn,
 } from "./ddl";
 import {
   type BaseSchemaRuntime,
@@ -2485,6 +2487,58 @@ function buildPostgresEngineProfileInternal(
     // so this profile supplies no `copyContributionMarkers` dep.
   };
 
+  async function ensureRecordedClockColumn(
+    column: RecordedClockAddedColumn,
+    clockProvisioned: boolean,
+  ): Promise<void> {
+    const tableName = getTableName(tables.recordedClock);
+    const relation =
+      allocationSchema === undefined ?
+        postgresIdentifierRegclassName(tableName)
+      : `${postgresIdentifierRegclassName(allocationSchema)}.${postgresIdentifierRegclassName(tableName)}`;
+    // Existing storage needs no DDL. Missing storage uses a bounded queued
+    // ALTER, allowing it to make progress through overlapping writers.
+    const readStorage = async () => {
+      const [storage] = await executionAdapter.execute<{
+        table_name?: unknown;
+        has_column?: unknown;
+      }>(portableSql`
+        SELECT to_regclass(${relation}) AS table_name,
+          EXISTS (SELECT 1 FROM pg_attribute
+            WHERE attrelid=to_regclass(${relation})
+              AND attname=${column} AND NOT attisdropped) AS has_column
+      `);
+      return storage;
+    };
+    const storage = await readStorage();
+    if (storage?.has_column === true) return;
+    if (!clockProvisioned && typeof storage?.table_name !== "string") {
+      await executeConcurrentCreateDdl(
+        generatePgCreateTableSQL(tables.recordedClock),
+      );
+      const createdStorage = await readStorage();
+      if (createdStorage?.has_column === true) return;
+    }
+    try {
+      const ddl = postgresRecordedClockColumnAdoptionDDL(tableName, column);
+      if (isPostgresTransactionHandle(db)) {
+        // Savepoint rollback restores both the caller's session and GUC after a timeout.
+        await withConcurrentCreateRetry(() =>
+          openPostgresEngineTransaction(db, async (transaction) => {
+            await bindSchemaWriteSessionToAllocation(transaction);
+            await transactionHandleDispatch(transaction).execute(sql.raw(ddl));
+          }),
+        );
+      } else {
+        await executeConcurrentCreateDdl(ddl);
+      }
+    } catch (error) {
+      const waitBudgetMs = recordedAnchorAdoptionTimeoutBudget(error);
+      if (waitBudgetMs === undefined) throw error;
+      throw new BaseSchemaAdoptionTimeoutError(tableName, waitBudgetMs, error);
+    }
+  }
+
   // Deps for `createBaseSchemaMembers`, beyond `ensureTable`/`executeDdl`/
   // `generateDdl` (`provisioning`) and `ensureGraphTemplatesTable` (from the
   // graph-template member group `createSqlBackend` builds first).
@@ -2497,60 +2551,16 @@ function buildPostgresEngineProfileInternal(
     ensureEdgeMatchIdentityStorage,
     fencesTableDdl: generatePgCreateTableSQL(tables.fences),
     storeOperationsDdl: [generatePgCreateTableSQL(tables.storeOperations)],
-    async ensureRecordedAnchorRetentionStorage(clockProvisioned) {
-      const tableName = getTableName(tables.recordedClock);
-      const relation =
-        allocationSchema === undefined ?
-          postgresIdentifierRegclassName(tableName)
-        : `${postgresIdentifierRegclassName(allocationSchema)}.${postgresIdentifierRegclassName(tableName)}`;
-      // Existing storage needs no DDL. Missing storage uses a bounded queued
-      // ALTER, allowing it to make progress through overlapping writers.
-      const readStorage = async () => {
-        const [storage] = await executionAdapter.execute<{
-          table_name?: unknown;
-          has_retention?: unknown;
-        }>(portableSql`
-          SELECT to_regclass(${relation}) AS table_name,
-            EXISTS (SELECT 1 FROM pg_attribute
-              WHERE attrelid=to_regclass(${relation})
-                AND attname=${RECORDED_ANCHOR_RETENTION_COLUMN} AND NOT attisdropped) AS has_retention
-        `);
-        return storage;
-      };
-      const storage = await readStorage();
-      if (storage?.has_retention === true) return;
-      if (!clockProvisioned && typeof storage?.table_name !== "string") {
-        await executeConcurrentCreateDdl(
-          generatePgCreateTableSQL(tables.recordedClock),
-        );
-        const createdStorage = await readStorage();
-        if (createdStorage?.has_retention === true) return;
-      }
-      try {
-        const ddl = postgresRecordedAnchorRetentionAdoptionDDL(tableName);
-        if (isPostgresTransactionHandle(db)) {
-          // Savepoint rollback restores both the caller's session and GUC after a timeout.
-          await withConcurrentCreateRetry(() =>
-            openPostgresEngineTransaction(db, async (transaction) => {
-              await bindSchemaWriteSessionToAllocation(transaction);
-              await transactionHandleDispatch(transaction).execute(
-                sql.raw(ddl),
-              );
-            }),
-          );
-        } else {
-          await executeConcurrentCreateDdl(ddl);
-        }
-      } catch (error) {
-        const waitBudgetMs = recordedAnchorAdoptionTimeoutBudget(error);
-        if (waitBudgetMs === undefined) throw error;
-        throw new BaseSchemaAdoptionTimeoutError(
-          tableName,
-          waitBudgetMs,
-          error,
-        );
-      }
-    },
+    ensureRecordedAnchorRetentionStorage: (clockProvisioned) =>
+      ensureRecordedClockColumn(
+        RECORDED_ANCHOR_RETENTION_COLUMN,
+        clockProvisioned,
+      ),
+    ensureRecordedErasureFloorStorage: (clockProvisioned) =>
+      ensureRecordedClockColumn(
+        RECORDED_ERASURE_FLOOR_COLUMN,
+        clockProvisioned,
+      ),
     recordedAnchorsDdl: [
       generatePgCreateTableSQL(tables.recordedAnchors),
       ...generatePgCreateIndexSQL(tables.recordedAnchors),
