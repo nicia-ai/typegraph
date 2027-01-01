@@ -135,17 +135,20 @@ async function revisionOf(store: EraseStore): Promise<number> {
   return recordedInstantRevision(requireDefined(await store.recordedNow()));
 }
 
-/** Ann in two versions, Bob, Cid, an edge each way for Ann and one without her. */
+/** Annalise in two versions, Bob, Cid, an edge each way for Annalise and one without her. */
 async function seedPeople(store: EraseStore): Promise<void> {
   const people = store.nodes.SePerson;
-  await people.create({ name: "Ann", email: "ann@x" }, { id: personId("ann") });
+  await people.create(
+    { name: "Annalise", email: "annalise@x" },
+    { id: personId("annalise") },
+  );
   await people.create({ name: "Bob", email: "bob@x" }, { id: personId("bob") });
   await people.create({ name: "Cid", email: "cid@x" }, { id: personId("cid") });
   await store.edges.seKnows.create(
-    person("ann"),
+    person("annalise"),
     person("bob"),
     { since: "2001" },
-    { id: "ann-bob" },
+    { id: "annalise-bob" },
   );
   await store.edges.seKnows.create(
     person("bob"),
@@ -155,11 +158,11 @@ async function seedPeople(store: EraseStore): Promise<void> {
   );
   await store.edges.seKnows.create(
     person("cid"),
-    person("ann"),
+    person("annalise"),
     { since: "2000" },
-    { id: "cid-ann" },
+    { id: "cid-annalise" },
   );
-  await people.update(personId("ann"), { name: "Ann Two" });
+  await people.update(personId("annalise"), { name: "Annalise Two" });
 }
 
 /** A backend whose transactions ask `decide` what becomes of each statement. */
@@ -207,8 +210,8 @@ export function registerStoreEraseIntegrationTests(
       const before = requireDefined(await store.recordedNow());
 
       const report: ErasureReport = await store.erase([
-        person("ann"),
-        person("ann"),
+        person("annalise"),
+        person("annalise"),
       ]);
 
       const floor = requireDefined(await store.recordedErasureFloor());
@@ -236,14 +239,14 @@ export function registerStoreEraseIntegrationTests(
         recordedEdges: 2,
         revisionChanges: 0,
       });
-      expect(JSON.stringify(report)).not.toContain("ann");
+      expect(JSON.stringify(report)).not.toContain("annalise");
 
       const past = store.asOfRecorded(before);
       expect(
-        await past.nodes.SePerson.getById(personId("ann")),
+        await past.nodes.SePerson.getById(personId("annalise")),
       ).toBeUndefined();
       expect(
-        await past.edges.seKnows.getById("ann-bob" as never),
+        await past.edges.seKnows.getById("annalise-bob" as never),
       ).toBeUndefined();
       // Everyone else's history is whole.
       expect(await past.nodes.SePerson.getById(personId("bob"))).toMatchObject({
@@ -254,17 +257,17 @@ export function registerStoreEraseIntegrationTests(
       ).toMatchObject({
         since: "2002",
       });
-      expect(JSON.stringify(await dumpGraph(store))).not.toMatch(/ann/i);
+      expect(JSON.stringify(await dumpGraph(store))).not.toMatch(/annalise/i);
     });
 
     it("erases a node that was hard-deleted earlier, and then finds nothing", async () => {
       await installJournal();
       const store = await createHistory();
       await seedPeople(store);
-      await store.nodes.SePerson.hardDelete(personId("ann"));
+      await store.nodes.SePerson.hardDelete(personId("annalise"));
       const deleted = await revisionOf(store);
 
-      const report = await store.erase([person("ann")]);
+      const report = await store.erase([person("annalise")]);
 
       expect(report).toMatchObject({
         subjects: { requested: 1, found: 1, cascadedParts: 0 },
@@ -281,58 +284,60 @@ export function registerStoreEraseIntegrationTests(
       // Nor any entry of an edge that was deleted with the node before.
       expect(report.removed.revisionChanges).toBeGreaterThanOrEqual(7);
       const erased = await dumpGraph(store);
-      expect(JSON.stringify(erased)).not.toMatch(/ann/i);
+      expect(JSON.stringify(erased)).not.toMatch(/annalise/i);
 
-      expect(await store.erase([person("ann"), person("nobody")])).toEqual({
-        ...report,
-        subjects: { requested: 2, found: 0, cascadedParts: 0 },
-        removed: {
-          nodes: 0,
-          edges: 0,
-          uniques: 0,
-          fulltext: 0,
-          recordedNodes: 0,
-          recordedEdges: 0,
-          revisionChanges: 0,
+      expect(await store.erase([person("annalise"), person("nobody")])).toEqual(
+        {
+          ...report,
+          subjects: { requested: 2, found: 0, cascadedParts: 0 },
+          removed: {
+            nodes: 0,
+            edges: 0,
+            uniques: 0,
+            fulltext: 0,
+            recordedNodes: 0,
+            recordedEdges: 0,
+            revisionChanges: 0,
+          },
         },
-      });
+      );
       expect(await dumpGraph(store)).toEqual(erased);
     });
 
     it("erases a soft-deleted node", async () => {
       const store = await createHistory();
       await seedPeople(store);
-      await store.nodes.SePerson.delete(personId("ann"));
+      await store.nodes.SePerson.delete(personId("annalise"));
 
-      const report = await store.erase([person("ann")]);
+      const report = await store.erase([person("annalise")]);
 
       expect(report.subjects.found).toBe(1);
-      expect(JSON.stringify(await dumpGraph(store))).not.toMatch(/ann/i);
+      expect(JSON.stringify(await dumpGraph(store))).not.toMatch(/annalise/i);
     });
 
     it("removes edge versions by endpoint, not by edge id", async () => {
       const store = await createHistory();
       await seedPeople(store);
-      // The id of Ann's edge is used again, between two others.
-      await store.edges.seKnows.hardDelete("ann-bob" as never);
+      // The id of Annalise's edge is used again, between two others.
+      await store.edges.seKnows.hardDelete("annalise-bob" as never);
       await store.edges.seKnows.create(
         person("cid"),
         person("bob"),
         { since: "2003" },
-        { id: "ann-bob" },
+        { id: "annalise-bob" },
       );
       const before = requireDefined(await store.recordedNow());
 
-      const report = await store.erase([person("ann")]);
+      const report = await store.erase([person("annalise")]);
 
       expect(report.removed).toMatchObject({ edges: 1, recordedEdges: 2 });
       expect(
         await store
           .asOfRecorded(before)
-          .edges.seKnows.getById("ann-bob" as never),
+          .edges.seKnows.getById("annalise-bob" as never),
       ).toMatchObject({ since: "2003" });
       expect(
-        await store.edges.seKnows.getById("ann-bob" as never),
+        await store.edges.seKnows.getById("annalise-bob" as never),
       ).toMatchObject({ since: "2003" });
     });
 
@@ -348,20 +353,22 @@ export function registerStoreEraseIntegrationTests(
           );
         }
       };
-      await seedAlbum("lp1");
-      await seedAlbum("lp2");
-      await seedAlbum("lp3");
+      await seedAlbum("longplay1");
+      await seedAlbum("longplay2");
+      await seedAlbum("longplay3");
       const before = requireDefined(await store.recordedNow());
 
-      const cascaded = await store.erase([{ kind: "SeAlbum", id: "lp1" }]);
+      const cascaded = await store.erase([
+        { kind: "SeAlbum", id: "longplay1" },
+      ]);
       expect(cascaded).toMatchObject({
         subjects: { requested: 1, found: 1, cascadedParts: 2 },
         removed: { nodes: 3, edges: 2, recordedNodes: 3, recordedEdges: 2 },
       });
 
       const named = await store.erase([
-        { kind: "SeTrack", id: "lp2-a" },
-        { kind: "SeAlbum", id: "lp2" },
+        { kind: "SeTrack", id: "longplay2-a" },
+        { kind: "SeAlbum", id: "longplay2" },
       ]);
       expect(named).toMatchObject({
         subjects: { requested: 2, found: 2, cascadedParts: 1 },
@@ -369,9 +376,9 @@ export function registerStoreEraseIntegrationTests(
       });
 
       const dump = JSON.stringify(await dumpGraph(store));
-      expect(dump).not.toMatch(/lp[12]/);
+      expect(dump).not.toMatch(/longplay[12]/);
       const past = store.asOfRecorded(before);
-      for (const id of ["lp3-a", "lp3-b"])
+      for (const id of ["longplay3-a", "longplay3-b"])
         expect(await past.nodes.SeTrack.getById(id as never)).toBeDefined();
     });
 
@@ -379,21 +386,21 @@ export function registerStoreEraseIntegrationTests(
       const store = await createHistory();
       await seedPeople(store);
       const before = requireDefined(await store.lineageRevisionNow());
-      await store.erase([person("ann")]);
+      await store.erase([person("annalise")]);
       const after = requireDefined(await store.lineageRevisionNow());
       await store.nodes.SePerson.create(
-        { name: "Another Ann", email: "ann@x" },
-        { id: personId("ann") },
+        { name: "Another Annalise", email: "annalise@x" },
+        { id: personId("annalise") },
       );
 
       expect(await store.changesSince(before)).toEqual({ kind: "unbounded" });
       expect(await store.changesSince(after)).toMatchObject({
         kind: "keys",
-        nodes: [{ kind: "SePerson", id: "ann" }],
+        nodes: [{ kind: "SePerson", id: "annalise" }],
       });
-      expect(await store.nodes.SePerson.getById(personId("ann"))).toMatchObject(
-        { name: "Another Ann" },
-      );
+      expect(
+        await store.nodes.SePerson.getById(personId("annalise")),
+      ).toMatchObject({ name: "Another Annalise" });
     });
 
     it("erases the history of a kind the graph no longer declares, and refuses its live rows", async () => {
@@ -429,18 +436,18 @@ export function registerStoreEraseIntegrationTests(
       await seedPeople(tracked);
       // One edge is gone when history starts. The other is deleted after, as it
       // was, so no version of it is recorded either.
-      await tracked.edges.seKnows.hardDelete("ann-bob" as never);
+      await tracked.edges.seKnows.hardDelete("annalise-bob" as never);
       const store = (await context.createHistoryStore(
         graph,
       )) as unknown as EraseStore;
-      await store.nodes.SePerson.hardDelete(personId("ann"));
+      await store.nodes.SePerson.hardDelete(personId("annalise"));
 
-      const report = await store.erase([person("ann")]);
+      const report = await store.erase([person("annalise")]);
 
       const { revisionChanges: entries = [], ...others } =
         await dumpGraph(store);
-      expect(JSON.stringify(others)).not.toMatch(/ann/i);
-      const left = entries.filter((entry) => /ann/i.test(entry));
+      expect(JSON.stringify(others)).not.toMatch(/annalise/i);
+      const left = entries.filter((entry) => /annalise/i.test(entry));
       expect(left.length).toBeGreaterThan(0);
       expect(left.every((entry) => entry.includes("seKnows"))).toBe(true);
       expect(report.notReached).toEqual([
@@ -461,11 +468,11 @@ export function registerStoreEraseIntegrationTests(
             target: await captureStoreOperationTarget(store),
             idempotencyKey: "rename",
             metadata: {},
-            mutation: { name: "Ann Three" },
+            mutation: { name: "Annalise Three" },
           },
           async (tx) => {
-            await tx.nodes.SePerson.update(personId("ann"), {
-              name: "Ann Three",
+            await tx.nodes.SePerson.update(personId("annalise"), {
+              name: "Annalise Three",
             });
             return {};
           },
@@ -478,14 +485,14 @@ export function registerStoreEraseIntegrationTests(
       await persistProvenanceRecords(sidecar, store.graphId, [
         {
           role: "node",
-          canonicalId: "ann",
+          canonicalId: "annalise",
           canonicalKind: "SePerson",
           branchId: asBranchId("branch"),
-          sourceId: "ann",
+          sourceId: "annalise",
         },
       ]);
 
-      const { notReached } = await store.erase([person("ann")]);
+      const { notReached } = await store.erase([person("annalise")]);
 
       expect(notReached).toEqual([
         { place: "storeOperations", count: 1 },
@@ -512,7 +519,7 @@ export function registerStoreEraseIntegrationTests(
         { history: true },
       );
 
-      await expect(failing.erase([person("ann")])).rejects.toThrow(
+      await expect(failing.erase([person("annalise")])).rejects.toThrow(
         "injected failure",
       );
 
@@ -538,7 +545,7 @@ export function registerStoreEraseIntegrationTests(
         { history: true },
       );
 
-      await expect(skipping.erase([person("ann")])).rejects.toMatchObject({
+      await expect(skipping.erase([person("annalise")])).rejects.toMatchObject({
         code: "DATABASE_OPERATION_ERROR",
         details: { operation: "erase" },
       });
@@ -569,7 +576,7 @@ export function registerStoreEraseIntegrationTests(
         connection.reset();
 
         await expect(
-          store.erase([person("ann"), { kind: "SeVault", id: "vault" }]),
+          store.erase([person("annalise"), { kind: "SeVault", id: "vault" }]),
         ).rejects.toThrow(RestrictedDeleteError);
 
         expect(
@@ -601,12 +608,12 @@ export function registerStoreEraseIntegrationTests(
       const identity = await context.createHistoryStore(identityGraph);
 
       for (const store of [live, plain]) {
-        await expect(store.erase([person("ann")])).rejects.toMatchObject({
+        await expect(store.erase([person("annalise")])).rejects.toMatchObject({
           constructor: ConfigurationError,
           details: { code: "ERASURE_REQUIRES_HISTORY" },
         });
       }
-      await expect(identity.erase([person("ann")])).rejects.toMatchObject({
+      await expect(identity.erase([person("annalise")])).rejects.toMatchObject({
         constructor: ConfigurationError,
         details: { code: "ERASURE_IDENTITY_UNSUPPORTED" },
       });
@@ -633,7 +640,7 @@ export function registerStoreEraseIntegrationTests(
       );
 
       const outcome = await snapshot
-        .erase([person("ann")])
+        .erase([person("annalise")])
         .then((report) => report.subjects.found, String);
       // SQLite has one writer at a time: the transaction reads what the last
       // one left. Elsewhere capture, which has the same rule, refuses first.
