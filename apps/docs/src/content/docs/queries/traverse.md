@@ -335,10 +335,16 @@ You can combine both options:
 .traverse("knows", "e", { expand: "all" })
 ```
 
+`expand: "all"` repeats `implies` and `inverseOf` until a fixpoint, so chains
+such as `inverseOf(A, B)`, `implies(C, B)`, and `inverseOf(C, D)` also traverse
+`D` in the forward direction (while `"inverse"` remains a single inverse step
+and `"implying"` never flips direction).
+
 :::note[Default expansion mode]
-The default expansion mode is `"inverse"`, meaning traversals automatically include inverse edge kinds
+The default expansion mode for `traverse()` is `"inverse"`, meaning traversals automatically include inverse edge kinds
 from your ontology. To opt out for a single traversal, pass `expand: "none"`. To change the default
-for all traversals, set `queryDefaults.traversalExpansion` in `createStore` options.
+for all traversals, set `queryDefaults.traversalExpansion` in `createStore` options. (Graph algorithms on
+`store.algorithms` default to `expand: "none"` and do not inherit `queryDefaults.traversalExpansion`.)
 :::
 
 ## Composition Traversals
