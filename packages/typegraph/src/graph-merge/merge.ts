@@ -107,7 +107,7 @@ import {
 } from "./base-version";
 import { blockNodes } from "./blocking";
 import type { CandidateIdentityScope } from "./candidate-identity-closure";
-import { canonicalizeProps, edgeStateSignature } from "./canonical-props";
+import { canonicalizeProps } from "./canonical-props";
 import type { CanonicalEntity, ClusterMember } from "./canonicalize";
 import {
   BASE_PROVENANCE_BRANCH,
@@ -277,10 +277,15 @@ import type {
   StagingSet,
 } from "./staging";
 import { stageBranches } from "./staging";
-import type {
-  ModifiedNode,
-  StateDiffBaseReader,
-  ValidWindow,
+import {
+  type EdgeRow,
+  edgeRowSignature,
+  fetchEdgesByIds,
+  fetchNodesByIds,
+  type ModifiedNode,
+  nodeRowSignature,
+  type StateDiffBaseReader,
+  type ValidWindow,
 } from "./state-diff";
 import type { ReconcileClusterInput } from "./type-reconcile";
 import { mostSpecificCommonKind, reconcileTypes } from "./type-reconcile";
@@ -4934,10 +4939,6 @@ async function resolveMerge<G extends GraphDef, Output>(
       identityGuard = built.probe;
     }
 
-    const inheritedBaselines =
-      baseReader === undefined && explicitPruneTo === undefined ?
-        undefined
-      : await capturePlannedTargetBaselines(target, plan, staging);
     const incrementalGuard =
       incremental === undefined ? undefined : (
         ({
@@ -4951,10 +4952,14 @@ async function resolveMerge<G extends GraphDef, Output>(
           plannedBaseMatchKeys: new Set(
             baseMembers.map((member) => mergeKeyOf(member)),
           ),
-          targetNodeVersions:
-            inheritedBaselines?.nodes ?? staging.targetNodeVersions,
-          targetEdgeSignatures:
-            inheritedBaselines?.edges ?? staging.targetEdgeSignatures,
+          targetBaselines: await capturePlannedTargetBaselines(
+            target,
+            plan,
+            staging,
+            baseReader === undefined && explicitPruneTo === undefined ?
+              "every-row"
+            : "changed-rows",
+          ),
         } satisfies IncrementalCommitGuard<G>)
       );
 
@@ -7309,22 +7314,8 @@ type IncrementalCommitGuard<G extends GraphDef> = Readonly<{
    * {@link assertForkPointUnchanged}).
    */
   forkPoint: ForkPointPrecondition<G>;
-  /**
-   * `(kind, id) -> version` for every committed target node observed while
-   * planning (the target-branch diff enumeration). The commit-time guard
-   * re-reads the rows the plan writes OR deletes and refuses if any inherited
-   * row's version advanced in the plan→commit window — a concurrent write the
-   * stale plan would otherwise overwrite (lost update).
-   */
-  targetNodeVersions: ReadonlyMap<MergeKey, number>;
-  /**
-   * `(kind, id) -> content signature` for every committed target edge observed
-   * while planning. The edge-half analogue of {@link targetNodeVersions}: edges
-   * have no version, so the guard fingerprints their mergeable content
-   * (endpoints, liveness, canonical props) and refuses if the fingerprint of an
-   * edge the plan upserts OR deletes drifted in the plan→commit window.
-   */
-  targetEdgeSignatures: ReadonlyMap<MergeKey, string>;
+  /** What the plan read in the committed rows it writes or deletes. */
+  targetBaselines: TargetBaselines;
   /**
    * The plan-time identity probe: the bare ids probed, the live peer keys
    * observed, per-seed class fingerprints, and the negative-ledger
@@ -7470,149 +7461,90 @@ function plannedEdgeRefs<G extends GraphDef>(
   ];
 }
 
-/** Historical pruning enumerates changed rows only; fetch any other plan writes by id. */
+/** A committed target row as one read found it. Only a node has a version. */
+type ObservedRow = Readonly<{ signature: string; version?: number }>;
+
+/**
+ * Each committed target row a plan writes or deletes, as the plan read it. Every
+ * such `(kind, id)` has an entry, `undefined` for one the target did not hold.
+ */
+type TargetBaselines = Readonly<{
+  nodes: ReadonlyMap<MergeKey, ObservedRow | undefined>;
+  edges: ReadonlyMap<MergeKey, ObservedRow | undefined>;
+}>;
+
+function observedNode(row: NodeRow): ObservedRow {
+  return { signature: nodeRowSignature(row), version: row.version };
+}
+
+function observedEdge(row: EdgeRow): ObservedRow {
+  return { signature: edgeRowSignature(row) };
+}
+
+/**
+ * Takes the baselines from the rows planning enumerated. Historical pruning
+ * enumerates changed rows only, so its remaining ones are fetched by id.
+ */
 async function capturePlannedTargetBaselines<G extends GraphDef>(
   target: Store<G>,
   plan: MergePlan<G>,
-  staged: Readonly<{
-    targetNodeVersions: ReadonlyMap<MergeKey, number>;
-    targetEdgeSignatures: ReadonlyMap<MergeKey, string>;
-  }>,
-): Promise<
-  Readonly<{
-    nodes: ReadonlyMap<MergeKey, number>;
-    edges: ReadonlyMap<MergeKey, string>;
-  }>
-> {
-  const nodes = new Map(staged.targetNodeVersions);
-  const edges = new Map(staged.targetEdgeSignatures);
-  const nodeCollections = target.nodes as unknown as TxNodes;
-  const edgeCollections = target.edges as unknown as TxEdges;
-  for (const [kind, ids] of bucketMissingRefsByKind(
-    plannedNodeRefs(plan),
-    nodes,
-  )) {
-    const rows = await nodeCollection(nodeCollections, kind).getByIds(
-      ids,
-      INCLUDE_TOMBSTONES,
-    );
-    for (const [index, id] of ids.entries()) {
-      const version = rows[index]?.meta.version;
-      if (version !== undefined) nodes.set(mergeKey(kind, id), version);
-    }
-  }
-  for (const [kind, ids] of bucketMissingRefsByKind(
-    plannedEdgeRefs(plan),
-    edges,
-  )) {
-    const rows = await edgeCollection(edgeCollections, kind).getByIds(
-      ids,
-      INCLUDE_TOMBSTONES,
-    );
-    for (const [index, id] of ids.entries()) {
-      const row = rows[index];
-      if (row === undefined) continue;
-      edges.set(
-        mergeKey(kind, id),
-        edgeStateSignature({
-          fromKind: row.fromKind,
-          fromId: row.fromId,
-          toKind: row.toKind,
-          toId: row.toId,
-          live: row.meta.deletedAt === undefined,
-          props: edgeProps(row),
-        }),
-      );
-    }
-  }
-  return { nodes, edges };
-}
-
-function bucketMissingRefsByKind(
-  refs: Iterable<InheritedTargetRef>,
-  present: MergeKeyMembership,
-): ReadonlyMap<string, readonly string[]> {
-  const missing = new Map<string, string[]>();
-  const seen = new Set<MergeKey>();
-  for (const ref of refs) {
-    const key = mergeKey(ref.kind, ref.id);
-    if (present.has(key) || seen.has(key)) continue;
-    seen.add(key);
-    const ids = missing.get(ref.kind) ?? [];
-    ids.push(ref.id);
-    missing.set(ref.kind, ids);
-  }
-  return missing;
-}
-
-/** Anything keyed by {@link MergeKey} that can answer a membership check. */
-type MergeKeyMembership = Readonly<{ has(key: MergeKey): boolean }>;
-
-/**
- * Buckets the plan's inherited-target mutations by kind, deduped by identity, for
- * a single batched re-read per kind. `identities` filters to the rows observed at
- * plan time (new rows the plan creates have no baseline and are skipped). Both a
- * write and a delete of the same identity collapse to one entry — either way the
- * row is re-checked once.
- */
-function bucketInheritedRefsByKind(
-  refs: Iterable<InheritedTargetRef>,
-  identities: MergeKeyMembership,
-): ReadonlyMap<string, readonly string[]> {
-  const seen = new Set<MergeKey>();
-  const idsByKind = new Map<string, string[]>();
-  for (const ref of refs) {
-    const identity = mergeKey(ref.kind, ref.id);
-    if (!identities.has(identity) || seen.has(identity)) {
-      continue;
-    }
-    seen.add(identity);
-    const bucket = idsByKind.get(ref.kind) ?? [];
-    bucket.push(ref.id);
-    idsByKind.set(ref.kind, bucket);
-  }
-  return idsByKind;
-}
-
-/**
- * The version-check (nodes) and signature-check (edges) halves of the
- * incremental TOCTOU guard share one skeleton — bucket refs by kind, batch-fetch
- * the current rows, compare each against its plan-time baseline, and throw on
- * the first mismatch. `Row` is the fetched row shape and `Expected` the
- * comparable baseline value (a node version or an edge content signature).
- */
-async function assertInheritedUnchanged<Row, Expected>(
-  args: Readonly<{
-    refs: readonly InheritedTargetRef[];
-    expected: ReadonlyMap<MergeKey, Expected>;
+  staged: Pick<StagingSet, "targetNodes" | "targetEdges">,
+  enumerated: "every-row" | "changed-rows",
+): Promise<TargetBaselines> {
+  async function capture<Row extends Readonly<{ id: string }>>(
+    refs: readonly InheritedTargetRef[],
+    observed: ReadonlyMap<MergeKey, Row>,
     fetchRows: (
       kind: string,
       ids: readonly string[],
-    ) => Promise<readonly (Row | undefined)[]>;
-    deriveValue: (row: Row | undefined) => Expected | undefined;
-    buildError: (
-      id: string,
-      kind: string,
-      expected: Expected,
-      current: Expected | undefined,
-    ) => Error;
-  }>,
-): Promise<void> {
-  if (args.expected.size === 0) {
-    return;
-  }
-  const idsByKind = bucketInheritedRefsByKind(args.refs, args.expected);
-  for (const [kind, ids] of idsByKind) {
-    const rows = await args.fetchRows(kind, ids);
-    for (const [index, id] of ids.entries()) {
-      const expected = requireDefined(args.expected.get(mergeKey(kind, id)));
-      const current = args.deriveValue(rows[index]);
-      if (current === expected) {
-        continue;
+    ) => Promise<readonly Row[]>,
+    observe: (row: Row) => ObservedRow,
+  ): Promise<ReadonlyMap<MergeKey, ObservedRow | undefined>> {
+    const baselines = new Map<MergeKey, ObservedRow | undefined>();
+    for (const [kind, ids] of bucketRefsByKind(refs)) {
+      const missing =
+        enumerated === "every-row" ?
+          []
+        : ids.filter((id) => !observed.has(mergeKey(kind, id)));
+      const fetched = new Map(
+        (await fetchRows(kind, missing)).map((row) => [row.id, row]),
+      );
+      for (const id of ids) {
+        const key = mergeKey(kind, id);
+        const row = observed.get(key) ?? fetched.get(id);
+        baselines.set(key, row === undefined ? undefined : observe(row));
       }
-      throw args.buildError(id, kind, expected, current);
     }
+    return baselines;
   }
+  const backend = storeBackend(target);
+  return {
+    nodes: await capture(
+      plannedNodeRefs(plan),
+      staged.targetNodes,
+      (kind, ids) => fetchNodesByIds(backend, target.graphId, kind, ids),
+      (row) => observedNode(row),
+    ),
+    edges: await capture(
+      plannedEdgeRefs(plan),
+      staged.targetEdges,
+      (kind, ids) => fetchEdgesByIds(backend, target.graphId, kind, ids),
+      (row) => observedEdge(row),
+    ),
+  };
+}
+
+/** The distinct ids of `refs`, by kind. */
+function bucketRefsByKind(
+  refs: readonly InheritedTargetRef[],
+): ReadonlyMap<string, readonly string[]> {
+  const idsByKind = new Map<string, Set<string>>();
+  for (const { kind, id } of refs) {
+    const ids = idsByKind.get(kind) ?? new Set<string>();
+    ids.add(id);
+    idsByKind.set(kind, ids);
+  }
+  return new Map([...idsByKind].map(([kind, ids]) => [kind, [...ids]]));
 }
 
 /**
@@ -7625,93 +7557,78 @@ async function assertInheritedUnchanged<Row, Expected>(
  * plan merged from.
  *
  * Covers every path that mutates a committed target row: node writes and node
- * deletions (checked by `version`), and edge upserts and edge deletions (checked
- * by content signature, since edges carry no version). For each, it re-reads the
- * committed row through the tx snapshot and refuses if it drifted (or vanished).
- * SERIALIZABLE + retry then re-plans against the now-committed value, exactly as
+ * deletions, edge upserts and edge deletions. For each, it re-reads the row
+ * through the tx snapshot and refuses unless it is what the plan read: absent,
+ * or a row with the same signature ({@link nodeRowSignature}). A row the plan
+ * did not find counts too. The id may have been deleted before planning and
+ * created again after it, and the plan then deletes or writes a row nobody has
+ * compared. SERIALIZABLE + retry then re-plans against the now-committed value, exactly as
  * the snapshot path's {@link assertTargetUnchanged} does for full-graph drift.
  */
 async function assertInheritedTargetUnchanged<G extends GraphDef>(
-  nodesApi: TxNodes,
-  edgesApi: TxEdges,
-  guard: IncrementalCommitGuard<G>,
+  target: Store<G>,
+  session: OperationBackend,
+  { targetBaselines }: IncrementalCommitGuard<G>,
   plan: MergePlan<G>,
 ): Promise<void> {
-  // Disjoint collections (nodes vs. edges) with no shared state — safe to run
-  // concurrently.
-  await settleAll([
-    () => assertInheritedNodesUnchanged(nodesApi, guard, plan),
-    () => assertInheritedEdgesUnchanged(edgesApi, guard, plan),
-  ]);
-}
-
-/** Version-checks every committed target node the plan writes or deletes. */
-async function assertInheritedNodesUnchanged<G extends GraphDef>(
-  nodesApi: TxNodes,
-  guard: IncrementalCommitGuard<G>,
-  plan: MergePlan<G>,
-): Promise<void> {
-  await assertInheritedUnchanged<Node, number>({
-    refs: plannedNodeRefs(plan),
-    expected: guard.targetNodeVersions,
-    fetchRows: (kind, ids) =>
-      nodeCollection(nodesApi, kind).getByIds(ids, INCLUDE_TOMBSTONES),
-    deriveValue: (row) => row?.meta.version,
-    buildError: (id, kind, expected, current) =>
-      new BaseVersionMismatchError(
-        `mergeIncremental() observed committed node "${id}" (kind "${kind}") at version ${expected} while planning, but it changed before the commit transaction; the resolved plan no longer describes the live target and was not applied.`,
-        {
-          details: {
-            id,
-            kind,
-            expectedVersion: expected,
-            currentVersion: current,
+  async function assertUnchanged<Row extends Readonly<{ id: string }>>(
+    role: "node" | "edge",
+    refs: readonly InheritedTargetRef[],
+    baselines: ReadonlyMap<MergeKey, ObservedRow | undefined>,
+    fetchRows: (
+      kind: string,
+      ids: readonly string[],
+    ) => Promise<readonly Row[]>,
+    observe: (row: Row) => ObservedRow,
+  ): Promise<void> {
+    for (const [kind, ids] of bucketRefsByKind(refs)) {
+      const rows = new Map(
+        (await fetchRows(kind, ids)).map((row) => [row.id, row]),
+      );
+      for (const id of ids) {
+        const row = rows.get(id);
+        const current = row === undefined ? undefined : observe(row);
+        const expected = baselines.get(mergeKey(kind, id));
+        if (current?.signature === expected?.signature) continue;
+        const observed =
+          expected === undefined ?
+            `found no committed ${role} "${id}" (kind "${kind}") while planning, but it was created`
+          : `observed committed ${role} "${id}" (kind "${kind}")${role === "node" ? ` at version ${expected.version}` : ""} while planning, but it changed`;
+        throw new BaseVersionMismatchError(
+          `mergeIncremental() ${observed} before the commit transaction; the resolved plan no longer describes the live target and was not applied.`,
+          {
+            details: {
+              id,
+              kind,
+              ...(role === "node" ?
+                {
+                  expectedVersion: expected?.version,
+                  currentVersion: current?.version,
+                }
+              : {}),
+            },
+            suggestion:
+              "Re-run mergeIncremental(); the re-planned merge resolves the inherited modifications against the now-committed rows.",
           },
-          suggestion:
-            "Re-run mergeIncremental(); the re-planned merge resolves the inherited modifications against the now-committed rows.",
-        },
-      ),
-  });
-}
-
-/**
- * Signature-checks every committed target edge the plan upserts or deletes. Edges
- * carry no `version`, so the plan-time baseline is a content fingerprint
- * ({@link edgeStateSignature}) captured over the target's edge enumeration; a
- * changed fingerprint means the committed edge's endpoints, liveness, or props
- * drifted in the plan→commit window.
- */
-async function assertInheritedEdgesUnchanged<G extends GraphDef>(
-  edgesApi: TxEdges,
-  guard: IncrementalCommitGuard<G>,
-  plan: MergePlan<G>,
-): Promise<void> {
-  await assertInheritedUnchanged<Edge, string>({
-    refs: plannedEdgeRefs(plan),
-    expected: guard.targetEdgeSignatures,
-    fetchRows: (kind, ids) =>
-      edgeCollection(edgesApi, kind).getByIds(ids, INCLUDE_TOMBSTONES),
-    deriveValue: (row) =>
-      row === undefined ? undefined : (
-        edgeStateSignature({
-          fromKind: row.fromKind,
-          fromId: row.fromId,
-          toKind: row.toKind,
-          toId: row.toId,
-          live: row.meta.deletedAt === undefined,
-          props: edgeProps(row),
-        })
-      ),
-    buildError: (id, kind) =>
-      new BaseVersionMismatchError(
-        `mergeIncremental() observed committed edge "${id}" (kind "${kind}") while planning, but its endpoints, liveness, or props changed before the commit transaction; the resolved plan no longer describes the live target and was not applied.`,
-        {
-          details: { id, kind },
-          suggestion:
-            "Re-run mergeIncremental(); the re-planned merge resolves the inherited modifications against the now-committed rows.",
-        },
-      ),
-  });
+        );
+      }
+    }
+  }
+  const backend = storeBackend(target);
+  await assertUnchanged(
+    "node",
+    plannedNodeRefs(plan),
+    targetBaselines.nodes,
+    (kind, ids) => fetchNodesByIds(backend, target.graphId, kind, ids, session),
+    (row) => observedNode(row),
+  );
+  await assertUnchanged(
+    "edge",
+    plannedEdgeRefs(plan),
+    targetBaselines.edges,
+    (kind, ids) => fetchEdgesByIds(backend, target.graphId, kind, ids, session),
+    (row) => observedEdge(row),
+  );
 }
 
 /**
@@ -7874,7 +7791,7 @@ async function commitIncrementalPlan<G extends GraphDef>(
           );
           // Inherited-row TOCTOU guard: refuse if a committed node OR edge the plan
           // writes or deletes changed since it was observed at plan time (lost update).
-          await assertInheritedTargetUnchanged(nodesApi, edgesApi, guard, plan);
+          await assertInheritedTargetUnchanged(target, txBackend, guard, plan);
           await validateIncrementalNodeWrites(target, nodesApi, plan);
           await validateIncrementalEdgeWrites(target, edgesApi, plan);
           return applyInternalMergePlan(

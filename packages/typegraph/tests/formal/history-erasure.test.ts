@@ -1,16 +1,18 @@
 /**
  * Pins specs/HistoryErasure.tla: an erasure takes a subject's recorded history,
  * and no consumer of that history mistakes the gap for "nothing changed" or for
- * an entity that never existed.
+ * an entity that never existed. And a merge's commit writes over no row that its
+ * plan has not read: the erased subject may have a successor at the same version.
  *
  * The conformance runs hold a real store's consumer between its statements,
  * where they are handed to the backend, and commit writes and erasures there.
  * The graph's state is read from the tables after each commit and the outcome
  * from the public call. The failing controls hide the floor, or the consumer's
- * later reading of it. The erasure is `store.erase()`, except in two cases it
- * does not have: a store without history, and a commit that leaves another
- * subject's row at the erasing revision. `tests/erase-recorded-history.ts`
- * follows the spec's transaction there.
+ * later reading of it, or show the commit the row the plan read. The erasure is
+ * `store.erase()`, except in two cases it does not have: a store without
+ * history, and a commit that leaves another subject's row at the erasing
+ * revision. `tests/erase-recorded-history.ts` follows the spec's transaction
+ * there.
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -77,6 +79,7 @@ const CHECK_TIMEOUT_MS = 180_000;
 const INVARIANTS = [
   "NoSilentOmission",
   "NoResurrection",
+  "NoLostWrite",
   "ReportIsTrue",
   "CompleteFromTheFloor",
 ] as const;
@@ -96,6 +99,8 @@ const MUTANTS = [
   ["plan-ignores-the-floor", "NoResurrection"],
   ["commit-ignores-the-floor", "NoResurrection"],
   ["saved-plan-is-unfenced", "NoResurrection"],
+  ["commit-trusts-the-version", "NoLostWrite"],
+  ["commit-ignores-an-absent-row", "NoLostWrite"],
 ] as const;
 
 describe("HistoryErasure", () => {
@@ -147,6 +152,8 @@ type SpecStore = Store<typeof graph>;
 
 const SUBJECT = { kind: "Item", id: asNodeId<typeof Item>("subject") } as const;
 const LINK = asEdgeId<typeof linked>("link");
+/** What the subject holds at first. */
+const FIRST_LABEL = "first";
 const BRANCH_LABEL = "from the branch";
 
 const ROLES = [
@@ -161,6 +168,7 @@ type Role = (typeof ROLES)[number];
 
 const MOVES = [
   "put",
+  "putFirst",
   "link",
   "delete",
   "other",
@@ -185,13 +193,16 @@ type Schedule = Readonly<{
 /**
  * "hidden-floor" strips the floor from every statement the consumer sends;
  * "first-floor" lets only the first statement that carries one keep it.
+ * "planned-row" shows the commit's check the subject as the plan read it.
  */
-type Tampering = "none" | "hidden-floor" | "first-floor";
+type Tampering = "none" | "hidden-floor" | "first-floor" | "planned-row";
 
 type GraphState = Readonly<{
   clock: number;
   floor: number;
   version: number;
+  /** What a merge's subject holds, as the revision that put it there. */
+  holds?: number;
   nodes: readonly number[];
   edges: readonly number[];
   others: readonly number[];
@@ -235,6 +246,12 @@ function admissible(moves: readonly Move[], role: Role): readonly Move[] {
     }
     return true;
   });
+}
+
+/** The model's number for a label: the revision that put it there, 0 for no row. */
+function contentOf(label: string | undefined): number {
+  if (label === undefined) return 0;
+  return label === FIRST_LABEL ? 1 : Number(label.replace("put at ", ""));
 }
 
 /** Erases the subject, and returns the revision if there was one to erase. */
@@ -319,6 +336,9 @@ async function exercise(
           recordedInstantRevision(asRecordedInstant(floor))
         ),
       version: subject?.meta.version ?? 0,
+      ...(isReader(role) || role === "fence" ?
+        {}
+      : { holds: contentOf(subject?.label) }),
       ...(role === "journal" ?
         {
           nodes: await journalRevisions(
@@ -378,9 +398,12 @@ async function exercise(
   }
 
   await writer.transaction(async (tx) => {
-    await tx.nodes.Item.create({ label: "first" }, { id: SUBJECT.id });
+    await tx.nodes.Item.create({ label: FIRST_LABEL }, { id: SUBJECT.id });
     await createOther(tx);
   });
+  // A row holds its valid time too, so putting the first one back states it.
+  const first = requireDefined(await writer.nodes.Item.getById(SUBJECT.id));
+  const validFrom = requireDefined(first.meta.validFrom);
   wasNode.add(1);
   state = await readState();
   trace.push({ state: { role, ...state } });
@@ -392,13 +415,20 @@ async function exercise(
     const next = before.clock + 1;
     switch (name) {
       case "put":
+      case "putFirst":
       case "putWithOther": {
         const other = name === "putWithOther";
         await writer.transaction(async (tx) => {
-          const label = `put at ${next}`;
+          const label = name === "putFirst" ? FIRST_LABEL : `put at ${next}`;
           await (live ?
             tx.nodes.Item.update(SUBJECT.id, { label })
-          : tx.nodes.Item.create({ label }, { id: SUBJECT.id }));
+          : tx.nodes.Item.create(
+              { label },
+              {
+                id: SUBJECT.id,
+                ...(name === "putFirst" ? { validFrom } : {}),
+              },
+            ));
           if (other) await createOther(tx);
         });
         wasNode.add(next);
@@ -588,6 +618,10 @@ async function exercise(
     },
     transaction: async (run, options) => {
       if (consuming) observePlanReads();
+      let shown =
+        tampering === "planned-row" && consuming ?
+          [await backend.getNode(graph.id, SUBJECT.kind, SUBJECT.id)]
+        : undefined;
       await beforeStatement();
       if (consuming) {
         plan.locked = true;
@@ -602,6 +636,21 @@ async function exercise(
               deriveBackend(transaction, {
                 execute: async <T>(query: CompiledRowsSql) =>
                   tamper(await transaction.execute<Row>(query)) as T[],
+                ...(shown === undefined || transaction.getNodes === undefined ?
+                  {}
+                : {
+                    getNodes: async (graphId, kind, ids) => {
+                      if (shown === undefined)
+                        return requireDefined(transaction.getNodes)(
+                          graphId,
+                          kind,
+                          ids,
+                        );
+                      const [row] = shown;
+                      shown = undefined;
+                      return row === undefined ? [] : [row];
+                    },
+                  }),
               }),
             ),
           options,
@@ -742,14 +791,23 @@ async function exercise(
     return { trace, outcome: "refused", missed: false, statements };
   }
   const planned = requireDefined(state);
-  const merged = await readState();
+  const { holds: _holds, ...merged } = await readState();
+  // What the merged row holds ends the behaviour, so nothing depends on it.
   const wrote = (revisions: readonly number[]) =>
     merged.clock > planned.clock && revisions.includes(merged.clock);
-  await observe("MergeCommit", [
-    wrote(merged.nodes),
-    wrote(merged.edges),
-    wrote(merged.others),
-  ]);
+  const removed = merged.version === 0;
+  trace.push({
+    action: "MergeCommit",
+    params: [
+      wrote(merged.nodes) ?
+        removed ? "delete"
+        : "put"
+      : "keep",
+      wrote(merged.edges) && !(removed && wrote(merged.nodes)),
+      wrote(merged.others),
+    ],
+    state: { role, ...merged },
+  });
   return finish("merged", { step: "merged" });
 }
 
@@ -762,7 +820,10 @@ function tokenRevision(token: EngineRevision): number {
 }
 
 /** The model bounds the clock to enumerate it; a recorded run needs no bound. */
-const conformanceConfig = config.replace("Last = 3", "Last = 30");
+const conformanceConfig = config.replace(
+  "Last = 3 Contents = 2",
+  "Last = 30 Contents = 30",
+);
 function verdictOf(run: Run): ReturnType<typeof conform> {
   return conform({
     root,
@@ -871,7 +932,63 @@ describe("HistoryErasure conformance", () => {
     120_000,
   );
 
-  // What the floor adds: without it these answers are wrong.
+  // Nothing is erased here, and the row's version is the one the plan saw.
+  const LAST = Number.POSITIVE_INFINITY;
+  const REPLACED = [
+    [
+      "a successor at the planned version",
+      [
+        { before: LAST, move: "delete" },
+        { before: LAST, move: "put" },
+      ],
+      "refused",
+    ],
+    [
+      "a row that was absent when it was planned",
+      [
+        { before: 0, move: "delete" },
+        { before: LAST, move: "put" },
+      ],
+      "refused",
+    ],
+    [
+      "a successor that holds the same",
+      [
+        { before: LAST, move: "delete" },
+        { before: LAST, move: "putFirst" },
+      ],
+      "merged",
+    ],
+  ] as const satisfies readonly (readonly [
+    string,
+    readonly Beside[],
+    Run["outcome"],
+  ])[];
+
+  /** Puts the moves set at `LAST` before the transaction that commits the merge. */
+  async function atTheCommit(schedule: Schedule): Promise<Schedule> {
+    const earlier = schedule.beside.filter(({ before }) => before !== LAST);
+    const { statements } = await exercise({ ...schedule, beside: earlier });
+    return {
+      ...schedule,
+      beside: schedule.beside.map(({ before, move }) => ({
+        before: before === LAST ? statements - 1 : before,
+        move,
+      })),
+    };
+  }
+
+  it.each(REPLACED)(
+    "judges %s at the commit of a merge",
+    async (_name, beside, outcome) => {
+      const schedule = await atTheCommit(scheduleOf("incremental", [], beside));
+      const run = await exercise(schedule);
+      expectConforms(run, schedule);
+      expect(run.outcome).toBe(outcome);
+    },
+  );
+
+  // What the floor and the commit's comparison add: without them these are wrong.
   it.each([
     [
       "a reader that started below the floor",
@@ -904,25 +1021,20 @@ describe("HistoryErasure conformance", () => {
         "incremental",
         [],
         [
-          { before: Number.POSITIVE_INFINITY, move: "erase" },
-          { before: Number.POSITIVE_INFINITY, move: "put" },
+          { before: LAST, move: "erase" },
+          // Only the floor tells this successor from the row the plan read.
+          { before: LAST, move: "putFirst" },
         ],
       ),
       "first-floor",
     ],
+    [
+      "a merge that deletes a row created since it was planned",
+      scheduleOf("incremental", [], REPLACED[1][1]),
+      "planned-row",
+    ],
   ] as const)("rejects %s", async (_name, schedule, tampering) => {
-    // The last statement of a merge is the transaction that commits it.
-    const last = async () => {
-      const undisturbed = await exercise({ ...schedule, beside: [] });
-      return undisturbed.statements - 1;
-    };
-    const beside = await Promise.all(
-      schedule.beside.map(async (entry) => ({
-        ...entry,
-        before: Number.isFinite(entry.before) ? entry.before : await last(),
-      })),
-    );
-    const run = await exercise({ ...schedule, beside }, tampering);
+    const run = await exercise(await atTheCommit(schedule), tampering);
     expect(["bounded", "merged"]).toContain(run.outcome);
     expect(verdictOf(run).status).not.toBe("conforms");
   });

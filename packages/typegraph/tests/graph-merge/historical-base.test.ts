@@ -134,6 +134,6 @@ describe.each(backendMatrix())("recorded merge ancestor [$name]", (entry) => {
 
     expect(nodeReads).toEqual([[ada.id]]);
     expect(staged.modifiedNodes).toHaveLength(1);
-    expect(staged.targetNodeVersions.size).toBe(1);
+    expect(staged.targetNodes.size).toBe(1);
   });
 });

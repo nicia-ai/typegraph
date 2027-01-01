@@ -30,7 +30,7 @@ import { validityWindowsDiffer } from "../utils/date";
 import { requireDefined } from "../utils/presence";
 import { settleAll } from "../utils/settle-all";
 import type { CandidateIdentityScope } from "./candidate-identity-closure";
-import { edgeStateSignature, parseRowProps } from "./canonical-props";
+import { canonicalizeProps, parseRowProps } from "./canonical-props";
 import { assertionIdentityKey, assertionTruthKey } from "./merge-identity";
 import { compareStrings, type MergeKey, mergeKey } from "./node-key";
 import type {
@@ -272,6 +272,42 @@ function validWindowOf(
 }
 
 /**
+ * What a node row holds that a merge can read or write, as one comparable
+ * string. Equal for two reads of a row that did not change between them.
+ *
+ * Neither `version` nor a timestamp identifies a row: an id that is hard-deleted
+ * and created again starts at version 1, and its `created_at` is the caller's
+ * clock at millisecond precision, which can repeat. So the content is compared
+ * too. A row created again with the same content gives the same signature, and
+ * a plan made from the first one is the plan the second one would get.
+ */
+export function nodeRowSignature(row: NodeRow): string {
+  const { validFrom, validTo } = validWindowOf(row);
+  return JSON.stringify([
+    row.version,
+    isLive(row),
+    validFrom,
+    validTo,
+    canonicalizeProps(parseRowProps(row.props)),
+  ]);
+}
+
+/** {@link nodeRowSignature} for an edge, which has endpoints and no version. */
+export function edgeRowSignature(row: EdgeRow): string {
+  const { validFrom, validTo } = validWindowOf(row);
+  return JSON.stringify([
+    row.from_kind,
+    row.from_id,
+    row.to_kind,
+    row.to_id,
+    isLive(row),
+    validFrom,
+    validTo,
+    canonicalizeProps(parseRowProps(row.props)),
+  ]);
+}
+
+/**
  * The complete delta of a fork against the original base store.
  */
 export type StateDiff = Readonly<{
@@ -307,22 +343,14 @@ export type StateDiff = Readonly<{
     retracted: readonly RetractedAssertion[];
   }>;
   /**
-   * `(kind, id) -> version` for every fork-store node observed during this diff
-   * (live and soft-deleted). Captured from the same enumeration the diff reads,
-   * so it is the fork's exact observed state — the incremental merge uses the
-   * target branch's map as the plan-time baseline for its commit-time
-   * lost-update guard (see assertInheritedTargetUnchanged in merge.ts).
+   * Every fork-store node and edge observed during this diff, live and
+   * soft-deleted. Kept from the same enumeration the diff reads, so these are
+   * the fork's exact observed rows: the incremental merge takes the target
+   * branch's as the plan-time baseline of its commit-time lost-update guard (see
+   * assertInheritedTargetUnchanged in merge.ts).
    */
-  forkNodeVersions: ReadonlyMap<MergeKey, number>;
-  /**
-   * `(kind, id) -> {@link edgeStateSignature}` for every fork-store edge observed
-   * during this diff (live and soft-deleted). The edge-half analogue of
-   * {@link forkNodeVersions}: edges carry no `version` column, so the guard
-   * fingerprints their mergeable content (endpoints, liveness, canonical props)
-   * instead. The incremental merge uses the target branch's map as the plan-time
-   * baseline for the commit-time lost-update guard.
-   */
-  forkEdgeSignatures: ReadonlyMap<MergeKey, string>;
+  forkNodes: ReadonlyMap<MergeKey, NodeRow>;
+  forkEdges: ReadonlyMap<MergeKey, EdgeRow>;
 }>;
 
 /** Raw ancestor reads used by the state diff, including tombstones and ended assertions. */
@@ -557,8 +585,8 @@ function idsForKind(keys: readonly EntityKey[], kind: string): string[] {
 
 /**
  * Narrows an already-fetched row set down to the given ids — used when a
- * FULL enumeration was already required for {@link StateDiff.forkNodeVersions}
- * / {@link StateDiff.forkEdgeSignatures} (`captureForkState`), so pruning the
+ * FULL enumeration was already required for {@link StateDiff.forkNodes}
+ * / {@link StateDiff.forkEdges} (`captureForkState`), so pruning the
  * fork side for diffing costs a filter, not a second read.
  */
 function filterRowsByIds<T extends Readonly<{ id: string }>>(
@@ -577,16 +605,19 @@ function filterRowsByIds<T extends Readonly<{ id: string }>>(
  * own `excludeDeleted: false` contract. The pruned counterpart to
  * {@link enumerateAllNodes}, used only when a caller supplies a `pruneTo`
  * delta to {@link diffAgainstBase}.
+ *
+ * `session` runs the reads: a transaction of `backend` for a caller inside one.
  */
-async function fetchNodesByIds(
+export async function fetchNodesByIds(
   backend: GraphBackend,
   graphId: string,
   kind: string,
   ids: readonly string[],
+  session: Pick<GraphBackend, "getNode" | "getNodes"> = backend,
 ): Promise<readonly NodeRow[]> {
   if (ids.length === 0) return [];
   const rowsById = await getNodeRowsByIds(
-    backend,
+    session,
     batchPointReadVerdict(backend),
     graphId,
     kind,
@@ -607,15 +638,16 @@ async function fetchNodesByIds(
  * {@link enumerateAllEdges}'s own `findEdgesByKind` call already excludes it
  * by construction.
  */
-async function fetchEdgesByIds(
+export async function fetchEdgesByIds(
   backend: GraphBackend,
   graphId: string,
   kind: string,
   ids: readonly string[],
+  session: Pick<GraphBackend, "getEdge" | "getEdges"> = backend,
 ): Promise<readonly EdgeRow[]> {
   if (ids.length === 0) return [];
   const rowsById = await getEdgeRowsByIds(
-    backend,
+    session,
     batchPointReadVerdict(backend),
     graphId,
     ids,
@@ -901,11 +933,10 @@ function byId<T extends Readonly<{ id: string }>>(left: T, right: T): number {
  * pure function of the stores' content, independent of enumeration order. No
  * branch tag is attached here — provenance tagging happens in T7 (staging).
  *
- * @param options.captureForkState Whether to populate {@link StateDiff.forkNodeVersions}
- *   / {@link StateDiff.forkEdgeSignatures}. `stageBranches` only ever keeps these
- *   maps for the one branch matching `captureTargetStateFor`, and computing the
- *   edge signatures (canonicalizing props + stringifying every edge) is real
- *   work — so callers that don't need them for this branch can skip it. Defaults
+ * @param options.captureForkState Whether to populate {@link StateDiff.forkNodes}
+ *   / {@link StateDiff.forkEdges}. `stageBranches` only ever keeps these
+ *   maps for the one branch matching `captureTargetStateFor`, and they hold
+ *   every row — so callers that don't need them can skip it. Defaults
  *   to `true` so direct callers (e.g. tests) get the full diff without having to
  *   know this parameter exists.
  * @param options.pruneTo A lineage delta bounding which rows changed on EITHER side
@@ -979,9 +1010,9 @@ export async function diffAgainstBase<G extends GraphDef>(
   const modifiedNodes: ModifiedNode[] = [];
   const deletedNodes: DeletedNode[] = [];
   const windowedNodes: WindowedNode[] = [];
-  // Version snapshot of the fork store as observed by THIS diff's enumeration
-  // (the same read the plan resolves against), keyed by merge identity.
-  const forkNodeVersions = new Map<MergeKey, number>();
+  // The fork store's rows as observed by THIS diff's enumeration (the same read
+  // the plan resolves against), keyed by merge identity.
+  const forkNodes = new Map<MergeKey, NodeRow>();
   const baseNodeRows =
     baseReader === undefined && prunedKeys === undefined ?
       createGraphNodeKindReader(
@@ -1032,7 +1063,7 @@ export async function diffAgainstBase<G extends GraphDef>(
       : await forkNodeRows(kind);
     if (captureForkState) {
       for (const row of forkRowsFetched) {
-        forkNodeVersions.set(mergeKey(kind, row.id), row.version);
+        forkNodes.set(mergeKey(kind, row.id), row);
       }
     }
     // When a full fetch above was forced by `captureForkState` while pruning
@@ -1065,10 +1096,7 @@ export async function diffAgainstBase<G extends GraphDef>(
   const modifiedEdges: ModifiedEdge[] = [];
   const deletedEdges: DeletedEdge[] = [];
   const windowedEdges: WindowedEdge[] = [];
-  // Content fingerprint of the fork store's edges as observed by THIS diff's
-  // enumeration — the edge-half baseline for the commit-time lost-update guard
-  // (edges have no version, so we key on mergeable content instead).
-  const forkEdgeSignatures = new Map<MergeKey, string>();
+  const forkEdges = new Map<MergeKey, EdgeRow>();
   const baseEdgeRows =
     baseReader === undefined && prunedKeys === undefined ?
       createGraphEdgeKindReader(
@@ -1127,17 +1155,7 @@ export async function diffAgainstBase<G extends GraphDef>(
       : filterRowsByIds(forkRowsFetched, edgeIds);
     if (captureForkState) {
       for (const row of forkRowsFetched) {
-        forkEdgeSignatures.set(
-          mergeKey(kind, row.id),
-          edgeStateSignature({
-            fromKind: row.from_kind,
-            fromId: row.from_id,
-            toKind: row.to_kind,
-            toId: row.to_id,
-            live: isLive(row),
-            props: parseRowProps(row.props),
-          }),
-        );
+        forkEdges.set(mergeKey(kind, row.id), row);
       }
     }
     const delta = diffEdgeKind(kind, baseRows, forkRows);
@@ -1211,7 +1229,7 @@ export async function diffAgainstBase<G extends GraphDef>(
         .toSorted((left, right) => compareStrings(left.id, right.id)),
       retracted: classifiedRetractions,
     },
-    forkNodeVersions,
-    forkEdgeSignatures,
+    forkNodes,
+    forkEdges,
   };
 }

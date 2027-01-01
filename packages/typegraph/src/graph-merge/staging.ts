@@ -43,8 +43,10 @@ import type {
   ChangedNode,
   DeletedEdge,
   DeletedNode,
+  EdgeRow,
   ModifiedEdge,
   ModifiedNode,
+  NodeRow,
   RetractionCause,
   WindowedEdge,
   WindowedNode,
@@ -174,20 +176,14 @@ export type StagingSet = Readonly<{
    */
   baseIdentityAssertions: readonly IdentityTransferAssertion[];
   /**
-   * `(kind, id) -> version` for the nodes of the branch named by
-   * `stageBranches`' `captureTargetStateFor` argument, observed by that
-   * branch's diff enumeration. Empty when no branch was requested. The
-   * incremental merge captures the committed target branch here to use as the
-   * plan-time baseline for its commit-time lost-update guard.
+   * Every node and edge row of the branch named by `stageBranches`'
+   * `captureTargetStateFor` argument, observed by that branch's diff
+   * enumeration. Empty when no branch was requested. The incremental merge
+   * captures the committed target branch here to use as the plan-time baseline
+   * for its commit-time lost-update guard.
    */
-  targetNodeVersions: ReadonlyMap<MergeKey, number>;
-  /**
-   * `(kind, id) -> edge content signature` for the edges of the same captured
-   * branch. The edge-half analogue of {@link targetNodeVersions} (edges carry no
-   * version, so the guard fingerprints their content). Empty when no branch was
-   * requested.
-   */
-  targetEdgeSignatures: ReadonlyMap<MergeKey, string>;
+  targetNodes: ReadonlyMap<MergeKey, NodeRow>;
+  targetEdges: ReadonlyMap<MergeKey, EdgeRow>;
 }>;
 
 /**
@@ -401,8 +397,8 @@ export async function stageBranches<G extends GraphDef>(
       : scopedIdentity.baseState
     : await baseReader.readIdentity("state");
 
-  let targetNodeVersions: ReadonlyMap<MergeKey, number> = new Map();
-  let targetEdgeSignatures: ReadonlyMap<MergeKey, string> = new Map();
+  let targetNodes: ReadonlyMap<MergeKey, NodeRow> = new Map();
+  let targetEdges: ReadonlyMap<MergeKey, EdgeRow> = new Map();
   for (const branch of branches) {
     const branchId = branch.id;
     const pruneTo =
@@ -417,8 +413,8 @@ export async function stageBranches<G extends GraphDef>(
       scopedIdentity,
     });
     if (branchId === captureTargetStateFor) {
-      targetNodeVersions = diff.forkNodeVersions;
-      targetEdgeSignatures = diff.forkEdgeSignatures;
+      targetNodes = diff.forkNodes;
+      targetEdges = diff.forkEdges;
     }
 
     for (const node of diff.nodes.new) {
@@ -493,7 +489,7 @@ export async function stageBranches<G extends GraphDef>(
     baseIdentityAssertions: baseIdentityAssertions.toSorted((left, right) =>
       compareStrings(left.id, right.id),
     ),
-    targetNodeVersions,
-    targetEdgeSignatures,
+    targetNodes,
+    targetEdges,
   };
 }
