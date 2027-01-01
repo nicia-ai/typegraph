@@ -41,7 +41,7 @@ on the authoring surface staying stable.
 
 The DoltLite backend is experimental. Its entrypoints, `/doltlite` and
 `/adapters/drizzle/doltlite`, are not covered by semver either and may change
-in any release until the backend graduates.
+in a minor release until the backend graduates.
 
 ## What a profile is
 

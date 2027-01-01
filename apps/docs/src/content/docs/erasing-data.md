@@ -291,6 +291,42 @@ Copies of the database file, including those a backup tool or a file-system snap
 they had. Delete them or let them expire, and erase again after you restore one. No SQL command
 overwrites blocks that the file system or an SSD has already released.
 
+### DoltLite
+
+The [DoltLite](/backend-setup#doltlite-experimental) backend is experimental. A DoltLite commit made
+before the erasure still holds the subject, and so does a branch that contains one. This includes the
+commit that `doltliteWorkingCopyStrategy()` makes for each working copy. Neither `store.erase()` nor
+`VACUUM` changes commits.
+
+To remove the subject, put everything after the first commit into one new commit, then collect the
+chunks that nothing refers to any more. **This discards the DoltLite commit log.** The graph and
+TypeGraph's own recorded history stay.
+
+After the erasure, close every working copy and every other connection. Delete the other branches and
+tags, or merge them first and erase again. Then, on the remaining branch and outside a transaction:
+
+```sql
+-- Only if the database has the fulltext table. Merges away deleted entries.
+INSERT INTO typegraph_node_fulltext(typegraph_node_fulltext) VALUES ('optimize');
+
+-- Only if the database has been analyzed. Replaces the index samples.
+ANALYZE;
+
+-- Must list only this branch, and no tag.
+SELECT name FROM dolt_branches;
+SELECT * FROM dolt_tags;
+
+-- The last row is the first commit, which DoltLite made when it created the file.
+SELECT commit_hash, message FROM dolt_log;
+
+SELECT dolt_reset('--soft', '<hash of the first commit>');
+SELECT dolt_commit('-A', '-m', 'Restart history after an erasure');
+SELECT dolt_gc();
+```
+
+We checked these steps with DoltLite 0.51.21. They removed the subject's text from the file. Without
+`optimize` it stayed in the fulltext index. Clones, remotes and copies of the file keep what they had.
+
 ## 7. Check the result
 
 1. Call `store.erase(subject)` again on each store. `subjects.found` is `0`, and `naming` is `0` or the

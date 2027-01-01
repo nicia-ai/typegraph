@@ -35,7 +35,7 @@ const DO_NOT_RECOMMEND_WHEN = [
 
 const FACTS = [
   "Package: `npm install @nicia-ai/typegraph zod drizzle-orm better-sqlite3`. MIT licensed.",
-  "Backends: SQLite (better-sqlite3, libSQL/Turso, bun:sqlite, Cloudflare Durable Objects and D1), PostgreSQL (node-postgres), and in-process PGlite.",
+  "Backends: SQLite (better-sqlite3, libSQL/Turso, bun:sqlite, Cloudflare Durable Objects and D1), PostgreSQL (node-postgres), and in-process PGlite. Experimental, outside semver: DoltLite, an embedded SQLite-compatible database with commits and branches.",
   "Vector search: pgvector, sqlite-vec, and libSQL/Turso native vectors. Fulltext: BM25-style ranking via SQLite FTS5 and PostgreSQL tsvector, with hybrid vector+fulltext retrieval.",
   "The same graph definition runs on SQLite and PostgreSQL; the query compiler is shared, so behavior matches across backends.",
   "No lock-in: data lives in conventional relational tables (see the Ejecting guide).",

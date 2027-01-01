@@ -32,6 +32,9 @@ export const MISSING_PEER_PACKAGE = "drizzle-orm";
 /** The install command the typed refusal's message and suggestion carry. */
 export const MISSING_PEER_INSTALL_COMMAND = "npm install drizzle-orm";
 
+/** Installs a DoltLite the peer range admits; the two move together. */
+export const DOLTLITE_INSTALL_SPECIFIER = "@dolthub/doltlite@^0.51.21";
+
 /**
  * One published, non-portable entrypoint's disposition when `drizzle-orm` is
  * absent — a discriminated union on `arm`, not a shape with optional fields:
@@ -233,9 +236,10 @@ function missingDrizzlePeerError(
   entrypoint: string,
   cause: unknown,
   peer = MISSING_PEER_PACKAGE,
+  installCommand = MISSING_PEER_INSTALL_COMMAND,
 ): ConfigurationError {
   const packageSpecifier = `@nicia-ai/typegraph${entrypoint.slice(1)}`;
-  const suggestion = `Run \`${peer === MISSING_PEER_PACKAGE ? MISSING_PEER_INSTALL_COMMAND : `npm install ${peer}`}\`.`;
+  const suggestion = `Run \`${installCommand}\`.`;
   return new ConfigurationError(
     `${packageSpecifier} requires the optional peer dependency "${peer}", which is not installed. ${suggestion}`,
     {
@@ -256,12 +260,13 @@ function missingDrizzlePeerError(
  * one of Drizzle's own dependencies, is never laundered into a missing-peer
  * message. Both `createLocalSqliteStore` and `createLocalPgliteStore` call
  * this rather than `await import(...)` directly, so the refusal's wiring is
- * spelled once.
+ * spelled once. `additionalPeers` maps the other peers the entrypoint needs to
+ * the specifier that installs a supported version.
  */
 export async function loadDrizzleBackedModule<T>(
   entrypoint: string,
   load: () => Promise<T>,
-  additionalPeers: readonly string[] = [],
+  additionalPeers: Readonly<Record<string, string>> = {},
 ): Promise<T> {
   try {
     return await load();
@@ -270,8 +275,15 @@ export async function loadDrizzleBackedModule<T>(
       throw missingDrizzlePeerError(entrypoint, error);
     }
     const peer = missingPeerSpecifier(error);
-    if (peer !== undefined && additionalPeers.includes(peer)) {
-      throw missingDrizzlePeerError(entrypoint, error, peer);
+    const installSpecifier =
+      peer === undefined ? undefined : additionalPeers[peer];
+    if (peer !== undefined && installSpecifier !== undefined) {
+      throw missingDrizzlePeerError(
+        entrypoint,
+        error,
+        peer,
+        `npm install ${installSpecifier}`,
+      );
     }
     throw error;
   }

@@ -10,7 +10,10 @@ import {
   type StoreOptions,
   type UnboundLiveStoreOptions,
 } from "../../store/types";
-import { loadDrizzleBackedModule } from "../missing-peer-ledger";
+import {
+  DOLTLITE_INSTALL_SPECIFIER,
+  loadDrizzleBackedModule,
+} from "../missing-peer-ledger";
 import { type LocalSqliteStoreOptions } from "../sqlite/local-store";
 import { type DoltliteConnectionOptions } from "./options";
 
@@ -47,7 +50,7 @@ export async function createDoltliteStore<G extends GraphDef>(
   const module = await loadDrizzleBackedModule(
     "./doltlite",
     () => import("./store-impl"),
-    ["@dolthub/doltlite"],
+    { "@dolthub/doltlite": DOLTLITE_INSTALL_SPECIFIER },
   );
   return module.createDoltliteStoreImpl(graph, options);
 }

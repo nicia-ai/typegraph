@@ -130,8 +130,8 @@ semver: the root and the `/store`, `/query`, `/errors`, `/identity`,
 `/graph-merge`, `/interchange`, `/profiler`, `/provenance`, `/sqlite/local`,
 `/postgres/pglite` and `/adapters/drizzle/...` subpaths other than
 `/adapters/drizzle/engine` and the experimental DoltLite entrypoints
-(`/doltlite`, `/adapters/drizzle/doltlite`), which may also change in any
-release. See [Stability](https://typegraph.dev/backend-authoring#stability).
+(`/doltlite`, `/adapters/drizzle/doltlite`), which may change in a
+minor release. See [Stability](https://typegraph.dev/backend-authoring#stability).
 
 `drizzle-orm` is an optional peer dependency. `@nicia-ai/typegraph/sqlite/local`,
 `@nicia-ai/typegraph/postgres/pglite` and `@nicia-ai/typegraph/doltlite` load it
