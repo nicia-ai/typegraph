@@ -78,6 +78,10 @@ import {
   deferNativeHandle,
   releaseNativeTransaction,
 } from "../backend/native-transaction-release";
+import {
+  isReadOnlyBackend,
+  readOnlyBackendTransactionOptions,
+} from "../backend/read-only-backend";
 import { installRevisionChangesJournal } from "../backend/revision-journal";
 import {
   createEdgeRowMapper,
@@ -493,6 +497,11 @@ import {
   withWriteTransactionSession,
   type WriteTransactionContext,
 } from "./operations/write-transaction";
+import {
+  READ_ONLY_STORE_WRITE_GATE,
+  refuseSearchWrites,
+  refuseStoreWrites,
+} from "./read-only-store";
 import { type ReadSetScope } from "./read-set";
 import {
   assertReadSetUnchangedSince,
@@ -524,6 +533,7 @@ import {
   lockRecordedGraphWrite,
   mintsOriginNamespacedAnchor,
   readRecordedClock,
+  readRecordedErasureFloor,
   recordedCaptureRequiresCallbackTransactionError,
   recordedCaptureSealedError,
   type RecordedFlushInstants,
@@ -615,7 +625,9 @@ import {
   type TransactionWriteAccess,
   type TransactionWriteGate,
   wrapTransactionCollections,
+  wrapTransactionEdges,
   wrapTransactionIdentity,
+  wrapTransactionNodes,
 } from "./transaction-receipt";
 import {
   type AdapterTransactionContext,
@@ -1316,6 +1328,7 @@ export type AddedStoreReadsBoundary<G extends GraphDef> = Readonly<{
   resolveRecordedInstant?: (
     wallTime: string,
   ) => Promise<RecordedInstant | undefined>;
+  recordedErasureFloor?: () => Promise<RecordedInstant | undefined>;
   withCheckedReads?: <T>(
     expectedSchemaVersion: number | undefined,
     fn: (reads: CheckedReadScope<G>) => Promise<T>,
@@ -2233,6 +2246,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       enumerable: false,
       writable: false,
     });
+    if (isReadOnlyBackend(backend)) refuseStoreWrites(this);
   }
 
   // === Accessors ===
@@ -2271,9 +2285,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     );
     const existing = IDENTITY_FACADES.get(this);
     if (existing !== undefined) return existing as IdentityFacade<G>;
-    const facade = createIdentityFacade(
+    const liveFacade = createIdentityFacade(
       this.#identityFacadeSource(this.#backend, this.#backend),
     );
+    const facade =
+      isReadOnlyBackend(this.#baseBackend) ?
+        wrapTransactionIdentity(liveFacade, READ_ONLY_STORE_WRITE_GATE)
+      : liveFacade;
     IDENTITY_FACADES.set(this, facade);
     return facade;
   }
@@ -2925,6 +2943,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         this.#batchPointRead,
         this.#nodeOperations,
       );
+      if (isReadOnlyBackend(this.#baseBackend)) {
+        this.#nodeCollections = wrapTransactionNodes(
+          this.#nodeCollections,
+          READ_ONLY_STORE_WRITE_GATE,
+        );
+      }
     }
 
     return this.#nodeCollections;
@@ -2958,6 +2982,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         this.#endpointSetRead,
         this.#edgeOperations,
       );
+      if (isReadOnlyBackend(this.#baseBackend)) {
+        this.#edgeCollections = wrapTransactionEdges(
+          this.#edgeCollections,
+          READ_ONLY_STORE_WRITE_GATE,
+        );
+      }
     }
 
     return this.#edgeCollections;
@@ -3711,6 +3741,21 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return lookupRecordedAnchor(this.#recordedAnchorLogContext(), wallTime);
   }
 
+  /**
+   * The instant of the last erasure of this graph's recorded history, or
+   * `undefined` when nothing was erased. Recorded reads before it may lack
+   * entities and do not say which. `changesSince()` answers `unbounded` for an
+   * anchor before it, and `tx.assertUnchangedSince()` and a merge from a
+   * recorded fork point refuse one. Reads at it or after it are complete.
+   */
+  async recordedErasureFloor(): Promise<RecordedInstant | undefined> {
+    return readRecordedErasureFloor(
+      this.#backend,
+      this.#sqlSchema(),
+      this.graphId,
+    );
+  }
+
   /** Retire allocation coverage and delete at most one bounded batch per call. */
   async pruneRecordedInstants(
     before: string,
@@ -4043,6 +4088,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         createQuery: () => this.query(),
         batchPointRead: this.#batchPointRead,
       });
+      if (isReadOnlyBackend(this.#baseBackend))
+        refuseSearchWrites(this.#search);
     }
     return this.#search;
   }
@@ -4153,6 +4200,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         }
         return results as BatchResults<Queries>;
       },
+      readOnlyBackendTransactionOptions(this.#baseBackend),
     );
   }
 

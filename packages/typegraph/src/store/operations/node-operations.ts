@@ -247,10 +247,7 @@ import {
   unsupportedResolvedMutationSet,
 } from "../resolved-mutation-set";
 import { type NodeRow, rowToEdge, rowToNode } from "../row-mappers";
-import {
-  encodeStoredDatesFor,
-  reviveStoredDateProps,
-} from "../stored-date-revival";
+import { encodeStoredDatesFor } from "../stored-date-revival";
 import {
   type BulkOperationHookContext,
   compareAndSetAbsent,
@@ -273,6 +270,7 @@ import {
   type OperationOutcomeFacts,
   type UpdateNodeInput,
 } from "../types";
+import { patchFromCreateInput, resolveUpdateImage } from "../update-image";
 import {
   assertClearValidToSupported,
   assertValidityEndMutation,
@@ -2034,11 +2032,12 @@ function computeNodeUpdate<G extends GraphDef>(
 ) {
   const registration = getNodeRegistration(ctx.graph, kind);
   const schema = registration.type.schema;
-  const validatedProps = validateStoredNodeProps(
+  const validatedProps = resolveUpdateImage({
     schema,
-    { ...reviveStoredDateProps(schema, existingProps), ...inputProps },
-    { kind, operation: "update", id },
-  );
+    stored: existingProps,
+    patch: inputProps,
+    context: { entityType: "node", kind, id },
+  });
   return { registration, validatedProps };
 }
 
@@ -5311,10 +5310,11 @@ function resolveExistingGetOrCreateLeg<G extends GraphDef>(
 
 /**
  * One constraint match on an existing row, with the leg it resolved to.
- * `updateProps` is the update a revising leg applies: the schema's output for
- * the stated props (`parseStoredNodeProps`), not their stored rendering,
- * because the update re-parses its input through the kind's schema, where
- * `z.date()` refuses the stored text. The update stores its own rendering.
+ * `updateProps` is the patch a revising leg applies: the props as the caller
+ * stated them (`patchFromCreateInput`), not the schema's output for them,
+ * because the update parses its patch through the kind's schema and a
+ * transform would be applied twice. A match on a sibling kind takes that
+ * output, since what was stated is input for the requested kind's schema.
  */
 type ExistingGetOrCreateMatch = Readonly<{
   existing: BackendNodeRow;
@@ -9596,7 +9596,10 @@ export async function executeNodeGetOrCreateByConstraint<G extends GraphDef>(
 
     return applyExistingGetOrCreateLeg(ctx, entry, {
       existing: existingRow,
-      updateProps: output,
+      updateProps:
+        existingRow.kind === kind ?
+          patchFromCreateInput(props, output)
+        : output,
       leg: resolveExistingGetOrCreateLeg(ctx, existingRow, {
         ifExists,
         partOf,
@@ -10023,10 +10026,9 @@ export async function executeNodeBulkFindByIndex<G extends GraphDef>(
           if (value === undefined || value === null) {
             return sql`${fieldKey} IS NULL`;
           }
-          return adapter.nullSafeEquals(
-            fieldKey,
-            sql`${coerceIndexProbeBind(value, adapter)}`,
-          );
+          // The value is present, so `=` matches the same rows as a null-safe
+          // comparison, and PostgreSQL can seek an index only with `=`.
+          return sql`${fieldKey} = ${coerceIndexProbeBind(value, adapter)}`;
         }),
         sql` AND `,
       )})`,
@@ -10257,7 +10259,10 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       matches.push({
         index,
         existing,
-        updateProps: output,
+        updateProps:
+          existing.kind === kind ?
+            patchFromCreateInput(requireDefined(items[index]).props, output)
+          : output,
         leg: resolveExistingGetOrCreateLeg(ctx, existing, {
           ifExists,
           partOf: partOfAt(index),

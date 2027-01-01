@@ -33,6 +33,7 @@ import {
   RECORDED_ANCHOR_ADOPTION_TIMEOUT_HINT,
   RECORDED_ANCHOR_ADOPTION_WAIT_BUDGET_MS,
   RECORDED_ANCHOR_RETENTION_COLUMN,
+  RECORDED_ERASURE_FLOOR_COLUMN,
 } from "../recorded-storage";
 import {
   BASE_CONTRIBUTION_OWNER,
@@ -836,30 +837,29 @@ export function generateVectorlessPostgresMigrationSQL(
   return generatePostgresInstallationSQL(tables, fulltextStrategy, false);
 }
 
-/** Version-9 nullable retention watermark on the existing owned clock row. */
-function recordedAnchorRetentionColumnDDL(
+/**
+ * The nullable TEXT columns releases added to the recorded clock: the
+ * retention watermark at version 9, the erasure floor at version 10.
+ */
+const RECORDED_CLOCK_ADDED_COLUMNS = [
+  RECORDED_ANCHOR_RETENTION_COLUMN,
+  RECORDED_ERASURE_FLOOR_COLUMN,
+] as const;
+export type RecordedClockAddedColumn =
+  (typeof RECORDED_CLOCK_ADDED_COLUMNS)[number];
+
+function recordedClockColumnDDL(
   tableName: string,
+  column: RecordedClockAddedColumn,
   ifNotExists = false,
 ): string {
-  return `ALTER TABLE ${quoteDdlIdentifier(tableName)} ADD COLUMN ${ifNotExists ? "IF NOT EXISTS " : ""}${quoteDdlIdentifier(RECORDED_ANCHOR_RETENTION_COLUMN)} TEXT;`;
-}
-
-/** Shared by synchronous managed SQLite bootstrap and asynchronous adoption. */
-function planRecordedAnchorRetentionAdoption(
-  tableName: string,
-  existingColumns: ReadonlySet<string>,
-): readonly string[] {
-  return (
-      existingColumns.size === 0 ||
-        existingColumns.has(RECORDED_ANCHOR_RETENTION_COLUMN)
-    ) ?
-      []
-    : [recordedAnchorRetentionColumnDDL(tableName)];
+  return `ALTER TABLE ${quoteDdlIdentifier(tableName)} ADD COLUMN ${ifNotExists ? "IF NOT EXISTS " : ""}${quoteDdlIdentifier(column)} TEXT;`;
 }
 
 /** Queue the additive ALTER briefly, preserving any stricter caller timeout. */
-export function postgresRecordedAnchorRetentionAdoptionDDL(
+export function postgresRecordedClockColumnAdoptionDDL(
   tableName: string,
+  column: RecordedClockAddedColumn,
 ): string {
   const timeout = `${RECORDED_ANCHOR_ADOPTION_WAIT_BUDGET_MS}ms`;
   const body = `DECLARE previous_timeout TEXT := current_setting('lock_timeout'); wait_budget_ms NUMERIC; BEGIN
@@ -868,7 +868,7 @@ export function postgresRecordedAnchorRetentionAdoptionDDL(
     END IF;
     wait_budget_ms := EXTRACT(EPOCH FROM current_setting('lock_timeout')::interval) * 1000;
     BEGIN
-      ${recordedAnchorRetentionColumnDDL(tableName, true)}
+      ${recordedClockColumnDDL(tableName, column, true)}
     EXCEPTION WHEN lock_not_available THEN
       RAISE USING ERRCODE = SQLSTATE, MESSAGE = SQLERRM,
         DETAIL = json_build_object('waitBudgetMs', wait_budget_ms)::TEXT,
@@ -892,12 +892,21 @@ export function edgeMatchIdentityColumnAdoption(
   };
 }
 
-export function recordedAnchorRetentionColumnAdoption(
+/**
+ * Adds the named recorded-clock columns an existing clock lacks. A marker-less
+ * bootstrap, which stamps the current version at once, adopts every one.
+ */
+export function recordedClockColumnAdoption(
   tableName: string,
+  columns: readonly RecordedClockAddedColumn[] = RECORDED_CLOCK_ADDED_COLUMNS,
 ): SqliteColumnAdoptionPlan {
   return {
-    addedColumns: [RECORDED_ANCHOR_RETENTION_COLUMN],
-    statements: (columns) =>
-      planRecordedAnchorRetentionAdoption(tableName, columns),
+    addedColumns: columns,
+    statements: (existingColumns) =>
+      existingColumns.size === 0 ?
+        []
+      : columns
+          .filter((column) => !existingColumns.has(column))
+          .map((column) => recordedClockColumnDDL(tableName, column)),
   };
 }

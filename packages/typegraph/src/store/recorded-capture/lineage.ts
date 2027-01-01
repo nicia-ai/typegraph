@@ -139,6 +139,16 @@
  * database — `refuseForeignGraph` and the origin check below reject those
  * before this check ever runs.
  *
+ * ## The erasure floor
+ *
+ * The evidence above shows that no revision went unrecorded, not that no row
+ * was removed since: a revision that also wrote another row still counts after
+ * an erasure took one of its rows. An erasure therefore commits a floor, its
+ * own revision, and an anchor below it is `unbounded` (`erasure-floor.ts` owns
+ * the decision, `specs/HistoryErasure.tla` models it). The reads here run in
+ * several statements without a lock, so the floor is judged again by each
+ * statement that returns keys, in that statement's own snapshot.
+ *
  * ## Token identity is scoped to one graph, not one physical store
  *
  * Two independently created stores that happen to share a `graphId` mint
@@ -214,7 +224,13 @@ import {
   storeCaptureEnabled,
   type StoreRuntime,
 } from "../runtime-port";
-import { readRecordedClock, readRevisionOrigin } from "./clock";
+import { readRecordedClock, readRecordedHistory } from "./clock";
+import {
+  historyReachesAnchor,
+  recordedHistoryMarkOf,
+  recordedHistoryMarkRelation,
+  type RecordedHistoryMarkRow,
+} from "./erasure-floor";
 import { recordedBindParamBudget } from "./relations";
 
 /**
@@ -328,6 +344,45 @@ function decodeAggregateRevision(value: bigint | number | string): number {
   return typeof value === "number" ? value : Number(value);
 }
 
+/** The origin and the per-graph revision an `EngineRevision` names. */
+type LineageAnchor = Readonly<{ origin: string; revision: number }>;
+
+/** The anchor `since` names and the clock's revision, both of one history. */
+type ReachableSpan = Readonly<{ anchor: LineageAnchor; current: number }>;
+
+/**
+ * THE one decision whether the graph's history still holds the span from
+ * `since` to its current clock, for the recorded relations and the journal
+ * alike, in one statement. `undefined` (`unbounded`) when the token does not
+ * parse, when {@link historyReachesAnchor} says it does not (another origin,
+ * or a revision below the erasure floor), or when it is newer than the clock.
+ * Whether every revision in the span left evidence is each source's own check.
+ *
+ * Token identity (see the module doc): a revision minted before this graph's
+ * origin last rotated (a `clear()`), or by a different physical store that
+ * happens to share this `graphId`, never satisfies this check even when the
+ * numeric clock values coincide. Reading the origin on `session` (rather than
+ * through `store.allocationOwner()`) is safe here, unlike in `revision()`: a
+ * real `since` came from an earlier `revision()` call, which only returns
+ * after the origins relation exists.
+ */
+async function reachableSpan(
+  session: LineageSession,
+  schema: SqlSchema,
+  graphId: string,
+  since: EngineRevision,
+): Promise<ReachableSpan | undefined> {
+  const anchor = parseLineageRevision(since);
+  if (anchor === undefined) return undefined;
+  const history = await readRecordedHistory(session, schema, graphId);
+  if (!historyReachesAnchor(history, anchor)) return undefined;
+  const current =
+    history.instant === undefined ?
+      GENESIS_REVISION_NUMBER
+    : recordedInstantRevision(history.instant);
+  return anchor.revision > current ? undefined : { anchor, current };
+}
+
 /**
  * Parses an `EngineRevision` this module minted back into the durable
  * origin and the numeric per-graph revision `changesSince` compares columns
@@ -338,7 +393,7 @@ function decodeAggregateRevision(value: bigint | number | string): number {
  */
 function parseLineageRevision(
   revision: EngineRevision,
-): Readonly<{ origin: string; revision: number }> | undefined {
+): LineageAnchor | undefined {
   const separatorIndex = revision.indexOf(LINEAGE_REVISION_SEPARATOR);
   if (separatorIndex <= 0) return undefined;
   const origin = revision.slice(0, separatorIndex);
@@ -455,20 +510,41 @@ function changedKeysSelect(
  * of a `"keys"` delta. See the module doc for why the two-armed predicate
  * covers every write shape and why `DISTINCT` is what keeps a row that
  * matches both arms (a resurrection) from being reported twice.
+ *
+ * `undefined` when the history these rows were read from no longer reaches
+ * `anchor` ({@link historyReachesAnchor}). The caller holds no lock, so an
+ * erasure or a `clear()` may have committed since {@link provenSpanStart}'s
+ * statements: each key statement judges the mark of its own snapshot, which is
+ * one statement and not one more round trip.
  */
 async function changedEntityKeys(
   session: LineageSession,
+  schema: SqlSchema,
   table: SqlFragment,
   graphId: string,
-  sinceRevision: number,
-): Promise<readonly EntityKey[]> {
-  const rows = await session.execute<Readonly<{ kind: string; id: string }>>(
+  anchor: LineageAnchor,
+): Promise<readonly EntityKey[] | undefined> {
+  const rows = await session.execute<
+    RecordedHistoryMarkRow & Readonly<{ kind: unknown; id: unknown }>
+  >(
     asCompiledReadRowsSql(sql`
-      ${changedKeysSelect(table, graphId, sinceRevision)}
-      ORDER BY kind, id
+      SELECT history.history_origin, history.history_erasure_floor,
+        changed_keys.kind, changed_keys.id
+      FROM ${recordedHistoryMarkRelation(schema, graphId)} AS history
+      LEFT JOIN (
+        ${changedKeysSelect(table, graphId, anchor.revision)}
+      ) AS changed_keys ON 1 = 1
+      ORDER BY changed_keys.kind, changed_keys.id
     `),
   );
-  return rows.map((row) => ({ kind: row.kind, id: row.id }));
+  if (!historyReachesAnchor(recordedHistoryMarkOf(rows[0], graphId), anchor))
+    return undefined;
+  const keys: EntityKey[] = [];
+  for (const { kind, id } of rows) {
+    if (typeof kind === "string" && typeof id === "string")
+      keys.push({ kind, id });
+  }
+  return keys;
 }
 
 /**
@@ -483,6 +559,8 @@ async function changedEntityKeys(
  * A caller holding only the key delta has no such second path, so a span this
  * answers `true` for changed something that delta cannot name. A token this
  * module did not mint has no revision to compare, and is reported as changed.
+ * So is a span whose history no longer reaches the anchor, for the reason
+ * {@link changedEntityKeys} gives.
  */
 async function recordedIdentityChangedSince<G extends GraphDef>(
   store: RecordedLineageStore<G>,
@@ -491,16 +569,25 @@ async function recordedIdentityChangedSince<G extends GraphDef>(
 ): Promise<boolean> {
   const parsed = parseLineageRevision(since);
   if (parsed === undefined) return true;
-  const rows = await session.execute<Readonly<{ changed: unknown }>>(
+  const { graphId, revisionSchema } = store;
+  const rows = await session.execute<
+    RecordedHistoryMarkRow & Readonly<{ changed: unknown }>
+  >(
     asCompiledReadRowsSql(sql`
-      SELECT 1 AS changed
-      FROM ${store.revisionSchema.recordedIdentityAssertionsTable}
-      WHERE graph_id = ${store.graphId}
-        AND ${changedAfterRevision(parsed.revision)}
-      LIMIT 1
+      SELECT history.history_origin, history.history_erasure_floor,
+        CASE WHEN EXISTS (
+          SELECT 1
+          FROM ${revisionSchema.recordedIdentityAssertionsTable}
+          WHERE graph_id = ${graphId}
+            AND ${changedAfterRevision(parsed.revision)}
+        ) THEN 1 ELSE 0 END AS changed
+      FROM ${recordedHistoryMarkRelation(revisionSchema, graphId)} AS history
     `),
   );
-  return rows.length > 0;
+  return (
+    !historyReachesAnchor(recordedHistoryMarkOf(rows[0], graphId), parsed) ||
+    Number(rows[0]?.changed) !== 0
+  );
 }
 
 /**
@@ -992,52 +1079,31 @@ function recordedRelationsSource<G extends GraphDef>(
   }
 
   /**
-   * The numeric revision `since` names when this source can prove the span
-   * from it to the graph's current clock, else `undefined` (`unbounded`):
-   * the token parses, its origin is the graph's LIVE origin, it is not newer
-   * than the clock, and every revision in the span left recorded evidence.
+   * The anchor `since` names when this source can prove the span from it to
+   * the graph's current clock, else `undefined` (`unbounded`): the history
+   * still holds the span ({@link reachableSpan}), and every revision in it left
+   * recorded evidence.
    */
   async function provenSpanStart(
     session: LineageSession,
     since: EngineRevision,
-  ): Promise<number | undefined> {
-    const parsed = parseLineageRevision(since);
-    if (parsed === undefined) return undefined;
-
-    // Token identity (see the module doc): a revision minted before this
-    // graph's origin last rotated (a `clear()`), or by a different physical
-    // store that happens to share this `graphId`, can never satisfy this
-    // check even when the numeric clock values below coincide. Reading
-    // directly on `session` (rather than through `resolveOrigin`) is safe
-    // here, unlike in `revision()`: a real `since` already came from some
-    // earlier `revision()` call, which only ever returns after
-    // `store.allocationOwner()` has ensured the origins relation exists.
-    const liveOrigin = await readRevisionOrigin(session, schema, graphId);
-    if (liveOrigin === undefined || liveOrigin !== parsed.origin) {
-      return undefined;
-    }
-
-    const requested = parsed.revision;
-    const currentInstant = await readRecordedClock(session, schema, graphId);
-    const currentRevision =
-      currentInstant === undefined ?
-        GENESIS_REVISION_NUMBER
-      : recordedInstantRevision(currentInstant);
-    if (requested > currentRevision) return undefined;
-
-    if (requested < currentRevision) {
+  ): Promise<LineageAnchor | undefined> {
+    const span = await reachableSpan(session, schema, graphId, since);
+    if (span === undefined) return undefined;
+    const { anchor, current } = span;
+    if (anchor.revision < current) {
       // Completeness evidence (see the module doc): the span is trustworthy
       // only when EVERY revision in it left a recorded row behind.
       const evidenced = await evidencedRevisionCount(
         session,
         schema,
         graphId,
-        requested,
-        currentRevision,
+        anchor.revision,
+        current,
       );
-      if (evidenced < currentRevision - requested) return undefined;
+      if (evidenced < current - anchor.revision) return undefined;
     }
-    return requested;
+    return anchor;
   }
 
   async function changesSince(
@@ -1046,45 +1112,49 @@ function recordedRelationsSource<G extends GraphDef>(
     requestedGraphId: string,
   ): Promise<LineageDelta> {
     refuseForeignGraph(requestedGraphId);
-    const requested = await provenSpanStart(session, since);
-    if (requested === undefined) return UNBOUNDED_DELTA;
+    const anchor = await provenSpanStart(session, since);
+    if (anchor === undefined) return UNBOUNDED_DELTA;
 
     const [nodes, edges] = await settleAll([
       () =>
         changedEntityKeys(
           session,
+          schema,
           schema.recordedNodesTable,
           graphId,
-          requested,
+          anchor,
         ),
       () =>
         changedEntityKeys(
           session,
+          schema,
           schema.recordedEdgesTable,
           graphId,
-          requested,
+          anchor,
         ),
     ]);
+    if (nodes === undefined || edges === undefined) return UNBOUNDED_DELTA;
     return { kind: "keys", nodes, edges };
   }
 
   /**
    * Answers every region from the recorded relations, one batched read per
    * relation ({@link recordedRelationRegionKeys}), each region's keys bounded
-   * in the query.
+   * in the query. The session holds the graph write lock, which excludes an
+   * erasure, so the span proven first holds for every statement after it.
    */
   async function readSetDelta(
     session: ReadSetSession,
     since: EngineRevision,
     regions: readonly ReadSetRegion[],
   ): Promise<ReadSetDelta> {
-    const requested = await provenSpanStart(session, since);
-    if (requested === undefined) return UNBOUNDED_READ_SET_DELTA;
+    const anchor = await provenSpanStart(session, since);
+    if (anchor === undefined) return UNBOUNDED_READ_SET_DELTA;
     const nodeKeys = await recordedRelationRegionKeys(
       session,
       schema.recordedNodesTable,
       graphId,
-      requested,
+      anchor.revision,
       "nodes",
       regions,
     );
@@ -1092,7 +1162,7 @@ function recordedRelationsSource<G extends GraphDef>(
       session,
       schema.recordedEdgesTable,
       graphId,
-      requested,
+      anchor.revision,
       "edges",
       regions,
     );
@@ -1154,36 +1224,30 @@ function revisionJournalSource<G extends GraphDef>(
     since: EngineRevision,
     identityEntries: JournalIdentityEntries,
   ): Promise<LineageDelta> {
-    const parsed = parseLineageRevision(since);
-    if (parsed === undefined) return UNBOUNDED_DELTA;
-    const liveOrigin = await readRevisionOrigin(session, schema, graphId);
-    if (liveOrigin === undefined || liveOrigin !== parsed.origin) {
-      return UNBOUNDED_DELTA;
-    }
-    const currentInstant = await readRecordedClock(session, schema, graphId);
-    const current =
-      currentInstant === undefined ? 0 : (
-        recordedInstantRevision(currentInstant)
-      );
-    if (parsed.revision > current) return UNBOUNDED_DELTA;
-    if (parsed.revision === current) {
+    const span = await reachableSpan(session, schema, graphId, since);
+    if (span === undefined) return UNBOUNDED_DELTA;
+    const { anchor, current } = span;
+    if (anchor.revision === current) {
       return { kind: "keys", nodes: [], edges: [] };
     }
 
+    // An erasure removes journal rows too, so the statement that reads them
+    // judges the history it read them from.
     const rows = await session.execute<
-      Readonly<{
-        revision_count: string;
-        all_complete: number;
-        entity: unknown;
-        kind: unknown;
-        id: unknown;
-      }>
+      RecordedHistoryMarkRow &
+        Readonly<{
+          revision_count: string;
+          all_complete: number;
+          entity: unknown;
+          kind: unknown;
+          id: unknown;
+        }>
     >(
       asCompiledReadRowsSql(sql`
         WITH changes AS (
           SELECT revision, entity, kind, id, complete
           FROM ${sql.identifier(resolveRevisionChangesTableName(schema.tables))}
-          WHERE graph_id = ${graphId} AND revision > ${parsed.revision}
+          WHERE graph_id = ${graphId} AND revision > ${anchor.revision}
             AND revision <= ${current}
         ), summary AS (
           SELECT CAST(count(DISTINCT revision) AS text) AS revision_count,
@@ -1191,9 +1255,10 @@ function revisionJournalSource<G extends GraphDef>(
               THEN 1 ELSE 0 END), 1) AS all_complete
           FROM changes
         )
-        SELECT summary.revision_count, summary.all_complete,
-          keys.entity, keys.kind, keys.id
-        FROM summary LEFT JOIN (
+        SELECT history.history_origin, history.history_erasure_floor,
+          summary.revision_count, summary.all_complete, keys.entity, keys.kind, keys.id
+        FROM ${recordedHistoryMarkRelation(schema, graphId)} AS history
+        CROSS JOIN summary LEFT JOIN (
           SELECT DISTINCT entity, kind, id FROM changes
           WHERE entity IN ('node', 'edge')
         ) AS keys ON TRUE
@@ -1203,7 +1268,8 @@ function revisionJournalSource<G extends GraphDef>(
     const summary = rows[0];
     if (
       summary === undefined ||
-      Number(summary.revision_count) !== current - parsed.revision ||
+      !historyReachesAnchor(recordedHistoryMarkOf(summary, graphId), anchor) ||
+      Number(summary.revision_count) !== current - anchor.revision ||
       summary.all_complete !== 1
     ) {
       return UNBOUNDED_DELTA;

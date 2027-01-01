@@ -11,7 +11,10 @@ import {
   graphRelationsProvisionedBy,
   resolveGraphRelationNames,
 } from "../backend/graph-relations";
-import { RECORDED_ANCHOR_RETENTION_COLUMN } from "../backend/recorded-storage";
+import {
+  RECORDED_ANCHOR_RETENTION_COLUMN,
+  RECORDED_ERASURE_FLOOR_COLUMN,
+} from "../backend/recorded-storage";
 import type { GraphBackend } from "../backend/types";
 import type { GraphDef } from "../core/define-graph";
 import { resolveGraphVectorSlots } from "../core/embedding";
@@ -153,7 +156,10 @@ const DIGEST_BASELINES: readonly ReadonlySet<string>[] = [
 const DIGEST_COLUMNS_ADDED_AFTER_FIRST_FORK_RELEASE: Readonly<
   Record<string, readonly string[]>
 > = {
-  [FORK_RELATION_NAMES.recordedClock]: [RECORDED_ANCHOR_RETENTION_COLUMN],
+  [FORK_RELATION_NAMES.recordedClock]: [
+    RECORDED_ANCHOR_RETENTION_COLUMN,
+    RECORDED_ERASURE_FLOOR_COLUMN,
+  ],
 };
 
 /** The relations every target holds, since the first baseline required them. */

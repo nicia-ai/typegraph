@@ -123,6 +123,7 @@ import { identityTransitionLogUnavailableError } from "../identity/transition-lo
 import { type SqlSchema } from "../query/compiler/schema";
 import { orientCompositionEndpoints } from "../registry/composition-relation";
 import { type KindRegistry } from "../registry/kind-registry";
+import { canonicalEqual } from "../schema/canonical";
 import {
   acyclicityProbeContext,
   assertEdgeRelationsAcyclic,
@@ -214,6 +215,7 @@ import {
 import { type Store } from "../store/store";
 import { reviveStoredDateProps } from "../store/stored-date-revival";
 import { type CompositionNodeRef } from "../store/types";
+import { keptPropertyRefusal } from "../store/update-image";
 import { chunk } from "../utils/array";
 import { compareCodePoints } from "../utils/compare";
 import {
@@ -228,6 +230,7 @@ import { requireDefined } from "../utils/presence";
 import {
   renderStoredValue,
   type StoredRendering,
+  storedRendering,
 } from "../utils/stored-rendering";
 import { encodeTupleKey, nodeRefKey } from "../utils/tuple-key";
 import {
@@ -2800,6 +2803,14 @@ async function updateImportedNode(
     windowEndFrame: NodeWindowEndFrame;
   }>,
 ): Promise<ImportedNodeUpdate> {
+  const rewritten = rewrittenStoredProperties(
+    { entityType: "node", kind: node.kind, id: node.id },
+    args.schema,
+    node.properties,
+    args.existing.props,
+    args.validatedProps,
+  );
+  if (rewritten !== undefined) return { outcome: "refused", error: rewritten };
   try {
     // The widened guard wraps a WRITE here, not a probe, so what it recovers
     // from is worth stating: `reviseNode` raises neither a `DisjointError` nor a
@@ -4605,6 +4616,16 @@ async function applyExistingEdgeDisposition(
       if (existing.deleted_at !== undefined) {
         return { status: "skipped", liveTarget: false };
       }
+      const rewritten = rewrittenStoredProperties(
+        { entityType: "edge", kind: edge.kind, id: edge.id },
+        registration.type.schema,
+        edge.properties,
+        existing.props,
+        props,
+      );
+      if (rewritten !== undefined) {
+        return { status: "error", error: rewritten };
+      }
       const identityUpdateError = importedEdgeIdentityUpdateError(
         registration,
         edge,
@@ -6409,6 +6430,38 @@ export function validateImportProperties(
     const message = error instanceof Error ? error.message : String(error);
     return { success: false, error: `Validation error: ${message}` };
   }
+}
+
+/**
+ * The error of an `onConflict: "update"` row whose schema would rewrite a
+ * value the row already holds, or `undefined`. A document states the whole
+ * row, in the stored form an export reads, so a property it states with the
+ * value already stored is one it does not change. It is held to the rule a
+ * store update holds the properties it does not state to
+ * ({@link keptPropertyRefusal}).
+ */
+function rewrittenStoredProperties(
+  row: Readonly<{ entityType: "node" | "edge"; kind: string; id: string }>,
+  schema: z.ZodType,
+  documentProperties: Readonly<Record<string, unknown>>,
+  storedProps: EdgeRow["props"],
+  image: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const stored = rowPropsToObject(storedProps);
+  return keptPropertyRefusal({
+    schema,
+    stored,
+    image,
+    kept: Object.keys(stored).filter(
+      (property) =>
+        hasOwnKey(documentProperties, property) &&
+        canonicalEqual(
+          storedRendering(documentProperties[property]),
+          stored[property],
+        ),
+    ),
+    context: row,
+  })?.message;
 }
 
 function formatZodError(error: z.ZodError): string {

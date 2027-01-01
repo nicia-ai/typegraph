@@ -214,6 +214,28 @@ repeated id in one batch, judged against the row the batch just queued),
 where, as with the inverted-window refusal, it is recorded as a per-row error
 prefixed with the code rather than aborting the import.
 
+#### `STORED_PROPERTY_NOT_PRESERVED`
+
+A `ValidationError` whose issue carries the exported code
+`STORED_PROPERTY_NOT_PRESERVED` refused an update, upsert, set update,
+`reparent` or graph merge because the kind's schema does not keep a stored
+value the write does not change. The schema re-validates the whole row, and it
+either refuses that value or turns it into another one. The issue's `path`
+names the property. Nothing is written.
+
+```typescript
+import { STORED_PROPERTY_NOT_PRESERVED_CODE } from "@nicia-ai/typegraph/errors";
+
+const properties = error.details.issues
+  .filter((issue) => issue.code === STORED_PROPERTY_NOT_PRESERVED_CODE)
+  .map((issue) => issue.path);
+```
+
+State each named property in the update, as you would in a create, or make the
+schema accept its own output unchanged. An import reports the same refusal as a
+per-row error. See
+[Transforms must be idempotent](/core-concepts#transforms-must-be-idempotent).
+
 #### `ENTITY_ALREADY_EXISTS`
 
 A `ValidationError` whose issue carries the exported code
@@ -2801,8 +2823,9 @@ Re-read the inputs and retry with a new anchor. See [Refusing a Write Whose Inpu
 ### `ReadSetUnverifiableError`
 
 Thrown by `tx.assertUnchangedSince()` when the lineage source cannot prove what
-changed since the anchor: an unknown anchor, one from before `store.clear()`, or
-a span containing a revision that left no evidence. Retrying with the same anchor
+changed since the anchor: an unknown anchor, one from before `store.clear()` or
+before the graph's [erasure floor](/backend-setup/#base-schema-version-10-the-erasure-floor),
+or a span containing a revision that left no evidence. Retrying with the same anchor
 cannot succeed; take a new anchor and re-read.
 
 ## Error Handling Patterns

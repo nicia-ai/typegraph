@@ -61,6 +61,7 @@ import {
   type VectorSimilarityPredicate,
 } from "../ast";
 import { getDialect } from "../dialect";
+import { applyAggregateFilter } from "../dialect/aggregate-filter";
 import { type FulltextStrategy } from "../dialect/fulltext-strategy";
 import {
   type BuiltinDialectAdapter,
@@ -83,6 +84,7 @@ import {
   aliasCountColumnName,
   aliasCountCteName,
   aliasCteName,
+  filteredCountColumnName,
   lateMaterializedPhysicalAlias,
 } from "./alias-names";
 import { assertAliasPredicatesReadOnlyTheirTarget } from "./alias-predicate-scope";
@@ -140,7 +142,11 @@ import {
   getPredicatesForAlias,
   type PredicateIndex,
 } from "./predicate-utils";
-import { compileFieldValue, type PredicateCompilerContext } from "./predicates";
+import {
+  compileFieldValue,
+  compilePredicateExpression,
+  type PredicateCompilerContext,
+} from "./predicates";
 import { recordedOriginColumn, withOriginColumn } from "./recorded-origin";
 import {
   compileVariableLengthQuery,
@@ -959,6 +965,8 @@ type CountAggregateFastPathPlan = Readonly<{
   requiresEdgeCount: boolean;
   /** countDistinct over `traversal.edgeAlias`. */
   requiresEdgeCountDistinct: boolean;
+  /** Counts with a filter of their own; each gets its own column. */
+  filteredCounts: readonly AggregateExpr[];
 }>;
 
 function resolveCountAggregateFastPath(
@@ -1004,6 +1012,7 @@ function resolveCountAggregateFastPath(
   let requiresNodeCountDistinct = false;
   let requiresEdgeCount = false;
   let requiresEdgeCountDistinct = false;
+  const filteredCounts: AggregateExpr[] = [];
 
   for (const projectedField of ast.projection.fields) {
     const source = projectedField.source;
@@ -1027,26 +1036,31 @@ function resolveCountAggregateFastPath(
       return undefined;
     }
 
+    if (source.function !== "count" && source.function !== "countDistinct") {
+      return undefined;
+    }
+
+    if (source.filter !== undefined) {
+      filteredCounts.push(source);
+      continue;
+    }
+
     if (source.function === "count") {
       if (isNodeTarget) requiresNodeCount = true;
       else requiresEdgeCount = true;
       continue;
     }
 
-    if (source.function === "countDistinct") {
-      if (isNodeTarget) requiresNodeCountDistinct = true;
-      else requiresEdgeCountDistinct = true;
-      continue;
-    }
-
-    return undefined;
+    if (isNodeTarget) requiresNodeCountDistinct = true;
+    else requiresEdgeCountDistinct = true;
   }
 
   if (
     !requiresNodeCount &&
     !requiresNodeCountDistinct &&
     !requiresEdgeCount &&
-    !requiresEdgeCountDistinct
+    !requiresEdgeCountDistinct &&
+    filteredCounts.length === 0
   ) {
     return undefined;
   }
@@ -1057,6 +1071,7 @@ function resolveCountAggregateFastPath(
     requiresNodeCountDistinct,
     requiresEdgeCount,
     requiresEdgeCountDistinct,
+    filteredCounts,
   };
 }
 
@@ -1090,6 +1105,7 @@ function compileCountAggregateFastPath(
     requiresNodeCountDistinct,
     requiresEdgeCount,
     requiresEdgeCountDistinct,
+    filteredCounts,
   } = plan;
   const { dialect } = ctx;
   const startAlias = ast.start.alias;
@@ -1175,7 +1191,10 @@ function compileCountAggregateFastPath(
   // keeps consistent with the target node's kind at insert time).
   const hasNodePredicates = nodePredicateClauses.length > 0;
   const requiresNodeJoin =
-    requiresNodeCount || requiresNodeCountDistinct || hasNodePredicates;
+    requiresNodeCount ||
+    requiresNodeCountDistinct ||
+    hasNodePredicates ||
+    filteredCounts.some((source) => source.field.alias === traversal.nodeAlias);
 
   // Join style depends on how the target-node join interacts with the
   // aggregates:
@@ -1254,6 +1273,31 @@ function compileCountAggregateFastPath(
     );
   }
 
+  const filteredCountColumns = new Map<AggregateExpr, string>();
+  for (const [index, source] of filteredCounts.entries()) {
+    const column = filteredCountColumnName(index);
+    countColumns.register(
+      column,
+      `filtered-count\u0000${index}`,
+      `a filtered count of alias "${source.field.alias}"`,
+    );
+    filteredCountColumns.set(source, column);
+    const isEdge = source.field.alias === traversal.edgeAlias;
+    const id = sql.raw(isEdge ? "e.id" : "n.id");
+    const aggregate = applyAggregateFilter(
+      source.function === "count" ?
+        sql`COUNT(${id})`
+      : sql`COUNT(DISTINCT ${id})`,
+      source.filter === undefined ?
+        undefined
+      : compilePredicateExpression(
+          source.filter,
+          isEdge ? edgePredicateContext : nodePredicateContext,
+        ),
+    );
+    aggregateColumns.push(sql`${aggregate} AS ${sql.raw(column)}`);
+  }
+
   // LIMIT push-down: when the outer SELECT applies LIMIT/OFFSET that do not
   // depend on aggregate results, we can reduce the start CTE to just the
   // required rows before aggregation. This turns an O(|start|) GROUP BY
@@ -1319,6 +1363,8 @@ function compileCountAggregateFastPath(
   `;
 
   function resolveCountColumn(source: AggregateExpr): string {
+    const filteredColumn = filteredCountColumns.get(source);
+    if (filteredColumn !== undefined) return filteredColumn;
     const isEdge = source.field.alias === traversal.edgeAlias;
     if (source.function === "countDistinct") {
       return isEdge ? edgeCountDistinctColumn : nodeCountDistinctColumn;

@@ -7,20 +7,96 @@
 import {
   type AggregateComparisonPredicate,
   type AggregateExpr,
+  type AggregateFunction,
   type ComparisonOp,
   type FieldRef,
+  type ValueType,
 } from "../ast";
 import { jsonPointer } from "../json-pointer";
+import { type AggregateAliasMap } from "./executable-aggregate-query";
+import {
+  type AggregateOptions,
+  type AnyFilteredAggregateExpr,
+  assertAggregateOptions,
+  type FilteredAggregateComparison,
+  type FilteredAggregateExpr,
+} from "./filtered-aggregate";
 
 // ============================================================
 // Aggregate Helpers
 // ============================================================
 
+/** What a count reads: the alias's id, or one property. */
+export type AggregateCountField<
+  Alias extends string,
+  Property extends string,
+> = FieldRef<
+  unknown,
+  Alias,
+  readonly ["id"] | readonly ["props"],
+  readonly [Property]
+>;
+
+/** One property of an alias. */
+export type AggregatePropertyField<
+  Alias extends string,
+  Property extends string,
+> = FieldRef<unknown, Alias, readonly ["props"], readonly [Property]>;
+
+/** Aggregate options as the implementations see them, whatever the query. */
+type AnyAggregateOptions = AggregateOptions<never, string>;
+
+function propertyField(
+  alias: string,
+  field: string,
+  valueType?: ValueType,
+): FieldRef {
+  return {
+    __type: "field_ref",
+    alias,
+    path: ["props"],
+    jsonPointer: jsonPointer([field]),
+    ...(valueType === undefined ? {} : { valueType }),
+  };
+}
+
+function buildAggregate<Function extends AggregateFunction>(
+  aggregateFunction: Function,
+  operand: FieldRef,
+  options: AnyAggregateOptions | undefined,
+): AggregateExpr<Function> | FilteredAggregateExpr<Function, FieldRef, never> {
+  const aggregate: AggregateExpr<Function> = {
+    __type: "aggregate",
+    function: aggregateFunction,
+    field: operand,
+  };
+  if (options === undefined) return aggregate;
+  assertAggregateOptions(aggregateFunction, options);
+  return { __type: "filtered_aggregate", aggregate, where: options.where };
+}
+
+function buildCount<Function extends "count" | "countDistinct">(
+  aggregateFunction: Function,
+  alias: string,
+  fieldOrOptions: string | AnyAggregateOptions | undefined,
+  options: AnyAggregateOptions | undefined,
+): AggregateExpr<Function> | FilteredAggregateExpr<Function, FieldRef, never> {
+  const field = typeof fieldOrOptions === "string" ? fieldOrOptions : undefined;
+  return buildAggregate(
+    aggregateFunction,
+    field ?
+      propertyField(alias, field)
+    : { __type: "field_ref", alias, path: ["id"], valueType: "string" },
+    typeof fieldOrOptions === "object" ? fieldOrOptions : options,
+  );
+}
+
 /**
  * Creates a COUNT aggregate expression.
  *
- * @param alias - The node alias to count
+ * @param alias - The node or edge alias to count
  * @param field - Optional field to count (defaults to counting nodes by ID)
+ * @param options - `where` counts only the rows its predicate holds for
  *
  * @example
  * ```typescript
@@ -29,6 +105,9 @@ import { jsonPointer } from "../json-pointer";
  *
  * // COUNT persons with email field
  * count("p", "email")
+ *
+ * // COUNT only the persons a predicate holds for, in the same scan
+ * count("p", { where: (p) => p.isHighRisk.eq(true) })
  * ```
  */
 export function count<
@@ -37,33 +116,41 @@ export function count<
 >(
   alias: Alias,
   field?: Property,
-): AggregateExpr<
+): AggregateExpr<"count", AggregateCountField<Alias, Property>>;
+export function count<
+  const Alias extends string,
+  Aliases extends AggregateAliasMap,
+>(
+  alias: Alias,
+  options: AggregateOptions<Aliases, Alias>,
+): FilteredAggregateExpr<"count", AggregateCountField<Alias, string>, Aliases>;
+export function count<
+  const Alias extends string,
+  const Property extends string,
+  Aliases extends AggregateAliasMap,
+>(
+  alias: Alias,
+  field: Property,
+  options: AggregateOptions<Aliases, Alias>,
+): FilteredAggregateExpr<
   "count",
-  FieldRef<
-    unknown,
-    Alias,
-    readonly ["id"] | readonly ["props"],
-    readonly [Property]
-  >
-> {
-  return {
-    __type: "aggregate",
-    function: "count",
-    field: {
-      __type: "field_ref",
-      alias,
-      path: field ? ["props"] : ["id"],
-      jsonPointer: field ? jsonPointer([field]) : undefined,
-      valueType: field ? undefined : "string",
-    },
-  };
+  AggregateCountField<Alias, Property>,
+  Aliases
+>;
+export function count(
+  alias: string,
+  fieldOrOptions?: string | AnyAggregateOptions,
+  options?: AnyAggregateOptions,
+): AggregateExpr<"count"> | FilteredAggregateExpr<"count", FieldRef, never> {
+  return buildCount("count", alias, fieldOrOptions, options);
 }
 
 /**
  * Creates a COUNT DISTINCT aggregate expression.
  *
- * @param alias - The node alias to count
+ * @param alias - The node or edge alias to count
  * @param field - Optional field to count distinct values of
+ * @param options - `where` counts only the rows its predicate holds for
  */
 export function countDistinct<
   const Alias extends string,
@@ -71,26 +158,39 @@ export function countDistinct<
 >(
   alias: Alias,
   field?: Property,
-): AggregateExpr<
+): AggregateExpr<"countDistinct", AggregateCountField<Alias, Property>>;
+export function countDistinct<
+  const Alias extends string,
+  Aliases extends AggregateAliasMap,
+>(
+  alias: Alias,
+  options: AggregateOptions<Aliases, Alias>,
+): FilteredAggregateExpr<
   "countDistinct",
-  FieldRef<
-    unknown,
-    Alias,
-    readonly ["id"] | readonly ["props"],
-    readonly [Property]
-  >
-> {
-  return {
-    __type: "aggregate",
-    function: "countDistinct",
-    field: {
-      __type: "field_ref",
-      alias,
-      path: field ? ["props"] : ["id"],
-      jsonPointer: field ? jsonPointer([field]) : undefined,
-      valueType: field ? undefined : "string",
-    },
-  };
+  AggregateCountField<Alias, string>,
+  Aliases
+>;
+export function countDistinct<
+  const Alias extends string,
+  const Property extends string,
+  Aliases extends AggregateAliasMap,
+>(
+  alias: Alias,
+  field: Property,
+  options: AggregateOptions<Aliases, Alias>,
+): FilteredAggregateExpr<
+  "countDistinct",
+  AggregateCountField<Alias, Property>,
+  Aliases
+>;
+export function countDistinct(
+  alias: string,
+  fieldOrOptions?: string | AnyAggregateOptions,
+  options?: AnyAggregateOptions,
+):
+  | AggregateExpr<"countDistinct">
+  | FilteredAggregateExpr<"countDistinct", FieldRef, never> {
+  return buildCount("countDistinct", alias, fieldOrOptions, options);
 }
 
 /**
@@ -150,103 +250,129 @@ export function countDistinctEdges<const Alias extends string>(
 /**
  * Creates a SUM aggregate expression.
  *
- * @param alias - The node alias
+ * @param alias - The node or edge alias
  * @param field - The numeric field to sum
+ * @param options - `where` aggregates only the rows its predicate holds for
  */
 export function sum<const Alias extends string, const Property extends string>(
   alias: Alias,
   field: Property,
-): AggregateExpr<
+): AggregateExpr<"sum", AggregatePropertyField<Alias, Property>>;
+export function sum<
+  const Alias extends string,
+  const Property extends string,
+  Aliases extends AggregateAliasMap,
+>(
+  alias: Alias,
+  field: Property,
+  options: AggregateOptions<Aliases, Alias>,
+): FilteredAggregateExpr<
   "sum",
-  FieldRef<unknown, Alias, readonly ["props"], readonly [Property]>
-> {
-  return {
-    __type: "aggregate",
-    function: "sum",
-    field: {
-      __type: "field_ref",
-      alias,
-      path: ["props"],
-      jsonPointer: jsonPointer([field]),
-      valueType: "number",
-    },
-  };
+  AggregatePropertyField<Alias, Property>,
+  Aliases
+>;
+export function sum(
+  alias: string,
+  field: string,
+  options?: AnyAggregateOptions,
+): AggregateExpr<"sum"> | FilteredAggregateExpr<"sum", FieldRef, never> {
+  return buildAggregate("sum", propertyField(alias, field, "number"), options);
 }
 
 /**
  * Creates an AVG aggregate expression.
  *
- * @param alias - The node alias
+ * @param alias - The node or edge alias
  * @param field - The numeric field to average
+ * @param options - `where` aggregates only the rows its predicate holds for
  */
 export function avg<const Alias extends string, const Property extends string>(
   alias: Alias,
   field: Property,
-): AggregateExpr<
+): AggregateExpr<"avg", AggregatePropertyField<Alias, Property>>;
+export function avg<
+  const Alias extends string,
+  const Property extends string,
+  Aliases extends AggregateAliasMap,
+>(
+  alias: Alias,
+  field: Property,
+  options: AggregateOptions<Aliases, Alias>,
+): FilteredAggregateExpr<
   "avg",
-  FieldRef<unknown, Alias, readonly ["props"], readonly [Property]>
-> {
-  return {
-    __type: "aggregate",
-    function: "avg",
-    field: {
-      __type: "field_ref",
-      alias,
-      path: ["props"],
-      jsonPointer: jsonPointer([field]),
-      valueType: "number",
-    },
-  };
+  AggregatePropertyField<Alias, Property>,
+  Aliases
+>;
+export function avg(
+  alias: string,
+  field: string,
+  options?: AnyAggregateOptions,
+): AggregateExpr<"avg"> | FilteredAggregateExpr<"avg", FieldRef, never> {
+  return buildAggregate("avg", propertyField(alias, field, "number"), options);
 }
 
 /**
  * Creates a MIN aggregate expression.
  *
- * @param alias - The node alias
+ * @param alias - The node or edge alias
  * @param field - The field to find minimum of
+ * @param options - `where` aggregates only the rows its predicate holds for
  */
 export function min<const Alias extends string, const Property extends string>(
   alias: Alias,
   field: Property,
-): AggregateExpr<
+): AggregateExpr<"min", AggregatePropertyField<Alias, Property>>;
+export function min<
+  const Alias extends string,
+  const Property extends string,
+  Aliases extends AggregateAliasMap,
+>(
+  alias: Alias,
+  field: Property,
+  options: AggregateOptions<Aliases, Alias>,
+): FilteredAggregateExpr<
   "min",
-  FieldRef<unknown, Alias, readonly ["props"], readonly [Property]>
-> {
-  return {
-    __type: "aggregate",
-    function: "min",
-    field: {
-      __type: "field_ref",
-      alias,
-      path: ["props"],
-      jsonPointer: jsonPointer([field]),
-    },
-  };
+  AggregatePropertyField<Alias, Property>,
+  Aliases
+>;
+export function min(
+  alias: string,
+  field: string,
+  options?: AnyAggregateOptions,
+): AggregateExpr<"min"> | FilteredAggregateExpr<"min", FieldRef, never> {
+  return buildAggregate("min", propertyField(alias, field), options);
 }
 
 /**
  * Creates a MAX aggregate expression.
  *
- * @param alias - The node alias
+ * @param alias - The node or edge alias
  * @param field - The field to find maximum of
+ * @param options - `where` aggregates only the rows its predicate holds for
  */
 export function max<const Alias extends string, const Property extends string>(
   alias: Alias,
   field: Property,
-): AggregateExpr<
+): AggregateExpr<"max", AggregatePropertyField<Alias, Property>>;
+export function max<
+  const Alias extends string,
+  const Property extends string,
+  Aliases extends AggregateAliasMap,
+>(
+  alias: Alias,
+  field: Property,
+  options: AggregateOptions<Aliases, Alias>,
+): FilteredAggregateExpr<
   "max",
-  FieldRef<unknown, Alias, readonly ["props"], readonly [Property]>
-> {
-  return {
-    __type: "aggregate",
-    function: "max",
-    field: {
-      __type: "field_ref",
-      alias,
-      path: ["props"],
-      jsonPointer: jsonPointer([field]),
-    },
-  };
+  AggregatePropertyField<Alias, Property>,
+  Aliases
+>;
+export function max(
+  alias: string,
+  field: string,
+  options?: AnyAggregateOptions,
+): AggregateExpr<"max"> | FilteredAggregateExpr<"max", FieldRef, never> {
+  return buildAggregate("max", propertyField(alias, field), options);
 }
 
 /**
@@ -329,69 +455,128 @@ export function field<
  * having(avg("p", "salary"), "gte", 50000)
  * ```
  */
+export function having<Aliases extends AggregateAliasMap>(
+  aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>,
+  op: ComparisonOp,
+  value: number | string | boolean,
+): FilteredAggregateComparison<Aliases>;
 export function having(
   aggregate: AggregateExpr,
   op: ComparisonOp,
   value: number | string | boolean,
-): AggregateComparisonPredicate {
-  return {
-    __type: "aggregate_comparison",
+): AggregateComparisonPredicate;
+export function having(
+  aggregate: AggregateExpr | AnyFilteredAggregateExpr,
+  op: ComparisonOp,
+  value: number | string | boolean,
+): AggregateComparisonPredicate | FilteredAggregateComparison<never> {
+  return compareAggregate(aggregate, op, value);
+}
+
+function compareAggregate(
+  aggregate: AggregateExpr | AnyFilteredAggregateExpr,
+  op: ComparisonOp,
+  value: number | string | boolean,
+): AggregateComparisonPredicate | FilteredAggregateComparison<never> {
+  const comparison = {
     op,
-    aggregate,
     value: {
       __type: "literal",
       value,
       valueType: typeof value === "number" ? "number" : "string",
     },
-  };
+  } as const;
+  return aggregate.__type === "aggregate" ?
+      { __type: "aggregate_comparison", aggregate, ...comparison }
+    : { __type: "filtered_aggregate_comparison", aggregate, ...comparison };
 }
 
 /**
  * Creates a HAVING predicate: aggregate > value
  */
+export function havingGt<Aliases extends AggregateAliasMap>(
+  aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>,
+  value: number,
+): FilteredAggregateComparison<Aliases>;
 export function havingGt(
   aggregate: AggregateExpr,
   value: number,
-): AggregateComparisonPredicate {
-  return having(aggregate, "gt", value);
+): AggregateComparisonPredicate;
+export function havingGt(
+  aggregate: AggregateExpr | AnyFilteredAggregateExpr,
+  value: number,
+): AggregateComparisonPredicate | FilteredAggregateComparison<never> {
+  return compareAggregate(aggregate, "gt", value);
 }
 
 /**
  * Creates a HAVING predicate: aggregate >= value
  */
+export function havingGte<Aliases extends AggregateAliasMap>(
+  aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>,
+  value: number,
+): FilteredAggregateComparison<Aliases>;
 export function havingGte(
   aggregate: AggregateExpr,
   value: number,
-): AggregateComparisonPredicate {
-  return having(aggregate, "gte", value);
+): AggregateComparisonPredicate;
+export function havingGte(
+  aggregate: AggregateExpr | AnyFilteredAggregateExpr,
+  value: number,
+): AggregateComparisonPredicate | FilteredAggregateComparison<never> {
+  return compareAggregate(aggregate, "gte", value);
 }
 
 /**
  * Creates a HAVING predicate: aggregate < value
  */
+export function havingLt<Aliases extends AggregateAliasMap>(
+  aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>,
+  value: number,
+): FilteredAggregateComparison<Aliases>;
 export function havingLt(
   aggregate: AggregateExpr,
   value: number,
-): AggregateComparisonPredicate {
-  return having(aggregate, "lt", value);
+): AggregateComparisonPredicate;
+export function havingLt(
+  aggregate: AggregateExpr | AnyFilteredAggregateExpr,
+  value: number,
+): AggregateComparisonPredicate | FilteredAggregateComparison<never> {
+  return compareAggregate(aggregate, "lt", value);
 }
 
 /**
  * Creates a HAVING predicate: aggregate <= value
  */
+export function havingLte<Aliases extends AggregateAliasMap>(
+  aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>,
+  value: number,
+): FilteredAggregateComparison<Aliases>;
 export function havingLte(
   aggregate: AggregateExpr,
   value: number,
-): AggregateComparisonPredicate {
-  return having(aggregate, "lte", value);
+): AggregateComparisonPredicate;
+export function havingLte(
+  aggregate: AggregateExpr | AnyFilteredAggregateExpr,
+  value: number,
+): AggregateComparisonPredicate | FilteredAggregateComparison<never> {
+  return compareAggregate(aggregate, "lte", value);
 }
 
 /**
  * Creates a HAVING predicate: aggregate = value
  */
+export function havingEq<Aliases extends AggregateAliasMap>(
+  aggregate: FilteredAggregateExpr<AggregateFunction, FieldRef, Aliases>,
+  value: number,
+): FilteredAggregateComparison<Aliases>;
 export function havingEq(
   aggregate: AggregateExpr,
   value: number,
-): AggregateComparisonPredicate {
-  return having(aggregate, "eq", value);
+): AggregateComparisonPredicate;
+export function havingEq(
+  aggregate: AggregateExpr | AnyFilteredAggregateExpr,
+  value: number,
+): AggregateComparisonPredicate | FilteredAggregateComparison<never> {
+  return compareAggregate(aggregate, "eq", value);
 }

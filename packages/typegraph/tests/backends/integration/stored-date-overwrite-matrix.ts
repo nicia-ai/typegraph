@@ -4,15 +4,10 @@
  *
  * An update merges its patch over the stored props and parses the result, so
  * a stored date's text is turned back into a `Date` first
- * (`reviveStoredDates`). This change does not alter what that re-parse does
- * under an `.overwrite()`, a `.catch()` or any other wrapper: every write
- * path that re-validates a stored row behaves exactly as on main, including
- * where main is wrong (an `.overwrite()` on a wrapper shifts an untouched date
- * on every update; see the known-defect marker in `date-property-writes.ts`).
- * Re-running the schema over values a write does not touch is the defect
- * class the update-validation change removes. Import, which refused every
- * exported date on main, now revives the document's stored text by the same
- * decision, so it parses a stored row exactly as an update re-parses one.
+ * (`reviveStoredDates`). A parse that would not keep the stored date, because
+ * the text is not revived under an `.overwrite()`, a `.catch()` replaces it or
+ * an `.overwrite()` on a wrapper shifts it, refuses the update. Import of a
+ * row the target does not hold stores what the schema makes of the document.
  *
  * Each kind here differs from the others in one wrapper and one check, and
  * each case states the outcome per write path: an update of an unrelated
@@ -173,17 +168,12 @@ type OutcomeCode = "K" | "R" | "F" | "FS" | "S";
 type CaseCodes = `${OutcomeCode} ${OutcomeCode} ${number} ${OutcomeCode}`;
 
 /**
- * What main observed for each case, recorded by running this matrix against
- * main's source. The first three codes (update, updateWhere, validateStore)
- * must be unchanged in every case. Several are defects main has and this
- * change leaves alone: an identity `.overwrite()` on the date or on an object
- * or array holding it refuses every update and is reported by
- * `validateStore`; under a `.catch()` the refused stored text is replaced by
- * the fallback (`F`); a shifting `.overwrite()` on a wrapper rewrites the
- * untouched date on every update (`S`). Main's import refused every date
- * (`R`) or stored the fallback.
+ * What each case did before an update had to keep the properties it does not
+ * state: an update or set update could store the `.catch()` fallback over the
+ * date (`F`) or shift it again (`S`), and import refused every date (`R`) or
+ * stored the fallback.
  */
-const MAIN_OBSERVED: Readonly<Record<string, CaseCodes>> = {
+const PREVIOUSLY_OBSERVED: Readonly<Record<string, CaseCodes>> = {
   bare_none: "K K 0 R",
   bare_refine: "K K 0 R",
   bare_identityOverwriteOnDate: "R R 1 R",
@@ -236,21 +226,24 @@ const MAIN_OBSERVED: Readonly<Record<string, CaseCodes>> = {
   shiftingOverwriteOnArray: "R R 1 R",
 };
 
+/** An update that did not keep the stored date is refused. */
+function keptOrRefused(code: string | undefined): "K" | "R" {
+  return code === "K" ? "K" : "R";
+}
+
 /**
- * The outcome every case must have: main's update, updateWhere and
- * validateStore codes unchanged, and an import that parses the stored row as
- * that update re-parses it. Where the update revives the date (it keeps it,
- * `K`, or a wrapper's `.overwrite()` shifts it, `S`), the import does the
- * same; where the update leaves the text unrevived, the import is refused or
- * falls back exactly as main's was.
+ * The outcome every case must have: an update or set update keeps the stored
+ * date or is refused, and never stores another value. `validateStore` is
+ * unchanged. An import of a new row keeps or shifts the date as the schema
+ * parses it, and is refused or falls back where the text is not revived.
  */
 function expectedCodes(name: string): CaseCodes {
-  const [update, updateWhere, violations, mainImport] = requireDefined(
-    MAIN_OBSERVED[name],
+  const [update, updateWhere, violations, previousImport] = requireDefined(
+    PREVIOUSLY_OBSERVED[name],
   ).split(" ");
   const importCode =
-    update === "K" || update === "S" ? update : requireDefined(mainImport);
-  return `${requireDefined(update)} ${requireDefined(updateWhere)} ${requireDefined(violations)} ${importCode}` as CaseCodes;
+    update === "K" || update === "S" ? update : requireDefined(previousImport);
+  return `${keptOrRefused(update)} ${keptOrRefused(updateWhere)} ${requireDefined(violations)} ${importCode}` as CaseCodes;
 }
 
 type MatrixCollection = Readonly<{
@@ -300,7 +293,7 @@ export function registerStoredDateOverwriteMatrixIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("a stored date under every wrapper and check", () => {
-    it("re-validates a stored date on every write path exactly as main does", async () => {
+    it("keeps a stored date or refuses the write on every path that re-validates it", async () => {
       const source = await context.createStore(
         buildMatrixGraph("stored_date_overwrite_matrix"),
       );
@@ -389,13 +382,6 @@ export function registerStoredDateOverwriteMatrixIntegrationTests(
           CASES.map(({ name }) => [name, expectedCodes(name)]),
         ),
       );
-      // The re-validating write paths deviate from main in no case.
-      const deviations = CASES.flatMap(({ name }) => {
-        const main = requireDefined(MAIN_OBSERVED[name]).split(" ").slice(0, 3);
-        const now = requireDefined(observed[name]).split(" ").slice(0, 3);
-        return main.join(" ") === now.join(" ") ? [] : [[name, now.join(" ")]];
-      });
-      expect(deviations).toEqual([]);
     });
 
     it("control: an update that states a rewriting date stores what its schema makes of it", async () => {

@@ -35,7 +35,6 @@ import { isErr, isOk, unwrap } from "../../../src/graph-merge/result";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
-import { expectObservation } from "../../helpers/known-defect";
 import { type IntegrationTestContext } from "./test-context";
 
 const PUBLISHED = new Date("2024-01-02T03:04:05.678Z");
@@ -198,14 +197,11 @@ export function registerDatePropertyMergeIntegrationTests(
         },
       ],
     ] as const)(
-      "a merge of a unique date under a wrapper rewriting it, %s, claims only the date the row holds",
+      "a merge of a unique date under a wrapper rewriting it, %s, is refused and claims nothing",
       async (label, shift) => {
-        // The row write re-parses the branch's stored date through the wrapper
-        // `.overwrite()`, so the merged row holds it a day later again (the
-        // re-parse the "merge re-parses a stored value" marker pins). The claim
-        // must be the one that row holds, and only that one: keyed from the
-        // revived props instead, the merge also reserved the branch's date,
-        // which no row holds.
+        // The row write would re-parse the branch's stored date through the
+        // wrapper's `.overwrite()` and store it a day later than any branch
+        // held it. The apply is refused, and neither the row nor a claim stays.
         const ShiftedUnique = defineNode("MergedShiftedUnique", {
           schema: z.object({
             title: z.string(),
@@ -257,14 +253,10 @@ export function registerDatePropertyMergeIntegrationTests(
         const row = await base.nodes.MergedShiftedUnique.getById(
           asNodeId("added"),
         );
-        const held = row?.at as unknown as string | undefined;
-        expect({
-          merged: isErr(merged) ? merged.error.message : "merged",
-          claims: claims.map((claim) => claim.key),
-        }).toEqual({
-          merged: "merged",
-          claims: [JSON.stringify(held)],
-        });
+        expect(isErr(merged) ? merged.error.message : "merged").toContain(
+          'stored value of "at"',
+        );
+        expect({ row, claims }).toEqual({ row: undefined, claims: [] });
       },
     );
 
@@ -357,7 +349,7 @@ export function registerDatePropertyMergeIntegrationTests(
       ]);
     });
 
-    it("a merge keeps a date whose wrapper rewrites it", async () => {
+    it("a merge refuses a date whose wrapper would rewrite it", async () => {
       const base = await context.createStore(mergeGraph, {
         revisionTracking: true,
       });
@@ -373,25 +365,12 @@ export function registerDatePropertyMergeIntegrationTests(
       const stored = new Date(PUBLISHED.getTime() + DAY_MS).toISOString();
       expect(created.at).toBe(stored);
       const merged = await merge(base, [fork]);
-      expect(isErr(merged) ? merged.error.message : "merged").toBe("merged");
-      const [row] = await base.nodes.MergedShiftedDoc.find();
       // The merge writes the branch's stored row through the target's schema,
-      // so the wrapper's `.overwrite()` shifts the date again, as an update of
-      // another property does. Main refused the write instead (every dated
-      // row was refused).
-      expectObservation({
-        lane: { dialect: base.backend.dialect },
-        // Reads return the stored text, typed as the schema's `Date`.
-        observed: row?.at as unknown as string | undefined,
-        correct: stored,
-        defects: [
-          {
-            label: "merge re-parses a stored value",
-            on: {},
-            today: new Date(PUBLISHED.getTime() + 2 * DAY_MS).toISOString(),
-          },
-        ],
-      });
+      // where the wrapper's `.overwrite()` would shift the date again.
+      expect(isErr(merged) ? merged.error.message : "merged").toContain(
+        'stored value of "at"',
+      );
+      expect(await base.nodes.MergedShiftedDoc.find()).toEqual([]);
     });
   });
 }

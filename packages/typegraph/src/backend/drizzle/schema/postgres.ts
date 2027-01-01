@@ -53,7 +53,10 @@ import {
   type IndexDeclaration,
   type RelationalIndexDeclaration,
 } from "../../../indexes/types";
-import { RECORDED_ANCHOR_RETENTION_COLUMN } from "../../recorded-storage";
+import {
+  RECORDED_ANCHOR_RETENTION_COLUMN,
+  RECORDED_ERASURE_FLOOR_COLUMN,
+} from "../../recorded-storage";
 import { regconfig, tsvector } from "../columns/fulltext";
 import { carryAllocationSchemaToTables } from "../postgres-allocation-schema";
 import { defaultPostgresTableNames } from "./postgres-table-names";
@@ -264,6 +267,7 @@ export function createPostgresTables(
       revision: bigint("revision", { mode: "number" }).notNull(),
       recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull(),
       anchorRetention: text(RECORDED_ANCHOR_RETENTION_COLUMN),
+      erasureFloor: text(RECORDED_ERASURE_FLOOR_COLUMN),
     },
     (t) => [primaryKey({ columns: [t.graphId] })],
   );

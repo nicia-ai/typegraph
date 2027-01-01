@@ -63,6 +63,63 @@ write-capable mode, including applying pragmas and provisioning or migrating
 the schema. The default, `openMode: "create"`, opens or creates a file and
 supports in-memory databases.
 
+### Reading a SQLite file without writing to it
+
+`openMode: "read-only"` opens an existing, already provisioned file for
+reading. Nothing is created, migrated or reconfigured.
+
+```typescript
+const store = await createLocalSqliteStore(graph, {
+  path: graphPath,
+  openMode: "read-only",
+});
+```
+
+Queries, search, recorded history, exports and graph algorithms work as usual;
+algorithms keep their working tables in SQLite's temporary storage, outside the
+file. Every write, on the Store or on the backend, is refused with an
+`UnsupportedBackendCapabilityError` before a statement is sent. Its
+`details.reason` is `"read_only_backend"`. `store.transaction()` needs
+`{ accessMode: "read_only" }`, and adopting a transaction with
+`withTransaction()` is refused. For the same reason, call
+`provenance.holding(tx)` inside such a transaction rather than
+`provenance.holding()`.
+
+Opening the file checks it instead of changing it:
+
+| Situation | Error |
+| --- | --- |
+| The path is omitted, `":memory:"`, or names a missing file | `ConfigurationError`, as in existing mode |
+| The TypeGraph tables are missing, or are older or newer than this release | `BaseSchemaMigrationError` |
+| The graph was never initialized in this file (Store only) | `ConfigurationError` |
+| The stored graph schema differs from the code (Store only) | `MigrationError` |
+| Full-text or vector storage the graph needs was never set up (Store only) | `StoreNotInitializedError` |
+| An option that only affects writes is set | `ConfigurationError` with `details.code` `LOCAL_SQLITE_READ_ONLY_OPTION` |
+| SQLite cannot read the file without writing beside it | `ConfigurationError` with `details.code` `LOCAL_SQLITE_READ_ONLY_UNAVAILABLE` |
+
+The refused options are the `journalMode`, `synchronous` and
+`walAutocheckpointPages` pragmas, `schemaManagement`,
+`schemaProvisioning: "transactional"` and `adoptionStatementCache`. The
+`busyTimeoutMs`, `cacheSizeKib` and `mmapSizeBytes` pragmas still apply.
+
+:::note[WAL databases and read-only directories]
+TypeGraph creates databases in WAL mode. SQLite coordinates WAL readers and
+writers through `-wal` and `-shm` files beside the database, and a read-only
+connection creates them when they are missing. The database file itself is not
+changed, and a read-only Store sees what other processes commit.
+
+On a read-only directory or file system, a WAL database opens only if those
+files are already there. Otherwise the open fails with
+`LOCAL_SQLITE_READ_ONLY_UNAVAILABLE`. To ship a database on read-only storage,
+first convert a copy with `PRAGMA journal_mode = DELETE`. TypeGraph does not
+fall back to SQLite's `immutable=1`, which skips locking and returns wrong
+results if anything else writes the file.
+:::
+
+The `db` handle that `createLocalSqliteBackend` returns is the raw Drizzle
+connection. SQL you run on it bypasses these refusals, and a write there fails
+with the driver's own `SQLITE_READONLY` error.
+
 ### Local SQLite with a Drizzle handle
 
 When you need the underlying Drizzle connection, use the explicit adapter.
@@ -275,7 +332,7 @@ Creates a SQLite backend with automatic database and schema setup.
 function createLocalSqliteBackend(options?: {
   path?: string; // Database path, defaults to ":memory:"
   adoptionStatementCache?: "stable-connection" | "per-adoption";
-  openMode?: "create" | "existing";
+  openMode?: "create" | "existing" | "read-only";
   tables?: SqliteTables;
   /**
    * Override the fulltext strategy. Defaults to `fts5Strategy` (SQLite's
@@ -1387,6 +1444,50 @@ a breaking graph-schema change while that edge kind has any physical rows,
 including tombstones. Export the affected edges, hard-delete them, publish the
 new schema, and import them again so every row receives a key under the new
 declaration.
+
+### Base-schema version 10: the erasure floor
+
+Version 10 adds one nullable TEXT column, `erasure_floor`, to the recorded clock
+(`typegraph_recorded_clock`, or its configured name). It holds the instant of the last commit that
+removed recorded history of the graph. It is NULL for every graph today: no operation of this
+release erases recorded history, and the adoption does not infer an earlier removal. The column
+ships first so that every process that reasons from recorded history honours it before anything can
+set it.
+
+Where the column holds an instant, an anchor before it no longer proves what changed since:
+
+- `store.changesSince(anchor)` answers `{ kind: "unbounded" }`;
+- `tx.assertUnchangedSince(anchor, ...)` throws `ReadSetUnverifiableError`;
+- `mergeIncremental()` and `planMergeIncremental()` refuse the fork point with
+  `BaseVersionMismatchError` and `details.reason === "recorded-fork-point-erased"`, when they start
+  and again in the commit's transaction;
+- a merge compares a branch in full instead of pruning its diff.
+
+Anchors at the instant or after it are unaffected. `store.recordedErasureFloor()` returns the
+instant, or `undefined`.
+
+`createStoreWithSchema()`, `createAdapterStoreWithSchema()` and `backend.adoptBaseSchema()` adopt the
+column in place, and the managed libSQL factory adopts on open. Adding a nullable column rewrites no
+rows. On PostgreSQL the `ALTER` takes the clock table's exclusive lock under the same one-second
+bound as [version 9's](#allocation-retention-watermark), and raises `BaseSchemaAdoptionTimeoutError`
+when it cannot get it. Externally managed DDL applies this statement and then advances the marker to
+10 with the monotonic `INSERT ... ON CONFLICT` shown above:
+
+```sql
+ALTER TABLE "typegraph_recorded_clock" ADD COLUMN "erasure_floor" TEXT;
+```
+
+Custom profiles supply the adoption step as `ensureRecordedErasureFloorStorage` (see
+[Base-schema adoption DDL](/backend-authoring/#base-schema-adoption-ddl-baseschemaruntime)).
+
+A database that has not adopted version 10 reads as one without an erasure, and a plain
+`createStore()` keeps working on it. Verified-schema loading, graph-template entry points, pruning
+and working-copy cloning refuse it with `BaseSchemaMigrationError` until it is adopted.
+
+Advancing the marker to 10 is one-way. A release that knows only version 9 or lower refuses such a
+database on those same entry points, but its plain `createStore()` does not read the marker. It keeps
+reading and writing, leaves the column as it is, and does not honour it. Upgrade every process that
+shares the database before you use a release that can erase history.
 
 ### Base-schema version 9: allocation retention and the identity transition log
 

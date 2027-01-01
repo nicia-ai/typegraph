@@ -135,6 +135,8 @@ function banColumns(modules: readonly string[]): readonly BanColumn[] {
         // The manager decorates a target backend to refuse schema changes.
         "src/backend/drizzle/postgres-working-copy.ts",
         "src/backend/drizzle/postgres.ts",
+        // Decorates a bundled backend to refuse every write member.
+        "src/backend/read-only-backend.ts",
         "src/store/operations/edge-batch-validation.ts",
         "src/store/operations/node-operations.ts",
         "src/store/operations/write-session.ts",

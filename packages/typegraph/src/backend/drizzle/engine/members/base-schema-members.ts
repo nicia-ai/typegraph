@@ -114,6 +114,10 @@ export type CreateBaseSchemaMembersDeps = Readonly<{
   ensureRecordedAnchorRetentionStorage?: (
     clockProvisioned: boolean,
   ) => Promise<void>;
+  /** Version-10 nullable `erasure_floor` column on the recorded clock. */
+  ensureRecordedErasureFloorStorage?: (
+    clockProvisioned: boolean,
+  ) => Promise<void>;
   /**
    * Idempotent `CREATE TABLE ...` followed by its `CREATE INDEX ...`
    * statements for the identity transition log, the version-9 adoption
@@ -169,9 +173,10 @@ export type BaseSchemaMembers = Readonly<{
  * identity-assertions relation's `since_idx` indexes), version 4 (the
  * revision-changes relation), version 5 (the byte-ordered `graph_id`
  * indexes), version 6 (the recorded adjacency indexes), version 7 (the
- * recorded-anchor log), version 8 (durable Store outcomes) and version 9 (the
+ * recorded-anchor log), version 8 (durable Store outcomes), version 9 (the
  * recorded-allocation retention column plus the identity transition log and
- * its retention watermark) all follow the same
+ * its retention watermark) and version 10 (the recorded clock's erasure-floor
+ * column) all follow the same
  * prepare/adopt-before/adopt-after bootstrap sequencing.
  */
 export function createBaseSchemaMembers(
@@ -195,6 +200,7 @@ export function createBaseSchemaMembers(
     recordedAnchorsDdl,
     storeOperationsDdl,
     ensureRecordedAnchorRetentionStorage,
+    ensureRecordedErasureFloorStorage,
     identityTransitionsTableDdl,
     identityTransitionRetentionTableDdl,
   } = deps;
@@ -221,6 +227,14 @@ export function createBaseSchemaMembers(
       identityTransitionsTableDdl,
       identityTransitionRetentionTableDdl,
     };
+  }
+
+  /** Version 10 adds the recorded clock's erasure-floor column. */
+  async function adoptErasureFloor(clockProvisioned: boolean): Promise<void> {
+    if (ensureRecordedErasureFloorStorage === undefined) {
+      throw missingAdoptionDeps(10, { ensureRecordedErasureFloorStorage });
+    }
+    await ensureRecordedErasureFloorStorage(clockProvisioned);
   }
 
   const baseSchemaLifecycle: BaseSchemaLifecycle = createBaseSchemaLifecycle({
@@ -338,6 +352,12 @@ export function createBaseSchemaMembers(
             await ensureRecordedAnchorRetentionStorage(true);
           },
         },
+      },
+      {
+        version: 10,
+        adopt: () => adoptErasureFloor(false),
+        // CREATE TABLE cannot add the column to a clock that exists already.
+        bootstrap: { phase: "after", adopt: () => adoptErasureFloor(true) },
       },
     ],
   });

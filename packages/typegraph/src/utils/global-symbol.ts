@@ -13,6 +13,7 @@ type TypeGraphGlobalSymbolName =
   | "native-transaction-binding-v1"
   | "native-transaction-state"
   | "native-transaction-release-v1"
+  | "read-only-backend-v1"
   | "node-insert-statement-refusal-v3"
   | "connection-queues-v1"
   | "serialized-stream-leases-v1"

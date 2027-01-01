@@ -274,6 +274,10 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     return sql`WITH ${name} AS MATERIALIZED (${body})`;
   },
 
+  textPairRows(packedPairs) {
+    return sql`SELECT json_extract(pair.value, '$[0]'), json_extract(pair.value, '$[1]') FROM json_each(${packedPairs}) AS pair`;
+  },
+
   analyzeTemporaryTable(): undefined {
     return;
   },

@@ -321,10 +321,17 @@ function walkField(walk: ShapeWalk, field: FieldRef): void {
   flag(walk, field.nullable);
 }
 
-function walkAggregate(walk: ShapeWalk, aggregate: AggregateExpr): void {
+function walkAggregate(
+  walk: ShapeWalk,
+  aggregate: AggregateExpr,
+): AggregateExpr {
   walk.key += "g";
   text(walk, aggregate.function);
   walkField(walk, aggregate.field);
+  const filter = walkOptionalPredicate(walk, aggregate.filter);
+  return walk.lifting && filter !== undefined ?
+      { ...aggregate, filter }
+    : aggregate;
 }
 
 function walkExpression<Expression extends DatabaseExpression>(
@@ -581,9 +588,9 @@ function walkPredicate(
     }
     case "aggregate_comparison": {
       text(walk, predicate.op);
-      walkAggregate(walk, predicate.aggregate);
+      const aggregate = walkAggregate(walk, predicate.aggregate);
       const value = walkLiteral(walk, predicate.value);
-      return walk.lifting ? { ...predicate, value } : predicate;
+      return walk.lifting ? { ...predicate, aggregate, value } : predicate;
     }
     case "exists": {
       flag(walk, predicate.negated);
@@ -905,11 +912,10 @@ function walkProjectedField(
   text(walk, field.outputName);
   text(walk, field.cteAlias);
   flag(walk, field.batchExactDouble);
-  if (field.source.__type === "aggregate") {
-    walkAggregate(walk, field.source);
-    return field;
-  }
-  const source = walkFieldOrExpression(walk, field.source);
+  const source =
+    field.source.__type === "aggregate" ?
+      walkAggregate(walk, field.source)
+    : walkFieldOrExpression(walk, field.source);
   return walk.lifting ? { ...field, source } : field;
 }
 
@@ -1053,7 +1059,7 @@ interface WalkedKeys {
     | "path"
     | "valueType";
   LiteralValue: "__type" | "value" | "valueType";
-  AggregateExpr: "__type" | "field" | "function";
+  AggregateExpr: "__type" | "field" | "filter" | "function";
   CollectOrder: "direction" | "expression" | "nulls";
   CollectRecordOperand: "fields" | "kind";
   // `__value` and `__scope` are type-level phantoms.

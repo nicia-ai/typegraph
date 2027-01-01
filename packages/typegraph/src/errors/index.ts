@@ -270,6 +270,18 @@ export const SQL_IDENTIFIER_TOO_LONG_CODE = "SQL_IDENTIFIER_TOO_LONG";
 export const ENTITY_ALREADY_EXISTS_CODE = "ENTITY_ALREADY_EXISTS";
 
 /**
+ * The stable {@link ValidationIssue.code} carried when a write over an
+ * existing row would not keep the stored value of a property it does not
+ * change: the kind's schema, which re-validates the whole row, refuses that
+ * value or turns it into another one. The issue's `path` names the property.
+ *
+ * Nothing is written. State the property in the update, as a create would
+ * state it, or make the schema accept its own output unchanged.
+ */
+export const STORED_PROPERTY_NOT_PRESERVED_CODE =
+  "STORED_PROPERTY_NOT_PRESERVED";
+
+/**
  * Details for ValidationError.
  */
 export type ValidationErrorDetails = Readonly<{

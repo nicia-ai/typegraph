@@ -6,10 +6,13 @@ import {
 /** Physical retention metadata column shared by schema adoption and allocation-log SQL. */
 export const RECORDED_ANCHOR_RETENTION_COLUMN = "anchor_retention";
 
+/** The recorded instant of the last erasure of recorded rows, on the same row. */
+export const RECORDED_ERASURE_FLOOR_COLUMN = "erasure_floor";
+
 /** Maximum queued wait for the additive recorded-clock migration. */
 export const RECORDED_ANCHOR_ADOPTION_WAIT_BUDGET_MS = 1000;
 
-/** Machine-readable provenance attached only to the retention ALTER's lock failure. */
+/** Machine-readable provenance attached only to a recorded-clock ALTER's lock failure. */
 export const RECORDED_ANCHOR_ADOPTION_TIMEOUT_HINT =
   "typegraph:recorded-anchor-retention-adoption";
 

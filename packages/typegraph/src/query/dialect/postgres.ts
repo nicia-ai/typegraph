@@ -389,6 +389,10 @@ export const postgresDialect: BuiltinDialectAdapter = {
     return sql`WITH ${name} AS NOT MATERIALIZED (${body})`;
   },
 
+  textPairRows(packedPairs) {
+    return sql`SELECT pair.value ->> 0, pair.value ->> 1 FROM jsonb_array_elements(${packedPairs}::jsonb) AS pair(value)`;
+  },
+
   analyzeTemporaryTable(table) {
     return sql`ANALYZE ${table}`;
   },

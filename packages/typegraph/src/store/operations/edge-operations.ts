@@ -244,7 +244,6 @@ import {
   unsupportedResolvedMutationSet,
 } from "../resolved-mutation-set";
 import { type EdgeRow, rowToEdge } from "../row-mappers";
-import { reviveStoredDateProps } from "../stored-date-revival";
 import {
   type CompositionNodeRef,
   type CreateEdgeInput,
@@ -254,6 +253,7 @@ import {
   type OperationHookContext,
   type OperationOutcomeFacts,
 } from "../types";
+import { patchFromCreateInput, resolveUpdateImage } from "../update-image";
 import {
   assertClearValidToSupported,
   assertValidityEndMutation,
@@ -2885,11 +2885,12 @@ function computeEdgeUpdate<G extends GraphDef>(
 ): Record<string, unknown> {
   const registration = getEdgeRegistration(ctx.graph, kind);
   const schema = registration.type.schema;
-  const validatedProps = validateStoredEdgeProps(
+  const validatedProps = resolveUpdateImage({
     schema,
-    { ...reviveStoredDateProps(schema, existingProps), ...inputProps },
-    { kind, operation: "update", id },
-  );
+    stored: existingProps,
+    patch: inputProps,
+    context: { entityType: "edge", kind, id },
+  });
   const identityRefusal = edgeMatchIdentityUpdateRefusal({
     identity: registration.matchIdentity,
     kind,
@@ -5598,15 +5599,16 @@ export async function executeEdgeGetOrCreateByEndpoints<G extends GraphDef>(
   }
 
   // Validate props
-  // `updateProps` is the input the create and update legs below take: the
-  // schema's output, because each re-parses its input through the kind's
-  // schema, where `z.date()` refuses the stored text, and stores its own
-  // rendering. Match keys take the stored rendering.
-  const { stored: validatedProps, output: updateProps } = parseStoredEdgeProps(
+  // `updateProps` is what the create and update legs below take: the caller's
+  // own input, because each parses what it is given through the kind's schema
+  // (a transform of this parse's output would be applied twice) and stores its
+  // own rendering. Match keys take the stored rendering.
+  const { stored: validatedProps, output } = parseStoredEdgeProps(
     edgeKind.schema,
     props,
     { kind, operation: "create" },
   );
+  const updateProps = patchFromCreateInput(props, output);
   const matchProps = normalizePersistedEdgeMatchProps(validatedProps);
 
   // Validate matchOn fields
@@ -6008,11 +6010,12 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
     if (item.clearValidTo === true) {
       assertClearValidToSupported(backend, "edge");
     }
-    const { stored: validatedProps, output: updateProps } =
-      parseStoredEdgeProps(edgeKind.schema, item.props, {
-        kind,
-        operation: "create",
-      });
+    const { stored: validatedProps, output } = parseStoredEdgeProps(
+      edgeKind.schema,
+      item.props,
+      { kind, operation: "create" },
+    );
+    const updateProps = patchFromCreateInput(item.props, output);
     const matchProps = normalizePersistedEdgeMatchProps(validatedProps);
     const validFrom = validateStatedValidityLowerBound(
       item.validFrom,

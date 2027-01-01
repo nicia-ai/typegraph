@@ -13,6 +13,7 @@ import { type GraphDef } from "../../core/define-graph";
 import { type SchemaManagerOptions } from "../../schema/manager";
 import {
   createStoreWithSchema,
+  createVerifiedStore,
   type HistoryStore,
   type RecordedReadStore,
   type Store,
@@ -20,6 +21,7 @@ import {
 import { createSqliteTables } from "../drizzle/schema/sqlite";
 import { closeAfterFailure } from "../types";
 import { createLocalSqliteBackend } from "./local";
+import { refuseReadOnlyOptions } from "./local-options";
 // Type-only import: the option types are defined in `local-store.ts`, which
 // is this module's ONLY caller. A static value import in the other direction
 // would give `collectModuleEdges` a real edge from the store module to this
@@ -49,6 +51,14 @@ export async function createLocalSqliteStoreImpl<G extends GraphDef>(
   graph: G,
   options: LocalSqliteStoreOptions,
 ): Promise<Store<G> | HistoryStore<G> | RecordedReadStore<G>> {
+  const isReadOnly = options.openMode === "read-only";
+  if (isReadOnly && options.schemaManagement !== undefined) {
+    refuseReadOnlyOptions(
+      Object.entries<unknown>(options.schemaManagement)
+        .filter(([, value]) => value !== undefined)
+        .map(([name]) => `schemaManagement.${name}`),
+    );
+  }
   const tables =
     options.store?.schema === undefined ?
       undefined
@@ -64,6 +74,10 @@ export async function createLocalSqliteStoreImpl<G extends GraphDef>(
     ...(tables === undefined ? {} : { tables }),
   });
   try {
+    if (isReadOnly) {
+      const [store] = await createVerifiedStore(graph, backend, options.store);
+      return store;
+    }
     const [store] = await createStoreWithSchema(graph, backend, {
       ...options.store,
       // The type already excludes `schema` here; the runtime strip guards

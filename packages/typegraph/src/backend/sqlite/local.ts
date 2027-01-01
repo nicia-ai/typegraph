@@ -37,10 +37,12 @@ import { sqliteVecStrategy } from "../../query/dialect/vector/sqlite-vec-strateg
 import {
   isMissingTableError,
   isSqliteMissingEdgeMatchIdentityColumnError,
+  isSqliteReadOnlyError,
 } from "../../utils/sql-errors";
 import { markBundledRootAutocommitEligible } from "../capabilities/autocommit-single-statement";
 import { wrapWithManagedClose } from "../derive-backend";
 import {
+  assertBaseSchemaVersionCurrent,
   assertBaseSchemaVersionNotNewer,
   CURRENT_BASE_SCHEMA_VERSION,
 } from "../drizzle/base-schema";
@@ -48,7 +50,7 @@ import {
   edgeMatchIdentityColumnAdoption,
   generateSqliteMigrationSQL,
   quoteDdlIdentifier,
-  recordedAnchorRetentionColumnAdoption,
+  recordedClockColumnAdoption,
 } from "../drizzle/ddl";
 import {
   type AnySqliteDatabase,
@@ -59,6 +61,7 @@ import {
   type SqliteColumnRow,
 } from "../drizzle/sqlite-column-adoption";
 import { generateSqliteIndexStatisticsSql } from "../drizzle/sqlite-index-statistics";
+import { deriveReadOnlyBackend } from "../read-only-backend";
 export type { AnySqliteDatabase } from "../drizzle/execution";
 import { assertNoLegacyTransactionCapability } from "../capabilities/declarations";
 import {
@@ -72,6 +75,7 @@ import {
   type LocalSqliteOpenMode,
   type LocalSqlitePragmaOptions,
   type LocalSqliteSynchronousMode,
+  refuseReadOnlyOptions,
 } from "./local-options";
 
 export {
@@ -96,6 +100,81 @@ export type {
 
 const nodeRequire = createRequire(import.meta.url);
 
+/** The installed base-schema version, or `undefined` without a marker. */
+function readInstalledBaseSchemaVersion(
+  sqlite: Database.Database,
+  tables: SqliteTables,
+): number | undefined {
+  try {
+    const marker = sqlite
+      .prepare(
+        `SELECT version FROM ${quoteDdlIdentifier(getTableName(tables.baseSchemaVersions))} WHERE installation=1`,
+      )
+      .get() as Readonly<{ version: number }> | undefined;
+    return marker?.version;
+  } catch (error) {
+    if (!isMissingTableError(error)) throw error;
+    return;
+  }
+}
+
+/**
+ * Applies the connection settings and verifies the base schema of a read-only
+ * database. The verification is the connection's first read, so this is also
+ * where SQLite reports a database it cannot read without writing beside it: a
+ * WAL database whose `-shm` file is missing and cannot be created, or one that
+ * needs recovery.
+ */
+function prepareReadOnlyDatabase(
+  sqlite: Database.Database,
+  path: string,
+  tables: SqliteTables,
+  pragmas: LocalSqlitePragmaOptions | false | undefined,
+): void {
+  try {
+    applyConnectionPragmas(sqlite, pragmas, "read-only");
+    assertBaseSchemaVersionCurrent(
+      readInstalledBaseSchemaVersion(sqlite, tables),
+    );
+  } catch (error) {
+    const isCannotOpen =
+      error instanceof Database.SqliteError &&
+      error.code.startsWith("SQLITE_CANTOPEN");
+    if (!isCannotOpen && !isSqliteReadOnlyError(error)) throw error;
+    throw new ConfigurationError(
+      `Local SQLite database cannot be read without writing beside it: ${path}`,
+      { code: "LOCAL_SQLITE_READ_ONLY_UNAVAILABLE", path },
+      {
+        cause: error,
+        suggestion:
+          "SQLite needs to create or update the -shm and -wal files next to a WAL database, " +
+          "or to recover an interrupted write. Make the directory writable, or convert a copy " +
+          "of the database with PRAGMA journal_mode = DELETE before placing it on read-only storage.",
+      },
+    );
+  }
+}
+
+/** Refuses the options a read-only open would otherwise have to ignore. */
+function assertReadOnlyOptions(options: LocalSqliteBackendOptions): void {
+  const pragmas = options.pragmas === false ? undefined : options.pragmas;
+  const writeOnlyOptions = {
+    "pragmas.journalMode": pragmas?.journalMode,
+    "pragmas.synchronous": pragmas?.synchronous,
+    "pragmas.walAutocheckpointPages": pragmas?.walAutocheckpointPages,
+    schemaProvisioning:
+      options.schemaProvisioning === "dml-only" ?
+        undefined
+      : options.schemaProvisioning,
+    adoptionStatementCache: options.adoptionStatementCache,
+  };
+  refuseReadOnlyOptions(
+    Object.entries(writeOnlyOptions)
+      .filter(([, value]) => value !== undefined)
+      .map(([name]) => name),
+  );
+}
+
 function installLocalSqliteBaseSchema(
   sqlite: Database.Database,
   tables: SqliteTables,
@@ -103,28 +182,16 @@ function installLocalSqliteBaseSchema(
 ): void {
   // Versioned installations use privileged asynchronous adoption. Marker-less
   // bootstrap must finish current storage before installation SQL stamps it:
-  // v9's clock column below; its transition-log relations are covered by the
-  // installation SQL's CREATE TABLE IF NOT EXISTS.
-  if (CURRENT_BASE_SCHEMA_VERSION !== 9) {
+  // the clock columns of v9 and v10 below. The installation SQL's CREATE TABLE
+  // IF NOT EXISTS covers v9's transition-log relations.
+  if (CURRENT_BASE_SCHEMA_VERSION !== 10) {
     throw new CompilerInvariantError(
       "The synchronous managed SQLite bootstrap plan must be reviewed when the current base-schema version changes.",
       { currentVersion: CURRENT_BASE_SCHEMA_VERSION },
     );
   }
-  const installedVersion = (() => {
-    try {
-      const marker = sqlite
-        .prepare(
-          `SELECT version FROM ${quoteDdlIdentifier(getTableName(tables.baseSchemaVersions))} WHERE installation=1`,
-        )
-        .get() as Readonly<{ version: number }> | undefined;
-      assertBaseSchemaVersionNotNewer(marker?.version);
-      return marker?.version;
-    } catch (error) {
-      if (!isMissingTableError(error)) throw error;
-      return;
-    }
-  })();
+  const installedVersion = readInstalledBaseSchemaVersion(sqlite, tables);
+  assertBaseSchemaVersionNotNewer(installedVersion);
   function columnDriver(tableName: string) {
     return {
       readColumns: () =>
@@ -141,7 +208,7 @@ function installLocalSqliteBaseSchema(
   if (installedVersion === undefined) {
     const clockTable = getTableName(tables.recordedClock);
     adoptSqliteColumnsSync(
-      recordedAnchorRetentionColumnAdoption(clockTable),
+      recordedClockColumnAdoption(clockTable),
       columnDriver(clockTable),
     );
   }
@@ -214,27 +281,35 @@ function isMissingDatabaseFile(error: unknown, path: string): boolean {
 }
 
 function createDatabase(path: string, openMode: unknown): Database.Database {
-  if (openMode !== "create" && openMode !== "existing") {
+  if (
+    openMode !== "create" &&
+    openMode !== "existing" &&
+    openMode !== "read-only"
+  ) {
     throw new ConfigurationError(
-      'Local SQLite openMode must be "create" or "existing".',
+      'Local SQLite openMode must be "create", "existing" or "read-only".',
       { code: "LOCAL_SQLITE_INVALID_OPEN_MODE", openMode },
     );
   }
 
-  if (openMode === "existing") {
+  const requiresFile = openMode !== "create";
+  if (requiresFile) {
     const filename = typeof path === "string" ? path.trim() : "";
     if (filename === "" || filename === ":memory:" || filename.includes("\0")) {
       throw new ConfigurationError(
-        'Local SQLite openMode "existing" requires a database file path.',
+        `Local SQLite openMode "${openMode}" requires a database file path.`,
         { code: "LOCAL_SQLITE_OPEN_MODE_REQUIRES_FILE_PATH", openMode, path },
       );
     }
   }
 
   try {
-    return new Database(path, { fileMustExist: openMode === "existing" });
+    return new Database(path, {
+      fileMustExist: requiresFile,
+      readonly: openMode === "read-only",
+    });
   } catch (error) {
-    if (openMode === "existing" && isMissingDatabaseFile(error, path)) {
+    if (requiresFile && isMissingDatabaseFile(error, path)) {
       throw new ConfigurationError(
         `Local SQLite database file does not exist: ${path}`,
         { code: "LOCAL_SQLITE_DATABASE_NOT_FOUND", path },
@@ -289,6 +364,7 @@ const SQLITE_MAX_WAL_AUTOCHECKPOINT_PAGES = 2_147_483_647;
 function applyConnectionPragmas(
   sqlite: Database.Database,
   pragmas: LocalSqlitePragmaOptions | false | undefined,
+  openMode: LocalSqliteOpenMode,
 ): void {
   if (pragmas === false) return;
   const resolved: Required<LocalSqlitePragmaOptions> = {
@@ -363,8 +439,11 @@ function applyConnectionPragmas(
 
   // ":memory:" databases always journal in memory; SQLite answers the WAL
   // request with "memory" instead of erroring, so no special-casing needed.
-  sqlite.pragma(`journal_mode = ${resolved.journalMode}`);
-  sqlite.pragma(`synchronous = ${resolved.synchronous}`);
+  // The journal mode is stored in the file, so a read-only open leaves it.
+  if (openMode !== "read-only") {
+    sqlite.pragma(`journal_mode = ${resolved.journalMode}`);
+    sqlite.pragma(`synchronous = ${resolved.synchronous}`);
+  }
   sqlite.pragma(`busy_timeout = ${resolved.busyTimeoutMs}`);
   if (resolved.cacheSizeKib !== undefined) {
     sqlite.pragma(`cache_size = ${resolved.cacheSizeKib}`);
@@ -396,7 +475,13 @@ export type LocalSqliteBackendOptions = Readonly<{
    * Defaults to ":memory:" for an in-memory database.
    */
   path?: string;
-  /** Defaults to `"create"`. Use `"existing"` to require an existing database file. */
+  /**
+   * Defaults to `"create"`. Use `"existing"` to require an existing database
+   * file, or `"read-only"` to read one without writing to it. Read-only mode
+   * refuses the options that only affect writes: the `journalMode`,
+   * `synchronous` and `walAutocheckpointPages` pragmas,
+   * `schemaProvisioning: "transactional"` and `adoptionStatementCache`.
+   */
   openMode?: LocalSqliteOpenMode;
 
   /**
@@ -496,9 +581,14 @@ export function createLocalSqliteBackend(
   const path = options.path ?? ":memory:";
   const tables = options.tables ?? defaultTables;
 
+  const isReadOnly = openMode === "read-only";
+  if (isReadOnly) assertReadOnlyOptions(options);
+
   const sqlite = createDatabase(path, openMode);
   try {
-    applyConnectionPragmas(sqlite, options.pragmas);
+    if (isReadOnly)
+      prepareReadOnlyDatabase(sqlite, path, tables, options.pragmas);
+    else applyConnectionPragmas(sqlite, options.pragmas, openMode);
 
     // Best-effort: load sqlite-vec so embedding fields are persisted to
     // per-`(kind, field)` `vec0` storage. Without it, nodes with
@@ -512,7 +602,8 @@ export function createLocalSqliteBackend(
     // The managed factory owns a complete fresh installation, including the
     // deployment-wide base-schema marker consumed by verified/runtime-only
     // entrypoints. Raw generateSqliteDDL intentionally omits that marker.
-    installLocalSqliteBaseSchema(sqlite, tables, options.fulltext);
+    if (!isReadOnly)
+      installLocalSqliteBaseSchema(sqlite, tables, options.fulltext);
 
     const backend = createSqliteBackend(db, {
       ...(adoptionStatementCache === undefined ?
@@ -539,14 +630,20 @@ export function createLocalSqliteBackend(
       },
     });
     const managedBackend = wrapWithManagedClose(
-      backend,
+      isReadOnly ? deriveReadOnlyBackend(backend) : backend,
       () => {
         sqlite.close();
       },
       sqlite,
     );
 
-    return { backend: markBundledRootAutocommitEligible(managedBackend), db };
+    return {
+      backend:
+        isReadOnly ? managedBackend : (
+          markBundledRootAutocommitEligible(managedBackend)
+        ),
+      db,
+    };
   } catch (error) {
     try {
       sqlite.close();

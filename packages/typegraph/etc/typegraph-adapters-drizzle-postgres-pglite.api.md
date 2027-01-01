@@ -1557,6 +1557,23 @@ function createPostgresTables(names?: Partial<PostgresTableNames>, options?: Cre
                 identity: undefined;
                 generated: undefined;
             }, {}, {}>;
+            erasureFloor: drizzle_orm_pg_core.PgColumn<{
+                name: "erasure_floor";
+                tableName: string;
+                dataType: "string";
+                columnType: "PgText";
+                data: string;
+                driverParam: string;
+                notNull: false;
+                hasDefault: false;
+                isPrimaryKey: false;
+                isAutoincrement: false;
+                hasRuntimeDefault: false;
+                enumValues: [string, ...string[]];
+                baseColumn: never;
+                identity: undefined;
+                generated: undefined;
+            }, {}, {}>;
         };
         dialect: "pg";
     }>;

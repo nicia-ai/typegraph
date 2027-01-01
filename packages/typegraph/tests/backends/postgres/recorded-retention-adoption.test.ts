@@ -122,7 +122,7 @@ describe.skipIf(!process.env["POSTGRES_URL"])(
         await store.nodes.Person.create({ name: "preserved" });
         const anchor = await store.recordedNow();
         await warmPool.query(
-          "ALTER TABLE typegraph_recorded_clock DROP COLUMN anchor_retention",
+          "ALTER TABLE typegraph_recorded_clock DROP COLUMN anchor_retention, DROP COLUMN erasure_floor",
         );
         await warmPool.query(
           "UPDATE typegraph_base_schema_versions SET version=8 WHERE installation=1",
@@ -133,7 +133,15 @@ describe.skipIf(!process.env["POSTGRES_URL"])(
         expect(
           await store.resolveRecordedInstant("2099-01-01T00:00:00.000Z"),
         ).toBe(anchor);
+        // The statement is planned for the clock without the floor's column,
+        // and answers the same once the connection sees the column.
+        const since = requireDefined(await store.lineageRevisionNow());
+        const unchanged = { kind: "keys", nodes: [], edges: [] };
+        expect(await store.changesSince(since)).toEqual(unchanged);
+        expect(await store.recordedErasureFloor()).toBeUndefined();
         await requireDefined(warmBackend.adoptBaseSchema)();
+        expect(await store.changesSince(since)).toEqual(unchanged);
+        expect(await store.recordedErasureFloor()).toBeUndefined();
         expect(
           await store.resolveRecordedInstant("2099-01-01T00:00:00.000Z"),
         ).toBe(anchor);
