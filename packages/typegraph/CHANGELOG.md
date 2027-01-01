@@ -1,5 +1,136 @@
 # @nicia-ai/typegraph
 
+## 0.78.0
+
+### Highlights
+
+**Erase a node and its history.** `store.erase(references)` hard-deletes nodes and removes every recorded version of them and their edges, their revision journal entries, and their identity assertions and transition log entries. It works in one transaction, accepts nodes that were deleted before, and returns a report of what it removed and which other places in the database can hold copies. `redactStoreOperation()` removes the payload of a stored durable operation without making its key usable again. The new [Erasing Data](https://typegraph.dev/erasing-data) page is a runbook for what TypeGraph cannot reach, such as branches, exports, backups and the database's own files. TypeGraph does not decide what a regulation requires.
+
+**Indexes on shared property names work on PostgreSQL.** An index on a number or boolean property no longer makes writes of other kinds fail when they store text under the same name. Date properties can be indexed, and `bulkFindByIndex` now uses the declared index instead of reading every node of the kind. Number and boolean indexes must be rebuilt once: see the first upgrade note.
+
+**Several totals from one query.** `count`, `countDistinct`, `sum`, `avg`, `min` and `max` accept a `where` predicate that limits that one aggregate.
+
+**Open a SQLite file without writing to it.** `openMode: "read-only"` runs no DDL, no write pragma and no migration, and refuses every write before a statement is sent.
+
+**Updates and merges keep what they should.** An update no longer runs a schema transform again on properties it does not state. `mergeIncremental()` refuses to overwrite a row that another writer replaced while the merge was being planned. Graph algorithms honor the kind of the node you name, and `degree()` counts only edges whose endpoints are visible.
+
+### Upgrade notes
+
+- **Rebuild number and boolean indexes on PostgreSQL.** Until you do, queries do not use them: results stay correct, but each such query reads every node or edge of the kind. `store.materializeIndexes()` reports each one as `failed` and never drops it. Follow [the rebuild steps](https://typegraph.dev/performance/indexes#rebuilding-number-and-boolean-indexes-on-postgresql), which avoid a slow period. SQLite is not affected.
+- **Adopt base-schema version 10.** Run `createStoreWithSchema()` or `backend.adoptBaseSchema()` once with DDL privileges. It adds one nullable column and rewrites no rows. Adoption is one-way: earlier releases then refuse the database on their schema-checking entry points.
+- **Upgrade every process that shares a database before the first `store.erase()`.** An earlier release does not see that history was removed, so it can report too few changes and merge an erased node back.
+- **Run `store.materializeIndexes()` if you already declare an index on a date property on PostgreSQL.** Until it is built, queries on that property are slower than before. A stored date without a UTC offset makes the build report `failed`: write a `Date` to the property to repair the row.
+- **State the property, or make its transform idempotent, when an update is refused with `STORED_PROPERTY_NOT_PRESERVED`.** An object-level `.overwrite()` that computes one property from others needs them stated together.
+- **Expect smaller numbers from `degree()`** where edges lead to nodes outside their validity window. Pass `temporalMode: "includeEnded"` to count edges whatever the validity window.
+- **Pass registered kinds to graph algorithms.** A reference whose `kind` is not in the graph is refused with `KindNotFoundError`; the kind was ignored before.
+- **Run a merge again when `mergeIncremental()` throws `BaseVersionMismatchError`.** It is now also thrown when a row changed or was replaced during planning.
+- **Extend exhaustive switches.** `LocalSqliteOpenMode` has the member `"read-only"`, and identity history completeness has the reason `"erased"`.
+- **Custom engine profiles** that replace `baseSchemaRuntime` must supply `ensureRecordedErasureFloorStorage`.
+
+### Minor Changes
+
+- [#1121](https://github.com/nicia-ai/typegraph/pull/1121) [`ad02fac`](https://github.com/nicia-ai/typegraph/commit/ad02fac20488e698545d3c4df81645ecf5bb55c2) Thanks [@pdlug](https://github.com/pdlug)! - `count`, `countDistinct`, `sum`, `avg`, `min`, and `max` accept a `where` predicate that limits that one aggregate, so several totals come from one query: `aggregate({ all: count("p"), highRisk: count("p", { where: (p) => p.isHighRisk.eq(true) }) })`. The callback is typed by the alias it aggregates, accepts `param()` in prepared queries, and also works in the `having()` helpers. Results are the same on SQLite and PostgreSQL, and match a separate query with the predicate in `whereNode()`.
+  
+  `having()` can now compare an aggregate over an edge alias, such as `havingGt(countEdges("e"), 1)`; it previously failed with a SQL error.
+
+- [#1117](https://github.com/nicia-ai/typegraph/pull/1117) [`b504f85`](https://github.com/nicia-ai/typegraph/commit/b504f85b12a0faa6cc089872c130b76fb1344186) Thanks [@pdlug](https://github.com/pdlug)! - `store.algorithms.degree()` now counts an edge only when the edge and both of its endpoint nodes are visible at the read coordinate. Before, it checked the edge alone, so it still counted an edge to a node whose `validTo` had passed or whose `validFrom` was in the future, although `neighbors()`, `reachable()` and the path methods already left that node out. The rule applies in every temporal mode and to `degree()` on store views, including recorded ones.
+  
+  **Upgrade note:** `degree()` can return a smaller number for graphs that hold edges to nodes outside their validity window, and returns 0 for a node that is not visible itself. Pass `temporalMode: "includeEnded"` to count edges whatever the validity window of the edge and its nodes. To count edges by their own validity alone, as `degree()` did before, use `store.edges.<kind>.count({ from: node })` or `count({ to: node })`. Parallel edges still count one each, so a degree can be larger than the number of neighbors. Checking the other endpoint makes the count of a node with very many edges slower than before.
+
+- [#1126](https://github.com/nicia-ai/typegraph/pull/1126) [`2445e60`](https://github.com/nicia-ai/typegraph/commit/2445e608ec3e88aec6df772f8179d69e3ae7942d) Thanks [@pdlug](https://github.com/pdlug)! - Add a graph-wide erasure floor to recorded history, which `store.erase()` raises.
+  
+  Removing a node's recorded rows leaves no trace in the rows that stay. A reader that computes "what changed since" from an older anchor would then report too little, and a merge would take a branch's copy of the removed node for a new one. The recorded clock now has an `erasure_floor` column for the instant of the last commit that removed history. `store.changesSince()` answers `unbounded` for an anchor before it, `tx.assertUnchangedSince()` throws `ReadSetUnverifiableError`, and `mergeIncremental()` and `planMergeIncremental()` refuse a recorded fork point before it with `BaseVersionMismatchError` and `details.reason` `"recorded-fork-point-erased"`. `store.recordedErasureFloor()` returns the instant, or `undefined`.
+  
+  Until the first `store.erase()`, every result stays as it was, with one exception: `store.changesSince()` now answers `unbounded` when a `store.clear()` commits while it reads. It could return an incomplete key list before.
+  
+  **Upgrading.** The base schema goes from version 9 to 10, which adds one nullable column and rewrites no rows.
+  
+  - Run `createStoreWithSchema()` or `backend.adoptBaseSchema()` once with DDL privileges. Until then, verified-schema loading, graph templates, `pruneRecordedInstants()` and working-copy cloning refuse the database with `BaseSchemaMigrationError`. A plain `createStore()` keeps working.
+  - Opening a local SQLite database with `openMode: "read-only"` cannot adopt the schema, so it refuses a version 9 database. Open the database writable once first.
+  - If you manage DDL yourself, run `ALTER TABLE "typegraph_recorded_clock" ADD COLUMN "erasure_floor" TEXT` and then advance the base-schema marker to 10.
+  - Adoption is one-way: earlier releases refuse a database at version 10 on those same entry points. Their plain `createStore()` does not check the version and would ignore a floor, so upgrade every process that shares the database before the first `store.erase()`.
+  - A custom engine profile that replaces `baseSchemaRuntime` must supply `ensureRecordedErasureFloorStorage`.
+
+- [#1118](https://github.com/nicia-ai/typegraph/pull/1118) [`edd4dc6`](https://github.com/nicia-ai/typegraph/commit/edd4dc6eb3774107a0d527115bfbb980489c2913) Thanks [@pdlug](https://github.com/pdlug)! - A declared index on a `z.date()` property now works on PostgreSQL. `store.materializeIndexes()` builds it, and equality, range, membership and order queries on the property use it. Until now every PostgreSQL driver refused the declaration with `UnsupportedBackendCapabilityError`. `bulkFindByIndex()` accepts date keys on both backends.
+  
+  Results do not change for any stored date that states its UTC offset, which includes every date the store writes. If your graph declares such an index, PostgreSQL now refuses stored text without an offset (such as `2024-01-01`, possible only in rows a release before 0.76 or raw SQL wrote): building the index reports `failed`, and a query that reads the row fails with a database error instead of using the session time zone. Write a `Date` to the property to repair the row.
+  
+  Run `store.materializeIndexes()` after upgrading if you already declare a date index: until the index is built, queries on that property are slower than before.
+  
+  `capabilities.dateIndexExpressions` is now `true` on the bundled PostgreSQL backends. A custom backend can still declare `false` to refuse these indexes.
+
+- [#1123](https://github.com/nicia-ai/typegraph/pull/1123) [`7acb4a0`](https://github.com/nicia-ai/typegraph/commit/7acb4a0ee706be77544ecb6b643d2864a8148cfe) Thanks [@pdlug](https://github.com/pdlug)! - **Action required on PostgreSQL: rebuild your number and boolean indexes.** After this upgrade, queries do not use a declared index that reads a number or boolean property until you rebuild it. Results stay correct, but those queries read every node or edge of the kind: an equality query on 100,000 nodes went from under 1 ms to about 40 ms, and `bulkFindByIndex` with 1,000 inputs from 0.13 s to 12 s. SQLite is not affected, and neither are indexes that read only strings or dates.
+  
+  `store.materializeIndexes()` now reports each such index as `failed`, with an error that names the index and the steps. It never drops one for you. To rebuild without a slow period, for each index:
+  
+  1. Run `ALTER INDEX "<index name>" RENAME TO "<index name>_old"`. The release you are running keeps using it.
+  2. Call `store.materializeIndexes()` from the new version. It builds the missing index without blocking writes.
+  3. Deploy the new version everywhere, then run `DROP INDEX CONCURRENTLY "<index name>_old"`.
+  
+  The [index documentation](https://typegraph.dev/performance/indexes#rebuilding-number-and-boolean-indexes-on-postgresql) has a query that lists the affected indexes. If you use drizzle-kit, generate and check a migration instead. Until an index is rebuilt, `evolve()` with `eager` throws `EagerMaterializationError` after its schema commit.
+  
+  **What this fixes.** All kinds share one table, and such an index converted the property of every row, so a write of another kind with text in a property of the same name failed with `invalid input syntax for type numeric` (or `boolean`). The index now converts only values stored as a number or boolean. This applies to keys, covering fields and the `where` of a partial index, on nodes and edges. The index still covers every kind, so it keeps serving queries on a supertype, and `unique` indexes keep comparing kinds.
+  
+  Queries that test very many rows by an indexed number or boolean are slower than before, for example 34 ms instead of 23 ms to count 47,500 matching nodes.
+  
+  Dropping an index that `materializeIndexes()` reports with a different signature, then calling it again, now builds the index on PostgreSQL, as the error message says. Before, the error stayed.
+
+- [#1134](https://github.com/nicia-ai/typegraph/pull/1134) [`2a873d0`](https://github.com/nicia-ai/typegraph/commit/2a873d0c7974bc4eabc4c83f6262770aac76035d) Thanks [@pdlug](https://github.com/pdlug)! - Add `redactStoreOperation()` and `listStoreOperationsQuoting()` to remove personal data from stored durable operations.
+  
+  `operateStore()` stores each operation's metadata, mutation, result and receipt, and `store.erase()` does not reach them. Deleting such a row by hand is unsafe, because a retry would then apply the mutation again. `redactStoreOperation(store, { target, idempotencyKey })` overwrites the stored payload and its digest and keeps the key. From then on `operateStore()` refuses that key with the new `DurableOperationRedactedError` before it runs the callback, and `getStoreOperation()` returns the same error. The key itself stays, so do not put personal data in it.
+  
+  `listStoreOperationsQuoting(store, { ids })` lists, page by page, the operations whose stored payload contains one of the ids as a whole string or object key. It does not find other data about a node, such as a name.
+  
+  Both work on the existing table; there is no schema change. A process on an earlier release refuses a redacted key with `DurableOperationEvidenceError` and does not apply it again.
+
+- [#1120](https://github.com/nicia-ai/typegraph/pull/1120) [`0b0b9d8`](https://github.com/nicia-ai/typegraph/commit/0b0b9d891c99b4a122ef497f452f3a788fe45a2a) Thanks [@pdlug](https://github.com/pdlug)! - Open a local SQLite database without writing to it. `createLocalSqliteStore` and `createLocalSqliteBackend` accept `openMode: "read-only"`, which requires an existing file, opens it read-only at the driver, and runs no DDL, no write pragma and no migration.
+  
+  Reads, queries, search, recorded history, graph algorithms, exports and transactions opened with `accessMode: "read_only"` work as usual. Every write on the Store or the backend is refused with `UnsupportedBackendCapabilityError` before a statement is sent. A database whose schema is missing, older or newer than the code is refused with the existing schema errors instead of being migrated. Options that only affect writes, such as the `journalMode` pragma or `schemaManagement`, are refused rather than ignored.
+  
+  `LocalSqliteOpenMode` gains the `"read-only"` member, so an exhaustive `switch` over it needs a new case.
+
+- [#1128](https://github.com/nicia-ai/typegraph/pull/1128) [`1970814`](https://github.com/nicia-ai/typegraph/commit/1970814d6760a248ebb2288f530d79721918b528) Thanks [@pdlug](https://github.com/pdlug)! - Add `store.erase(references)`, which hard-deletes nodes and removes their recorded history.
+  
+  `hardDelete()` on a `history: true` store keeps every recorded version of the node and of its edges. `store.erase()` removes those too, with their revision journal entries and, on a graph with Operational Identity, their identity assertions and transition log entries, in one transaction, and accepts nodes that were hard-deleted before. It returns an `ErasureReport`: how many of the named nodes it found, the rows it removed by relation, and `notReached`, the places in the same database that can hold copies. If a row of an erased node is left, the call throws and rolls back.
+  
+  **It erases this store's graph only.** It does not reach branches, working copies, other databases, exports, backups, logs, stored results of durable operations, merge provenance, values quoted in other nodes, or the engine's own files. TypeGraph does not decide what a regulation requires. For merge provenance, `notReached` also says how many stored contributions name what was erased (`naming`). The new [Erasing Data](https://typegraph.dev/erasing-data) page is a runbook for these copies, from branches and merge provenance to PostgreSQL and SQLite files and backups.
+  
+  **Before the first call**, upgrade every process that shares the database to this release and adopt base-schema version 10. An earlier release does not read the erasure floor: it can report too few changes since an older anchor, and merge an erased node back.
+  
+  - The store must be opened with `history: true`. An engine that keeps recorded time itself is refused with `UnsupportedBackendCapabilityError`.
+  - An identity assertion goes as a whole with either node, so two nodes that were one only through an erased node come apart, now and in every earlier recorded read.
+  - `store.identity.replay()` and `transitionsOf()` have a new completeness reason, `{ reason: "erased", floor }`, for a range that does not start after the last erasure. Handle it if you switch over `completeness.reasons` exhaustively.
+  - An erasure makes every recorded anchor and fork point from before it too old for `changesSince()`, `tx.assertUnchangedSince()` and `mergeIncremental()`, whatever it was about. Take new anchors and fork branches again.
+  - The call holds the graph's write lock and reads the whole revision journal of the graph, which has no index by entity: about 0.3 to 0.5 seconds with one million entries. It reads a graph's identity transition log too: about 5 seconds on PostgreSQL and 2 on SQLite with one million entries. Name many nodes in one call.
+
+- [#1119](https://github.com/nicia-ai/typegraph/pull/1119) [`0f7dc4d`](https://github.com/nicia-ai/typegraph/commit/0f7dc4d67fe91f86b18223aa20cc1a4a506337cf) Thanks [@pdlug](https://github.com/pdlug)! - An update no longer changes a property it does not state ([#851](https://github.com/nicia-ai/typegraph/issues/851)). Updating a row parses the whole row through the kind's schema again, so a transform that does not keep its own output used to run a second time on untouched values: with `name: z.string().transform((v) => v + "!")`, `update(id, {})` turned a stored `"x!"` into `"x!!"`. Such a write is now refused with a `ValidationError` whose issue names the property and carries the new code `STORED_PROPERTY_NOT_PRESERVED` (`STORED_PROPERTY_NOT_PRESERVED_CODE` from `@nicia-ai/typegraph/errors`). The row that is validated is the row that is stored and used for uniqueness claims. The rule covers node and edge updates, upserts of existing rows, resurrection, set updates, `reparent`, import with `onConflict: "update"`, and graph merge.
+  
+  `getOrCreateByConstraint()` and `getOrCreateByEndpoints()`, and their bulk forms, now apply a transform once to the properties you state. They used to apply it twice when they updated or resurrected a row, and when an endpoint match created an edge.
+  
+  **Upgrade notes**
+  
+  - If an update is refused with `STORED_PROPERTY_NOT_PRESERVED`, state the named property in the same update as you would in a create, or make the transform idempotent. Schemas whose output parses to itself, including dates, coercions and defaults, are not affected.
+  - A property computed from others by an object-level `.overwrite()` must be stated together with them: `update(id, { title, slug: undefined })` recomputes an optional `slug`. An update that stated only `title` used to move `slug` silently.
+  - A `.catch()` no longer replaces a stored value the schema refuses during an update of another property. State the property to replace it.
+  - `reparent` is refused when the attachment it ends has such a property. End that edge first with an edge update that states the property and `validTo`.
+  - A graph merge is refused when the target's schema would rewrite a value a branch stored, including for rows the merge creates. Make the transform idempotent before you merge such a kind.
+
+### Patch Changes
+
+- [#1116](https://github.com/nicia-ai/typegraph/pull/1116) [`eb6a3e8`](https://github.com/nicia-ai/typegraph/commit/eb6a3e8ce40bd439517416a1fed3d4e7992804ef) Thanks [@pdlug](https://github.com/pdlug)! - Graph algorithms now honor the kind of the node you pass. Nodes of different kinds can share an ID, but `shortestPath`, `weightedShortestPath`, `reachable`, `canReach`, `neighbors` and `degree` looked only at the ID of a node or `{ kind, id }` reference. With a `Person` and a `Company` both called `"1"`, a path between them was reported as zero hops, `neighbors` left out the company, and `degree` could count the edges of the wrong node. These methods now start from, stop at and count exactly the node you name.
+  
+  A raw ID string, or an object without a `kind`, still names every visible node with that ID. For such an ID, `degree` now counts the edges of every kind that holds it instead of picking one kind arbitrarily.
+  
+  An object whose `kind` is not registered on the graph is now refused with `KindNotFoundError`, where the kind was previously ignored. `NodeIdentifier` declares the optional `kind` it accepts.
+
+- [#1124](https://github.com/nicia-ai/typegraph/pull/1124) [`eee919a`](https://github.com/nicia-ai/typegraph/commit/eee919a1615d54cca6f89d7be5f1a614f6e6e73c) Thanks [@pdlug](https://github.com/pdlug)! - `bulkFindByIndex` now uses the declared index on PostgreSQL. It compared values in a form PostgreSQL cannot look up in an index, so every call read all nodes of the kind, unless it only looked for missing values. Results are unchanged, and no index needs rebuilding.
+
+- [#1131](https://github.com/nicia-ai/typegraph/pull/1131) [`5615f0e`](https://github.com/nicia-ai/typegraph/commit/5615f0e97c487f2060cb469d70d516dde7872530) Thanks [@pdlug](https://github.com/pdlug)! - `mergeIncremental()` no longer overwrites or deletes a row that another writer replaced while the merge was being planned. The commit checked that a node still had the version the plan saw, but a node that is hard-deleted and created again under the same ID starts at version 1 again, so the new node could be updated or deleted as if it were the old one. A node or edge that did not exist at planning time was not checked at all, and a concurrent change to an edge's validity window went unnoticed.
+  
+  The commit now compares each row it writes or deletes with what the plan read: whether it exists and is live, its properties and validity window, and a node's version or an edge's endpoints. A difference refuses the merge with the existing `BaseVersionMismatchError`, and nothing is written; run the merge again to plan against the current rows. Concurrent writes to other rows still do not refuse a merge.
+
+- [#1115](https://github.com/nicia-ai/typegraph/pull/1115) [`80a70f9`](https://github.com/nicia-ai/typegraph/commit/80a70f9e961ccafc317e238cc341ff20fbee2e70) Thanks [@pdlug](https://github.com/pdlug)! - Graph traversals send far fewer statements on backends without temporary tables, such as Cloudflare D1, Durable Objects SQLite and stateless HTTP drivers. `reachable`, `neighbors`, `canReach`, `shortestPath` and `weightedShortestPath` used to split a large frontier into statements of about 45 nodes under a 100-parameter limit. They now send a frontier that does not fit one statement as a single JSON parameter, so expanding 1,000 nodes takes one statement instead of more than 20. Smaller frontiers and results are unchanged.
+
 ## 0.77.0
 
 ### Highlights
