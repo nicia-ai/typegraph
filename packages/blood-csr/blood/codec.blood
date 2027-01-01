@@ -81,6 +81,103 @@ priv fn patch_u32_le(mut out: Vec<u8>, at: u64, v: u32) {
     out[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
 }
 
+// SIMD128 bulk-copy readers for 16-byte-aligned .tgcsr v2 arrays (zero per-element Option boxing).
+priv fn bulk_read_u32_vec(data: [u8], start: u64, count: u64, limit: u64) -> Option<Vec<u32>> {
+    let bytes = count * 4u64
+    if start > limit || bytes > limit - start {
+        return .None
+    }
+    let out = Vec.filled<u32>(count, 0u32)
+    let dst = std.Vec.view_of_mut(mut out)
+    let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let v = std.simd.u32x4.load(data, start + i * 4u64)
+        std.simd.u32x4.store_slice(v, mut dst, i)
+        i += 4u64
+    }
+    while i < count {
+        let p = start + i * 4u64
+        dst[i] = data[p].to_u32() | (data[p + 1u64].to_u32() << 8u32) | (data[p + 2u64].to_u32() << 16u32) | (data[p + 3u64].to_u32() << 24u32)
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn bulk_read_u16_vec(data: [u8], start: u64, count: u64, limit: u64) -> Option<Vec<u16>> {
+    let bytes = count * 2u64
+    if start > limit || bytes > limit - start {
+        return .None
+    }
+    let out = Vec.filled<u16>(count, 0u16)
+    for i in 0u64..count {
+        let p = start + i * 2u64
+        out[i] = data[p].to_u16() | (data[p + 1u64].to_u16() << 8u16)
+    }
+    .Some(out)
+}
+
+priv fn bulk_read_f32_vec(data: [u8], start: u64, count: u64, limit: u64) -> Option<Vec<f32>> {
+    let bytes = count * 4u64
+    if start > limit || bytes > limit - start {
+        return .None
+    }
+    let out = Vec.filled<f32>(count, 0.0f32)
+    let dst = std.Vec.view_of_mut(mut out)
+    let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let v = std.simd.f32x4.load(data, start + i * 4u64)
+        std.simd.f32x4.store_slice(v, mut dst, i)
+        i += 4u64
+    }
+    while i < count {
+        let p = start + i * 4u64
+        let bits = data[p].to_u32() | (data[p + 1u64].to_u32() << 8u32) | (data[p + 2u64].to_u32() << 16u32) | (data[p + 3u64].to_u32() << 24u32)
+        dst[i] = std.f32.from_bits(bits)
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn bulk_read_f64_vec(data: [u8], start: u64, count: u64, limit: u64) -> Option<Vec<f64>> {
+    let bytes = count * 8u64
+    if start > limit || bytes > limit - start {
+        return .None
+    }
+    let out = Vec.filled<f64>(count, 0.0f64)
+    let dst = std.Vec.view_of_mut(mut out)
+    let i: u64 = 0u64
+    while i + 2u64 <= count {
+        let v = std.simd.f64x2.load(data, start + i * 8u64)
+        std.simd.f64x2.store_slice(v, mut dst, i)
+        i += 2u64
+    }
+    while i < count {
+        let .Some(v) = read_f64_le(data, start + i * 8u64) else { return .None }
+        dst[i] = v
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn bulk_read_i8_vec(data: [u8], start: u64, count: u64, limit: u64) -> Option<Vec<i8>> {
+    if start > limit || count > limit - start {
+        return .None
+    }
+    let out = Vec.filled<i8>(count, 0i8)
+    let dst = std.Vec.view_of_mut(mut out)
+    let i: u64 = 0u64
+    while i + 16u64 <= count {
+        let v = std.simd.i8x16.load(data, start + i)
+        std.simd.i8x16.store_slice(v, mut dst, i)
+        i += 16u64
+    }
+    while i < count {
+        dst[i] = data[start + i].to_i8()
+        i += 1u64
+    }
+    .Some(out)
+}
+
 pub fn export_snapshot(mut g: SemanticCsr) -> Vec<u8> {
     if g.delta_edge_count > 0u32 {
         csr_compact(mut g)
@@ -468,30 +565,17 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
     let alive_w = word_count_for(node_count)
     let pos2 = sec_offs[2u64]
     let end2 = pos2 + sec_lens[2u64]
-    let node_kinds = Vec.with_capacity<u16>(n)
-    for _ in 0u64..n {
-        let .Some(v) = read_u16_le(data, pos2) else { return .None }
-        node_kinds.push(v)
-        pos2 += 2u64
-    }
-    pos2 = align_up_16(pos2)
-    let canonical_node = Vec.with_capacity<u32>(n)
-    for _ in 0u64..n {
-        let .Some(v) = read_u32_le(data, pos2) else { return .None }
-        if v >= node_count {
+    let .Some(node_kinds) = bulk_read_u16_vec(data, pos2, n, end2) else { return .None }
+    pos2 = align_up_16(pos2 + n * 2u64)
+    let .Some(canonical_node) = bulk_read_u32_vec(data, pos2, n, end2) else { return .None }
+    for i in 0u64..n {
+        if canonical_node[i] >= node_count {
             return .None
         }
-        canonical_node.push(v)
-        pos2 += 4u64
     }
-    pos2 = align_up_16(pos2)
-    let vertex_rank = Vec.with_capacity<u32>(n)
-    for _ in 0u64..n {
-        let .Some(v) = read_u32_le(data, pos2) else { return .None }
-        vertex_rank.push(v)
-        pos2 += 4u64
-    }
-    pos2 = align_up_16(pos2)
+    pos2 = align_up_16(pos2 + n * 4u64)
+    let .Some(vertex_rank) = bulk_read_u32_vec(data, pos2, n, end2) else { return .None }
+    pos2 = align_up_16(pos2 + n * 4u64)
     let alive_words = Vec.with_capacity<u64>(alive_w)
     for _ in 0u64..alive_w {
         let .Some(v) = read_u64_le(data, pos2) else { return .None }
@@ -499,22 +583,15 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
         pos2 += 8u64
     }
     pos2 = align_up_16(pos2)
-    let node_id_offs = Vec.with_capacity<u32>(n)
-    for _ in 0u64..n {
-        let .Some(v) = read_u32_le(data, pos2) else { return .None }
-        node_id_offs.push(v)
-        pos2 += 4u64
-    }
-    pos2 = align_up_16(pos2)
-    let node_id_lens = Vec.with_capacity<u32>(n)
+    let .Some(node_id_offs) = bulk_read_u32_vec(data, pos2, n, end2) else { return .None }
+    pos2 = align_up_16(pos2 + n * 4u64)
+    let .Some(node_id_lens) = bulk_read_u32_vec(data, pos2, n, end2) else { return .None }
     for i in 0u64..n {
-        let .Some(v) = read_u32_le(data, pos2) else { return .None }
-        if !validate_arena_span(node_id_offs[i], v, arena_len) {
+        if !validate_arena_span(node_id_offs[i], node_id_lens[i], arena_len) {
             return .None
         }
-        node_id_lens.push(v)
-        pos2 += 4u64
     }
+    pos2 += n * 4u64
     if pos2 > end2 {
         return .None
     }
@@ -522,10 +599,10 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
     // Section 3: fwd CSR
     let pos3 = sec_offs[3u64]
     let end3 = pos3 + sec_lens[3u64]
-    let fwd_offsets = Vec.with_capacity<u32>(n + 1u64)
+    let .Some(fwd_offsets) = bulk_read_u32_vec(data, pos3, n + 1u64, end3) else { return .None }
     let prev_f: u32 = 0u32
     for i in 0u64..(n + 1u64) {
-        let .Some(v) = read_u32_le(data, pos3) else { return .None }
+        let v = fwd_offsets[i]
         if i == 0u64 && v != 0u32 {
             return .None
         }
@@ -533,46 +610,29 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
             return .None
         }
         prev_f = v
-        fwd_offsets.push(v)
-        pos3 += 4u64
     }
     if prev_f != base_edge_count {
         return .None
     }
-    pos3 = align_up_16(pos3)
-    let fwd_targets = Vec.with_capacity<u32>(m)
-    for _ in 0u64..m {
-        let .Some(v) = read_u32_le(data, pos3) else { return .None }
-        if v >= node_count {
+    pos3 = align_up_16(pos3 + (n + 1u64) * 4u64)
+    let .Some(fwd_targets) = bulk_read_u32_vec(data, pos3, m, end3) else { return .None }
+    for i in 0u64..m {
+        if fwd_targets[i] >= node_count {
             return .None
         }
-        fwd_targets.push(v)
-        pos3 += 4u64
     }
-    pos3 = align_up_16(pos3)
-    let fwd_edge_ids = Vec.with_capacity<u32>(m)
-    for _ in 0u64..m {
-        let .Some(v) = read_u32_le(data, pos3) else { return .None }
-        if v >= total_edge_slots {
+    pos3 = align_up_16(pos3 + m * 4u64)
+    let .Some(fwd_edge_ids) = bulk_read_u32_vec(data, pos3, m, end3) else { return .None }
+    for i in 0u64..m {
+        if fwd_edge_ids[i] >= total_edge_slots {
             return .None
         }
-        fwd_edge_ids.push(v)
-        pos3 += 4u64
     }
-    pos3 = align_up_16(pos3)
-    let fwd_kinds = Vec.with_capacity<u16>(m)
-    for _ in 0u64..m {
-        let .Some(v) = read_u16_le(data, pos3) else { return .None }
-        fwd_kinds.push(v)
-        pos3 += 2u64
-    }
-    pos3 = align_up_16(pos3)
-    let fwd_weights = Vec.with_capacity<f32>(m)
-    for _ in 0u64..m {
-        let .Some(v) = read_f32_le(data, pos3) else { return .None }
-        fwd_weights.push(v)
-        pos3 += 4u64
-    }
+    pos3 = align_up_16(pos3 + m * 4u64)
+    let .Some(fwd_kinds) = bulk_read_u16_vec(data, pos3, m, end3) else { return .None }
+    pos3 = align_up_16(pos3 + m * 2u64)
+    let .Some(fwd_weights) = bulk_read_f32_vec(data, pos3, m, end3) else { return .None }
+    pos3 += m * 4u64
     if pos3 > end3 {
         return .None
     }
@@ -580,10 +640,10 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
     // Section 4: rev CSR
     let pos4 = sec_offs[4u64]
     let end4 = pos4 + sec_lens[4u64]
-    let rev_offsets = Vec.with_capacity<u32>(n + 1u64)
+    let .Some(rev_offsets) = bulk_read_u32_vec(data, pos4, n + 1u64, end4) else { return .None }
     let prev_r: u32 = 0u32
     for i in 0u64..(n + 1u64) {
-        let .Some(v) = read_u32_le(data, pos4) else { return .None }
+        let v = rev_offsets[i]
         if i == 0u64 && v != 0u32 {
             return .None
         }
@@ -591,46 +651,29 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
             return .None
         }
         prev_r = v
-        rev_offsets.push(v)
-        pos4 += 4u64
     }
     if prev_r != base_edge_count {
         return .None
     }
-    pos4 = align_up_16(pos4)
-    let rev_targets = Vec.with_capacity<u32>(m)
-    for _ in 0u64..m {
-        let .Some(v) = read_u32_le(data, pos4) else { return .None }
-        if v >= node_count {
+    pos4 = align_up_16(pos4 + (n + 1u64) * 4u64)
+    let .Some(rev_targets) = bulk_read_u32_vec(data, pos4, m, end4) else { return .None }
+    for i in 0u64..m {
+        if rev_targets[i] >= node_count {
             return .None
         }
-        rev_targets.push(v)
-        pos4 += 4u64
     }
-    pos4 = align_up_16(pos4)
-    let rev_edge_ids = Vec.with_capacity<u32>(m)
-    for _ in 0u64..m {
-        let .Some(v) = read_u32_le(data, pos4) else { return .None }
-        if v >= total_edge_slots {
+    pos4 = align_up_16(pos4 + m * 4u64)
+    let .Some(rev_edge_ids) = bulk_read_u32_vec(data, pos4, m, end4) else { return .None }
+    for i in 0u64..m {
+        if rev_edge_ids[i] >= total_edge_slots {
             return .None
         }
-        rev_edge_ids.push(v)
-        pos4 += 4u64
     }
-    pos4 = align_up_16(pos4)
-    let rev_kinds = Vec.with_capacity<u16>(m)
-    for _ in 0u64..m {
-        let .Some(v) = read_u16_le(data, pos4) else { return .None }
-        rev_kinds.push(v)
-        pos4 += 2u64
-    }
-    pos4 = align_up_16(pos4)
-    let rev_weights = Vec.with_capacity<f32>(m)
-    for _ in 0u64..m {
-        let .Some(v) = read_f32_le(data, pos4) else { return .None }
-        rev_weights.push(v)
-        pos4 += 4u64
-    }
+    pos4 = align_up_16(pos4 + m * 4u64)
+    let .Some(rev_kinds) = bulk_read_u16_vec(data, pos4, m, end4) else { return .None }
+    pos4 = align_up_16(pos4 + m * 2u64)
+    let .Some(rev_weights) = bulk_read_f32_vec(data, pos4, m, end4) else { return .None }
+    pos4 += m * 4u64
     if pos4 > end4 {
         return .None
     }
@@ -639,13 +682,8 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
     let tomb_w = word_count_for(total_edge_slots)
     let pos5 = sec_offs[5u64]
     let end5 = pos5 + sec_lens[5u64]
-    let edge_rank = Vec.with_capacity<u32>(slots)
-    for _ in 0u64..slots {
-        let .Some(v) = read_u32_le(data, pos5) else { return .None }
-        edge_rank.push(v)
-        pos5 += 4u64
-    }
-    pos5 = align_up_16(pos5)
+    let .Some(edge_rank) = bulk_read_u32_vec(data, pos5, slots, end5) else { return .None }
+    pos5 = align_up_16(pos5 + slots * 4u64)
     let tombstoned_edges = Vec.with_capacity<u64>(tomb_w)
     for _ in 0u64..tomb_w {
         let .Some(v) = read_u64_le(data, pos5) else { return .None }
@@ -653,29 +691,17 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
         pos5 += 8u64
     }
     pos5 = align_up_16(pos5)
-    let edge_id_offs = Vec.with_capacity<u32>(slots)
-    for _ in 0u64..slots {
-        let .Some(v) = read_u32_le(data, pos5) else { return .None }
-        edge_id_offs.push(v)
-        pos5 += 4u64
-    }
-    pos5 = align_up_16(pos5)
-    let edge_id_lens = Vec.with_capacity<u32>(slots)
+    let .Some(edge_id_offs) = bulk_read_u32_vec(data, pos5, slots, end5) else { return .None }
+    pos5 = align_up_16(pos5 + slots * 4u64)
+    let .Some(edge_id_lens) = bulk_read_u32_vec(data, pos5, slots, end5) else { return .None }
     for i in 0u64..slots {
-        let .Some(v) = read_u32_le(data, pos5) else { return .None }
-        if !validate_arena_span(edge_id_offs[i], v, arena_len) {
+        if !validate_arena_span(edge_id_offs[i], edge_id_lens[i], arena_len) {
             return .None
         }
-        edge_id_lens.push(v)
-        pos5 += 4u64
     }
-    pos5 = align_up_16(pos5)
-    let edge_slot_kinds = Vec.with_capacity<u16>(slots)
-    for _ in 0u64..slots {
-        let .Some(v) = read_u16_le(data, pos5) else { return .None }
-        edge_slot_kinds.push(v)
-        pos5 += 2u64
-    }
+    pos5 = align_up_16(pos5 + slots * 4u64)
+    let .Some(edge_slot_kinds) = bulk_read_u16_vec(data, pos5, slots, end5) else { return .None }
+    pos5 += slots * 2u64
     if pos5 > end5 {
         return .None
     }
@@ -692,13 +718,8 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
             return .None
         }
         pos6 += 16u64
-        let values = Vec.with_capacity<f64>(slots)
-        for _ in 0u64..slots {
-            let .Some(v) = read_f64_le(data, pos6) else { return .None }
-            values.push(v)
-            pos6 += 8u64
-        }
-        pos6 = align_up_16(pos6)
+        let .Some(values) = bulk_read_f64_vec(data, pos6, slots, end6) else { return .None }
+        pos6 = align_up_16(pos6 + slots * 8u64)
         if pos6 + slots > end6 {
             return .None
         }
@@ -734,28 +755,12 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
         }
         pos7 += 32u64
         let total_codes = n * stride.to_u64()
-        if pos7 + total_codes > end7 {
-            return .None
-        }
-        let sq8_codes = Vec.with_capacity<i8>(total_codes)
-        for k in 0u64..total_codes {
-            sq8_codes.push(data[pos7 + k].to_i8())
-        }
+        let .Some(sq8_codes) = bulk_read_i8_vec(data, pos7, total_codes, end7) else { return .None }
         pos7 = align_up_16(pos7 + total_codes)
-        let vec_scale = Vec.with_capacity<f32>(n)
-        for _ in 0u64..n {
-            let .Some(v) = read_f32_le(data, pos7) else { return .None }
-            vec_scale.push(v)
-            pos7 += 4u64
-        }
-        pos7 = align_up_16(pos7)
-        let vec_norm_sq = Vec.with_capacity<f32>(n)
-        for _ in 0u64..n {
-            let .Some(v) = read_f32_le(data, pos7) else { return .None }
-            vec_norm_sq.push(v)
-            pos7 += 4u64
-        }
-        pos7 = align_up_16(pos7)
+        let .Some(vec_scale) = bulk_read_f32_vec(data, pos7, n, end7) else { return .None }
+        pos7 = align_up_16(pos7 + n * 4u64)
+        let .Some(vec_norm_sq) = bulk_read_f32_vec(data, pos7, n, end7) else { return .None }
+        pos7 = align_up_16(pos7 + n * 4u64)
         let has_vec_words = Vec.with_capacity<u64>(alive_w)
         for _ in 0u64..alive_w {
             let .Some(v) = read_u64_le(data, pos7) else { return .None }
@@ -832,6 +837,7 @@ pub fn import_snapshot(data: [u8]) -> Option<SemanticCsr> {
         vector_columns: vector_columns,
     }
     rebuild_class_lists(mut g)
-    rebuild_dict_tables(mut g)
+    // Only build node lookup tables on cold load; edge_key_table is built lazily on first mutation!
+    rebuild_node_dict_tables(mut g)
     .Some(g)
 }

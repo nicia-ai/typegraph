@@ -303,7 +303,8 @@ pub fn csr_create(payload: [u8]) -> u64 {
     g.edge_id_lens = edge_id_lens
     g.weight_columns = weight_columns
     g.vector_columns = vector_columns
-    rebuild_dict_tables(mut g)
+    // Build only node lookup tables eagerly; edge_key_table builds lazily on first delta/lookup.
+    rebuild_node_dict_tables(mut g)
 
     match move std.hot.try_box_new<SemanticCsr>(move g) {
         .Ok(handle) => handle
@@ -428,7 +429,8 @@ pub fn csr_lookup_node(handle: u64, kind: u32, id_bytes: [u8], mut out_index: u3
 
 @export("csr_lookup_edge")
 pub fn csr_lookup_edge(handle: u64, kind: u32, id_bytes: [u8], mut out_slot: u32) -> i32 {
-    let res_opt = std.hot.try_with_box<SemanticCsr, u32>(handle) { g =>
+    let res_opt = std.hot.try_with_box_mut<SemanticCsr, u32>(handle) { mut g =>
+        ensure_edge_dict_table(mut g)
         dict_lookup_edge(g, kind.to_u16(), id_bytes)
     }
     let .Some(slot) = res_opt else { return STATUS_INVALID_HANDLE }
@@ -506,7 +508,8 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
         let pos: u64 = 28u64
         let added_node = false
         let added_edge = false
-        let touched_dict = false
+        let touched_node_dict = false
+        let touched_edge_dict = false
         let touched_identity = id_reset != 0u32 || id_pair_cnt > 0u32
 
         // 1. Node upserts
@@ -542,7 +545,7 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
                 g.node_id_lens[nu] = span.1
                 set_node_alive(mut g, new_u, true)
                 added_node = true
-                touched_dict = true
+                touched_node_dict = true
                 touched_identity = true
                 new_u
             } else {
@@ -584,7 +587,12 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
         }
 
         if added_node {
-            rebuild_dict_tables(mut g)
+            rebuild_node_dict_tables(mut g)
+            touched_node_dict = false
+        }
+
+        if tomb_cnt > 0u32 || edge_cnt > 0u32 {
+            ensure_edge_dict_table(mut g)
         }
 
         // 2. Edge tombstones
@@ -601,7 +609,7 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
             let slot = dict_lookup_edge(g, ekind, eid_slice)
             if slot != INVALID_U32 {
                 tombstone_edge(mut g, slot)
-                touched_dict = true
+                touched_edge_dict = true
             }
         }
 
@@ -632,7 +640,7 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
             let prev_slot = dict_lookup_edge(g, ekind, eid_slice)
             if prev_slot != INVALID_U32 {
                 tombstone_edge(mut g, prev_slot)
-                touched_dict = true
+                touched_edge_dict = true
             }
 
             let from_u = dict_lookup_node_raw(g, fkind, fid_slice, false)
@@ -653,7 +661,7 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
                     g.weight_columns[ci].values[ns_u64] = val
                 }
                 added_edge = true
-                touched_dict = true
+                touched_edge_dict = true
             } else {
                 pos += wc_cnt * 9u64
             }
@@ -692,8 +700,11 @@ pub fn csr_apply_delta(handle: u64, delta_bytes: [u8]) -> i32 {
         }
 
         g.revision = new_rev
-        if touched_dict {
-            rebuild_dict_tables(mut g)
+        if touched_node_dict {
+            rebuild_node_dict_tables(mut g)
+        }
+        if touched_edge_dict {
+            rebuild_edge_dict_table(mut g)
         }
         if added_node {
             recompute_vertex_ranks(mut g)
@@ -1165,14 +1176,65 @@ pub fn csr_vector_search(
     write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
 }
 
+// Andersen-Chung-Lang Forward Push Local PPR export (O(1/eps), independent of graph size N).
+@export("csr_local_ppr")
+pub fn csr_local_ppr(
+    handle: u64,
+    node_kind_mask: u64,
+    fwd_mask: u64,
+    inv_mask: u64,
+    is_both: u32,
+    resolve_identity: u32,
+    damping: f64,
+    approx_epsilon: f64,
+    max_pushes: u32,
+    top_k: u32,
+    seed_nodes: [u32],
+    seed_weights: [f64],
+    edge_weights: [f64],
+    use_edge_weights: u32,
+    mut out: [u8],
+    mut out_len: u32
+) -> i32 {
+    let params = LocalPprParams {
+        node_kind_mask: node_kind_mask,
+        fwd_mask: fwd_mask,
+        inv_mask: inv_mask,
+        is_both: is_both != 0u32,
+        resolve_identity: resolve_identity != 0u32,
+        damping: damping,
+        approx_epsilon: approx_epsilon,
+        max_pushes: max_pushes,
+        top_k: top_k,
+        use_edge_weights: use_edge_weights != 0u32,
+    }
+    let res_opt = std.hot.try_with_box<SemanticCsr, Result<Vec<PageRankEntry>, i32>>(handle) { g =>
+        csr_local_ppr_impl(g, seed_nodes, seed_weights, edge_weights, params)
+    }
+    let .Some(pr_res) = res_opt else { return STATUS_INVALID_HANDLE }
+    let entries = match move pr_res {
+        .Ok(v) => v
+        .Err(code) => { return code }
+    }
+    let buf = std.bytes.Bytes.with_capacity(4u64 + entries.len() * 12u64)
+    buf.push_u32_le(entries.len().to_u32())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        buf.push_u32_le(e.node)
+        push_f64_le(mut buf, e.score)
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    write_bytes_to_out(bytes.view_of(), mut out, mut out_len)
+}
+
 // Fused single-call Hybrid GraphRAG export.
-// Config payload (116 bytes):
+// Config payload (132 bytes):
 //   vector_col_idx: u32 (0), metric: u32 (4), vector_seed_k: u32 (8), has_min_score: u32 (12),
 //   min_score: f64 (16), seed_node_kind_mask: u64 (24), fusion_mode: u32 (32), pad: u32 (36),
 //   rrf_k: f64 (40), vector_weight: f64 (48), seed_weight: f64 (56),
 //   node_kind_mask: u64 (64), fwd_mask: u64 (72), inv_mask: u64 (80),
 //   is_both: u32 (88), resolve_identity: u32 (92), damping: f64 (96), tolerance: f64 (104),
-//   max_iters: u32 (112), top_k: u32 (116), max_bridge_hops: u32 (120) -> 124 bytes
+//   max_iters: u32 (112), top_k: u32 (116), max_bridge_hops: u32 (120), approx_epsilon: f64 (124) -> 132 bytes
 @export("csr_hybrid_graph_rag")
 pub fn csr_hybrid_graph_rag(
     handle: u64,
@@ -1183,7 +1245,7 @@ pub fn csr_hybrid_graph_rag(
     mut out: [u8],
     mut out_len: u32
 ) -> i32 {
-    if config_bytes.len() != 124u64 {
+    if config_bytes.len() != 132u64 {
         return STATUS_INVALID_ARG
     }
     let .Some(vector_col_idx) = read_u32_le(config_bytes, 0u64) else { return STATUS_INVALID_ARG }
@@ -1206,6 +1268,7 @@ pub fn csr_hybrid_graph_rag(
     let .Some(max_iters) = read_u32_le(config_bytes, 112u64) else { return STATUS_INVALID_ARG }
     let .Some(top_k) = read_u32_le(config_bytes, 116u64) else { return STATUS_INVALID_ARG }
     let .Some(max_bridge_hops) = read_u32_le(config_bytes, 120u64) else { return STATUS_INVALID_ARG }
+    let .Some(approx_epsilon) = read_f64_le(config_bytes, 124u64) else { return STATUS_INVALID_ARG }
 
     let params = HybridGraphRagParams {
         vector_col_idx: vector_col_idx,
@@ -1225,6 +1288,7 @@ pub fn csr_hybrid_graph_rag(
         resolve_identity: resolve_id_u32 != 0u32,
         damping: damping,
         tolerance: tolerance,
+        approx_epsilon: approx_epsilon,
         max_iters: max_iters,
         top_k: top_k,
         max_bridge_hops: max_bridge_hops,

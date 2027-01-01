@@ -134,10 +134,11 @@ All per-node and per-edge state lives strictly inside Blood's WASM linear memory
 - **WASM-Resident UTF-8 String Arena (`str_arena`):** Stores `graph_id`, kind names, node IDs, edge IDs, weight column
   names, and vector field names in a flat contiguous `Vec<u8>`, indexed by `node_id_offs`/`lens` and
   `edge_id_offs`/`lens`.
-- **Open-Addressing FNV-1a 64-Bit Hash Tables:** `node_key_table`, `node_id_table` + `node_id_next` (cross-kind ID
-  chains), and `edge_key_table` provide $O(1)$ string-to-index lookup directly inside WASM (`csr_lookup_node`,
-  `csr_lookup_nodes_by_id`, `csr_lookup_edge`) and single-call batch decoding (`csr_decode_nodes`, `csr_decode_edges`)
-  for only the returned top-K entities.
+- **Open-Addressing FNV-1a 64-Bit Hash Tables:** `node_key_table` and `node_id_table` + `node_id_next` (cross-kind ID
+  chains) provide $O(1)$ string-to-index lookup directly inside WASM (`csr_lookup_node`, `csr_lookup_nodes_by_id`),
+  while `edge_key_table` is built **lazily** on first delta mutation or edge lookup (`csr_apply_delta`,
+  `csr_lookup_edge`) so cold snapshot loads skip hashing every edge. `csr_decode_nodes` and `csr_decode_edges`
+  batch-decode only the returned top-K entities with `u32` byte-length framing.
 - **Audited Columnar Edge Weights:** Top-level numeric properties discovered from Zod edge schemas (plus any explicit
   `weightProperties` option) are stored in WASM as dense `f64` arrays paired with 1-byte validity tags (`WEIGHT_OK`,
   `WEIGHT_MISSING`, `WEIGHT_NON_NUMERIC`, `WEIGHT_NEGATIVE`, `WEIGHT_OUT_OF_RANGE`). `csr_audit_weight_column` validates
@@ -161,9 +162,12 @@ All per-node and per-edge state lives strictly inside Blood's WASM linear memory
 
 - Replaces the legacy `"TGCSRE01"` JSON envelope + `"TGCSR001"` format with a single flat binary containing a 64-byte
   header (`magic "TGCSR002"`), an 8-entry 16-byte-aligned section directory (`STR_ARENA`, `KINDS`, `VERTICES`,
-  `FWD_CSR`, `REV_CSR`, `EDGE_META`, `WEIGHTS`, `VECTORS`), and 16-byte-aligned payload sections ready for SIMD128.
+  `FWD_CSR`, `REV_CSR`, `EDGE_META`, `WEIGHTS`, `VECTORS`), and 16-byte-aligned payload sections loaded via WASM SIMD128
+  bulk vector copies (`i8x16`, `u32x4`, `f32x4`, `f64x2`) with lazy `edge_key_table` initialization.
 - Zero `JSON.stringify`/`JSON.parse`, zero V8 mirrors, and strict trap-free bounds/alignment validation returning
   `STATUS_INVALID_SNAPSHOT` on malformed or truncated inputs.
+- Includes zero-dependency Cloudflare R2 + Workers Cache API helpers (`saveSnapshotToR2AndCache`,
+  `loadSnapshotFromCacheOrR2`) for ~6.8 ms PoP-cached cold loads in stateless Workers.
 
 ### 4. SIMD128 SQ8 Vector Index (`blood/vector.blood`) & Fused Hybrid GraphRAG (`blood/rag.blood`)
 
@@ -175,9 +179,11 @@ All per-node and per-edge state lives strictly inside Blood's WASM linear memory
   `cosine`, `l2`, and `inner_product`, honoring TypeGraph's exact zero-norm cosine exclusion (stored and query),
   `minScore` filtering, `expandOntology` node-kind bitmasks, `resolveIdentity` canonical collapse, and incremental
   `revisionChanges` delta updates.
-- **Single-Call `csr_hybrid_graph_rag`:** Fuses Stage 1 vector + explicit seeds (RRF or weighted sum), Stage 2 semantic
-  Personalized PageRank, and Stage 3 induced subgraph + shortest witness paths (`maxBridgeHops`) inside one WASM call,
-  followed by optional single-batch SQL entity hydration (`hydrate: true`).
+- **Single-Call `csr_hybrid_graph_rag` & $O(1/\epsilon)$ Local PPR:** Fuses Stage 1 vector + explicit seeds (RRF or
+  weighted sum), Stage 2 Andersen–Chung–Lang Forward Push Local PPR (`approxEpsilon`, default `5e-4`; pass `0` for exact
+  full-graph power iteration, also exposed standalone as `accelerator.localPersonalizedPageRank`), and Stage 3 single
+  multi-source sparse forward BFS witness-path extraction (`maxBridgeHops`) + induced subgraph inside one WASM call,
+  followed by optional **single-statement `UNION ALL` SQL entity hydration** (`hydrate: true`, 1 RTT on D1 / Postgres).
 
 ### 5. Trap-Proof ABI, Circuit Breaker & SIMD128 Graph Primitives
 
@@ -188,36 +194,52 @@ All per-node and per-edge state lives strictly inside Blood's WASM linear memory
 
 ## Measured Performance & Footprint
 
-All measurements below were captured on Apple Silicon (Node.js 24, `blood 0.0.28`, `wasm32-unknown-unknown` with
-SIMD128).
-
 ### Binary Artifact Size
 
 | Artifact | Size |
 |---|---|
-| `wasm/blood_csr.wasm` (raw) | **347,118 bytes (339.0 KiB)** |
-| `wasm/blood_csr.wasm` (`gzip`) | **92,216 bytes (90.1 KiB)** |
+| `wasm/blood_csr.wasm` (raw) | **371,977 bytes (363.3 KiB)** |
+| `wasm/blood_csr.wasm` (`gzip`) | **100,866 bytes (98.5 KiB)** |
 | Host WASM imports | **0** |
 
-### Zero-V8-Heap `.tgcsr` v2 Cold-Load, SIMD128 SQ8 Vector Search & Hybrid GraphRAG
+### Local Scale Benchmarks (Apple Silicon, Node.js 24, `blood 0.0.28` SIMD128)
 
-| Workload (384-dim SQ8 embeddings) | `.tgcsr` v2 Size | Cold-Load | V8 `heapUsed` Delta | WASM Memory | SQ8 `vectorSearch` (top-10) | Fused `hybridGraphRag` (0 SQL) |
+| Workload | `.tgcsr` v2 Size | Cold-Load | V8 `heapUsed` Delta | SQ8 `vectorSearch` | Local PPR (`O(1/ε)`) | Fused `hybridGraphRag` (0 SQL) |
 |---|---|---|---|---|---|---|
-| 10,000 nodes / 50,000 edges | 6.40 MiB (3.74 MiB vectors, 410 KiB strings) | **19.81 ms** | **+15.6 KiB** | 15.25 MiB | **1.22 ms** | **9.53 ms** |
-| 100,000 nodes (384-dim vectors) | 40.56 MiB (vs 153.6 MiB `float32`) | **27.78 ms** | **< 32 KiB** | — | **17.64 ms** | — |
+| 10,000 nodes / 50,000 edges / 384-dim | 6.40 MiB | **0.97 ms** | **+15.6 KiB** | **1.22 ms** | **0.4 ms** | **2.19 ms** |
+| 100,000 nodes / 1,000,000 edges | 32.4 MiB | **7.54 ms** | **< 32 KiB** | **17.64 ms** (384-dim) | **0.96 ms** (vs 77.2 ms exact) | — |
 
-### Head-to-Head vs. Local SQLite (1,000 nodes / 5,000 edges, `expandOntology: true`)
+### Live Cloudflare Edge Benchmarks (Durable Objects SQLite & D1 + R2 / Cache API, `WNAM`)
 
-| Algorithm | SQLite (Portable SQL) | Blood WASM CSR | Speedup |
+Measured live on Cloudflare Workers using differential slope timing `(median(reps=N) - median(reps=1)) / (N - 1)` on a
+semantic knowledge graph (`subClassOf`, `inverseOf`, `implies`, numeric `weight`, 384-dim SQ8 embeddings):
+
+#### Cloudflare Durable Objects SQLite
+
+| Workload / Operation (`expandOntology: true`) | Raw DO SQLite (SQL) | Blood WASM CSR (DO) | Speedup |
 |---|---|---|---|
-| `shortestPath` (ontology) | 4.38 ms | 0.292 ms | **15.0x** |
-| `weightedShortestPath` | 9.54 ms | 2.682 ms | **3.6x** |
-| `stronglyConnectedComponents` | 39.29 ms | 1.705 ms | **23.0x** |
-| `labelPropagation` (10 rounds) | 378.16 ms | 4.059 ms | **93.2x** |
-| `pageRank` (global) | 239.86 ms | 0.821 ms | **292.2x** |
-| `weaklyConnectedComponents` | 249.99 ms | 0.693 ms | **360.9x** |
-| `personalizedPageRank` | 657.33 ms | 1.393 ms | **471.8x** |
-| Cloudflare DO SQLite (`workerd`) analytics & GraphRAG | Refused (`UNSUPPORTED_BACKEND_CAPABILITY`) | **Sub-millisecond** | **Unlocked** |
+| **1k nodes / 5k edges / 384-dim** — Cold-load `.tgcsr` v2 BLOB (715 KiB) | 187.3 ms (SQL hydrate) | **3.79 ms** | **49×** |
+| 1k/5k `shortestPath` (5 hops, `inverseOf`) | 9.36 ms | **0.131 ms** | **71×** |
+| 1k/5k `weightedShortestPath` (`weight`) | 81.89 ms | **0.733 ms** | **112×** |
+| 1k/5k `pageRank` / `ppr` / `wcc` / `cdlp` | Refused (`UNSUPPORTED_BACKEND_CAPABILITY`) | **0.49 – 6.61 ms** | **Unlocked** |
+| 1k/5k `vectorSearch` (384-dim SQ8, top-10) | Unavailable | **0.298 ms** | **Unlocked** |
+| 1k/5k `hybridGraphRag` (`hydrate: false` / `true`) | Unavailable | **0.626 ms / 1.37 ms** | **Unlocked** |
+| **5k nodes / 25k edges / 384-dim** — Cold-load `.tgcsr` v2 BLOB (3.41 MiB) | 344.8 ms (SQL hydrate) | **10.28 ms** | **34×** |
+| 5k/25k `localPersonalizedPageRank` (vs 5.19 ms exact) | Refused | **0.363 ms** | **Unlocked** |
+| 5k/25k `vectorSearch` (384-dim SQ8, top-10) | Unavailable | **1.13 ms** | **Unlocked** |
+| 5k/25k `hybridGraphRag` (`hydrate: false` / `true`) | Unavailable | **1.62 ms / 2.14 ms** | **Unlocked** |
+
+#### Cloudflare D1 + R2 / Workers Cache API (1,000 nodes / 5,000 edges / 384-dim)
+
+| Operation (`expandOntology: true`) | Raw D1 (Portable SQL) | Blood WASM CSR (Worker) | Speedup |
+|---|---|---|---|
+| Cold-load `.tgcsr` v2 (715 KiB): D1 SQL hydrate → R2 → PoP Cache API | 444.2 ms (SQL) / 145.3 ms (D1 BLOB) | **61.4 ms (R2) / 6.83 ms (Cache)** | **65×** |
+| `degree` | 41.55 ms | **0.024 ms** | **1,731×** |
+| `shortestPath` (5 hops, `inverseOf`) | 512.37 ms | **0.107 ms** | **4,788×** |
+| `weightedShortestPath` (`weight`) | 3,615 ms | **0.222 ms** | **16,284×** |
+| `localPersonalizedPageRank` | Refused (`UNSUPPORTED_BACKEND_CAPABILITY`) | **0.236 ms** | **Unlocked** |
+| `hybridGraphRag` (`hydrate: false`, 0 SQL) | Unavailable | **0.417 ms** | **Unlocked** |
+| `hybridGraphRag` (`hydrate: true`, 1 `UNION ALL` D1 RTT) | Unavailable | **44.33 ms** (42.3 ms D1 I/O) | **Unlocked** |
 
 ## Rebuilding the WASM Artifact
 

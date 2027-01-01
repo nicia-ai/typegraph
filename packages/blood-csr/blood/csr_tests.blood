@@ -161,9 +161,11 @@ test "TGCSR002 16-byte-aligned snapshot round-trip preserves arena, vectors, and
     assert g2.vector_columns.len() == 1u64
     assert g2.vector_columns[0u64].dims == 16u32
 
-    // Verify dictionary hash tables were rebuilt on import
+    // Verify node dictionary tables were rebuilt on import, while edge_key_table stays lazy!
     let probe = std.bytes.of_str("n2")
     assert dict_lookup_node_raw(g2, 1u16, probe.view_of(), false) == 2u32
+    assert g2.edge_key_table.len() == 0u64
+    ensure_edge_dict_table(mut g2)
     let e4_probe = std.bytes.of_str("e4")
     assert dict_lookup_edge(g2, 0u16, e4_probe.view_of()) == new_eid
     let e2_probe = std.bytes.of_str("e2")
@@ -317,6 +319,7 @@ test "fused csr_hybrid_graph_rag spreads activation and extracts induced subgrap
         resolve_identity: true,
         damping: 0.85f64,
         tolerance: 1e-8f64,
+        approx_epsilon: 1e-4f64,
         max_iters: 200u32,
         top_k: 4u32,
         max_bridge_hops: 2u32,
@@ -335,6 +338,47 @@ test "fused csr_hybrid_graph_rag spreads activation and extracts induced subgrap
     assert rag.subgraph_edges.len() == 4u64
     // Non-seed targets (n1, n2, n3) all have witness paths back to seed n0 within 2 hops!
     assert rag.paths.len() == 3u64
+}
+
+test "ACL forward-push local PPR matches exact power-iteration PPR within epsilon" {
+    let g = make_simple_graph()
+    let seeds: Vec<u32> = [0u32]
+    let sw: Vec<f64> = [1.0f64]
+    let empty_ew: Vec<f64> = []
+
+    let exact_res = csr_pagerank_impl(
+        g, 3u64, 1u64, 2u64, false, true, 0.85f64, 1e-10f64, 500u32, 0u32,
+        seeds.view_of(), sw.view_of(), empty_ew.view_of(), false
+    )
+    let .Ok(exact) = exact_res else {
+        assert false
+        return
+    }
+    let local_res = csr_local_ppr_impl(
+        g, seeds.view_of(), sw.view_of(), empty_ew.view_of(),
+        LocalPprParams {
+            node_kind_mask: 3u64,
+            fwd_mask: 1u64,
+            inv_mask: 2u64,
+            is_both: false,
+            resolve_identity: true,
+            damping: 0.85f64,
+            approx_epsilon: 1e-7f64,
+            max_pushes: 50_000u32,
+            top_k: 0u32,
+            use_edge_weights: false,
+        }
+    )
+    let .Ok(local) = local_res else {
+        assert false
+        return
+    }
+    assert local.len() == exact.len()
+    for i in 0u64..exact.len() {
+        assert local[i].node == exact[i].node
+        let diff = if local[i].score > exact[i].score { local[i].score - exact[i].score } else { exact[i].score - local[i].score }
+        assert diff < 1e-4f64
+    }
 }
 
 test "semantic inverseOf and sameAs identity resolution in traversals and degree" {

@@ -111,11 +111,10 @@ priv fn next_pow2_table_size(count: u64) -> u64 {
     cap
 }
 
-// Rebuilds all three FNV-1a open-addressing hash tables in O(V + E):
+// Rebuilds node lookup tables in O(V):
 // 1. node_key_table: (kind, id_utf8) -> vertex index
 // 2. node_id_table + node_id_next: id_utf8 -> linked list of vertex indices across kinds
-// 3. edge_key_table: (kind, id_utf8) -> live edge slot
-pub fn rebuild_dict_tables(mut g: SemanticCsr) {
+pub fn rebuild_node_dict_tables(mut g: SemanticCsr) {
     let n = g.node_count.to_u64()
     let node_cap = next_pow2_table_size(n)
     let node_mask = node_cap - 1u64
@@ -172,7 +171,16 @@ pub fn rebuild_dict_tables(mut g: SemanticCsr) {
         }
     }
 
-    // 3. Build edge_key_table over live (non-tombstoned) edge slots
+    g.node_key_table = nk_table
+    g.node_id_table = id_table
+    g.node_id_next = id_next
+}
+
+// Rebuilds edge_key_table over live (non-tombstoned) edge slots in O(E).
+// Built lazily on first delta mutation or edge-key lookup so cold snapshot loads
+// skip hashing every edge!
+pub fn rebuild_edge_dict_table(mut g: SemanticCsr) {
+    let arena = g.str_arena.view_of()
     let live_edges: u64 = 0u64
     let slots = g.total_edge_slots.to_u64()
     for e in 0u64..slots {
@@ -208,11 +216,18 @@ pub fn rebuild_dict_tables(mut g: SemanticCsr) {
             eslot = (eslot + 1u64) & edge_mask
         }
     }
-
-    g.node_key_table = nk_table
-    g.node_id_table = id_table
-    g.node_id_next = id_next
     g.edge_key_table = ek_table
+}
+
+pub fn ensure_edge_dict_table(mut g: SemanticCsr) {
+    if g.edge_key_table.len() == 0u64 && g.total_edge_slots > 0u32 {
+        rebuild_edge_dict_table(mut g)
+    }
+}
+
+pub fn rebuild_dict_tables(mut g: SemanticCsr) {
+    rebuild_node_dict_tables(mut g)
+    rebuild_edge_dict_table(mut g)
 }
 
 // O(1) lookup by (kind, id_utf8). Returns vertex index (alive or dead when include_dead is true).

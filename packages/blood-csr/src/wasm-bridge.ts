@@ -202,6 +202,28 @@ type BloodCsrExports = Readonly<{
     outCap: number,
     outLengthPtr: number,
   ) => number;
+  csr_local_ppr: (
+    handle: bigint,
+    nodeKindMask: bigint,
+    fwdMask: bigint,
+    invMask: bigint,
+    isBoth: number,
+    resolveIdentity: number,
+    damping: number,
+    approxEpsilon: number,
+    maxPushes: number,
+    topK: number,
+    seedNodesPtr: number,
+    seedNodesLength: number,
+    seedWeightsPtr: number,
+    seedWeightsLength: number,
+    edgeWeightsPtr: number,
+    edgeWeightsLength: number,
+    useEdgeWeights: number,
+    outPtr: number,
+    outCap: number,
+    outLengthPtr: number,
+  ) => number;
   csr_weakly_connected_components: (
     handle: bigint,
     nodeKindMask: bigint,
@@ -1156,6 +1178,74 @@ export class BloodCsrWasmEngine {
     }
   }
 
+  localPageRank(
+    handle: bigint,
+    params: Readonly<{
+      nodeKindMask: bigint;
+      fwdMask: bigint;
+      invMask: bigint;
+      isBoth: boolean;
+      resolveIdentity: boolean;
+      damping: number;
+      approxEpsilon: number;
+      maxPushes: number;
+      topK: number;
+      seedNodes: Uint32Array;
+      seedWeights: Float64Array;
+      edgeWeights: Float64Array;
+      useEdgeWeights: boolean;
+    }>,
+  ): readonly RawPageRankEntry[] {
+    const seeds = this.#copyU32In(params.seedNodes);
+    const seedWeights = this.#copyF64In(params.seedWeights);
+    const edgeWeights = this.#copyF64In(params.edgeWeights);
+    try {
+      const out = this.#callIntoScratch(
+        "csr_local_ppr",
+        (ptr, cap, lengthPtr) =>
+          this.#exports.csr_local_ppr(
+            handle,
+            params.nodeKindMask,
+            params.fwdMask,
+            params.invMask,
+            params.isBoth ? 1 : 0,
+            params.resolveIdentity ? 1 : 0,
+            params.damping,
+            params.approxEpsilon,
+            params.maxPushes,
+            params.topK,
+            seeds.ptr,
+            seeds.len,
+            seedWeights.ptr,
+            seedWeights.len,
+            edgeWeights.ptr,
+            edgeWeights.len,
+            params.useEdgeWeights ? 1 : 0,
+            ptr,
+            cap,
+            lengthPtr,
+          ),
+      );
+      const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+      const count = view.getUint32(0, true);
+      const results: RawPageRankEntry[] = [];
+      for (let index = 0; index < count; index++) {
+        const base = 4 + index * 12;
+        results.push({
+          node: view.getUint32(base, true),
+          score: view.getFloat64(base + 4, true),
+        });
+      }
+      return results;
+    } finally {
+      if (!this.#latched) {
+        this.#free(seeds.ptr, seeds.bytes);
+        this.#free(seedWeights.ptr, seedWeights.bytes);
+        this.#free(edgeWeights.ptr, edgeWeights.bytes);
+      }
+    }
+  }
+
   weaklyConnectedComponents(
     handle: bigint,
     nodeKindMask: bigint,
@@ -1443,6 +1533,7 @@ export class BloodCsrWasmEngine {
       resolveIdentity: boolean;
       damping: number;
       tolerance: number;
+      approxEpsilon: number;
       maxIters: number;
       topK: number;
       maxBridgeHops: number;
@@ -1451,7 +1542,7 @@ export class BloodCsrWasmEngine {
       explicitSeedWeights: Float64Array;
     }>,
   ): RawHybridGraphRagResult {
-    const config = new Uint8Array(124);
+    const config = new Uint8Array(132);
     const cv = new DataView(config.buffer);
     cv.setUint32(0, params.vectorColIdx >>> 0, true);
     cv.setUint32(4, params.metric >>> 0, true);
@@ -1474,6 +1565,7 @@ export class BloodCsrWasmEngine {
     cv.setUint32(112, params.maxIters >>> 0, true);
     cv.setUint32(116, params.topK >>> 0, true);
     cv.setUint32(120, params.maxBridgeHops >>> 0, true);
+    cv.setFloat64(124, params.approxEpsilon, true);
 
     const cfgBuf = this.#copyU8In(config);
     const queryBuf = this.#copyF32In(params.query);

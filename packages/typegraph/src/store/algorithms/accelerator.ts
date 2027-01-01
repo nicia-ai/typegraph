@@ -22,7 +22,6 @@ import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import type { KindRegistry } from "../../registry/kind-registry";
 import { isMissingTableError } from "../../utils/sql-errors";
 import {
-  type EdgeRow as StoreEdgeRow,
   type NodeRow as StoreNodeRow,
   rowToEdge,
   rowToNode,
@@ -645,9 +644,26 @@ export async function readAcceleratorEdgeWeightsByProperty(
   });
 }
 
+type HydrationUnionRow = Readonly<{
+  entity_type: "node" | "edge";
+  id: string;
+  kind: string;
+  from_kind: string | null;
+  from_id: string | null;
+  to_kind: string | null;
+  to_id: string | null;
+  props: StoreNodeRow["props"];
+  version: number | null;
+  valid_from: string | null;
+  valid_to: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}>;
+
 /**
  * Hydrates full TypeGraph `Node` and `Edge` records for a retrieved subgraph
- * using at most one batched SQL statement per table.
+ * in **one single `UNION ALL` SQL statement** (1 RTT on D1 / remote Postgres).
  */
 export async function readAcceleratorEntitiesForHydration(
   ctx: AlgorithmContext,
@@ -656,6 +672,9 @@ export async function readAcceleratorEntitiesForHydration(
 ): Promise<AcceleratorHydratedEntities> {
   const uniqueNodeIds = [...new Set(nodeKeys.map((key) => key.id))];
   const uniqueEdgeIds = [...new Set(edgeKeys.map((key) => key.id))];
+  if (uniqueNodeIds.length === 0 && uniqueEdgeIds.length === 0) {
+    return { nodes: [], edges: [] };
+  }
   const requestedNodes = new Set(
     nodeKeys.map((key) => JSON.stringify([key.kind, key.id])),
   );
@@ -663,7 +682,7 @@ export async function readAcceleratorEntitiesForHydration(
     edgeKeys.map((key) => JSON.stringify([key.kind, key.id])),
   );
 
-  const queries = withPinnedReadInstant(() => {
+  const query = withPinnedReadInstant(() => {
     const now = currentReadInstant();
     const nodeFilter = compileTemporalFilter({
       mode: "current",
@@ -675,64 +694,109 @@ export async function readAcceleratorEntitiesForHydration(
       tableAlias: "e",
       currentTimestamp: now,
     });
-    return {
-      nodesQuery:
-        uniqueNodeIds.length === 0 ?
-          undefined
-        : sql`
-          SELECT n.id, n.kind, n.props, n.version, n.valid_from, n.valid_to, n.created_at, n.updated_at, n.deleted_at
-          FROM ${ctx.schema.nodesTable} n
-          WHERE n.graph_id = ${ctx.graphId}
-            AND ${ctx.dialect.inListParameter(sql`n.id`, sql`${ctx.dialect.packListValue(uniqueNodeIds)}`, { negated: false, elementType: undefined })}
-            AND ${nodeFilter}
-        `,
-      edgesQuery:
-        uniqueEdgeIds.length === 0 ?
-          undefined
-        : sql`
-          SELECT e.id, e.kind, e.from_kind, e.from_id, e.to_kind, e.to_id, e.props, e.valid_from, e.valid_to, e.created_at, e.updated_at, e.deleted_at
-          FROM ${ctx.schema.edgesTable} e
-          WHERE e.graph_id = ${ctx.graphId}
-            AND ${ctx.dialect.inListParameter(sql`e.id`, sql`${ctx.dialect.packListValue(uniqueEdgeIds)}`, { negated: false, elementType: undefined })}
-            AND ${edgeFilter}
-        `,
-    };
+    const branches = [
+      ...(uniqueNodeIds.length === 0 ?
+        []
+      : [
+          sql`
+            SELECT
+              'node' AS entity_type,
+              n.id,
+              n.kind,
+              CAST(NULL AS TEXT) AS from_kind,
+              CAST(NULL AS TEXT) AS from_id,
+              CAST(NULL AS TEXT) AS to_kind,
+              CAST(NULL AS TEXT) AS to_id,
+              n.props,
+              n.version,
+              n.valid_from,
+              n.valid_to,
+              n.created_at,
+              n.updated_at,
+              n.deleted_at
+            FROM ${ctx.schema.nodesTable} n
+            WHERE n.graph_id = ${ctx.graphId}
+              AND ${ctx.dialect.inListParameter(sql`n.id`, sql`${ctx.dialect.packListValue(uniqueNodeIds)}`, { negated: false, elementType: undefined })}
+              AND ${nodeFilter}
+          `,
+        ]),
+      ...(uniqueEdgeIds.length === 0 ?
+        []
+      : [
+          sql`
+            SELECT
+              'edge' AS entity_type,
+              e.id,
+              e.kind,
+              e.from_kind,
+              e.from_id,
+              e.to_kind,
+              e.to_id,
+              e.props,
+              CAST(NULL AS INTEGER) AS version,
+              e.valid_from,
+              e.valid_to,
+              e.created_at,
+              e.updated_at,
+              e.deleted_at
+            FROM ${ctx.schema.edgesTable} e
+            WHERE e.graph_id = ${ctx.graphId}
+              AND ${ctx.dialect.inListParameter(sql`e.id`, sql`${ctx.dialect.packListValue(uniqueEdgeIds)}`, { negated: false, elementType: undefined })}
+              AND ${edgeFilter}
+          `,
+        ]),
+    ];
+    return sql.join(branches, sql` UNION ALL `);
   });
 
-  return runOptionallyInTransaction(
-    ctx.backend,
-    async (target) => {
-      const nodes: Node[] = [];
-      if (queries.nodesQuery !== undefined) {
-        const rows = await target.execute<StoreNodeRow>(
-          asCompiledReadRowsSql(queries.nodesQuery),
-        );
-        for (const row of rows) {
-          if (requestedNodes.has(JSON.stringify([row.kind, row.id]))) {
-            nodes.push(rowToNode(row));
-          }
-        }
-      }
-      const edges: Edge[] = [];
-      if (queries.edgesQuery !== undefined) {
-        const rows = await target.execute<StoreEdgeRow>(
-          asCompiledReadRowsSql(queries.edgesQuery),
-        );
-        for (const row of rows) {
-          if (requestedEdges.has(JSON.stringify([row.kind, row.id]))) {
-            edges.push(rowToEdge(row));
-          }
-        }
-      }
-      return { nodes, edges };
-    },
-    {
-      transaction: {
-        isolationLevel: "repeatable_read",
-        accessMode: "read_only",
-      },
-    },
+  const rows = await ctx.backend.execute<HydrationUnionRow>(
+    asCompiledReadRowsSql(query),
   );
+  const nodes: Node[] = [];
+  const edges: Edge[] = [];
+  for (const row of rows) {
+    if (row.entity_type === "node") {
+      if (requestedNodes.has(JSON.stringify([row.kind, row.id]))) {
+        nodes.push(
+          rowToNode({
+            id: row.id,
+            kind: row.kind,
+            props: row.props,
+            version: row.version ?? 1,
+            valid_from: row.valid_from ?? undefined,
+            valid_to: row.valid_to ?? undefined,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            deleted_at: row.deleted_at ?? undefined,
+          }),
+        );
+      }
+    } else if (
+      row.from_kind !== null &&
+      row.from_id !== null &&
+      row.to_kind !== null &&
+      row.to_id !== null &&
+      requestedEdges.has(JSON.stringify([row.kind, row.id]))
+    ) {
+      edges.push(
+        rowToEdge({
+          id: row.id,
+          kind: row.kind,
+          from_kind: row.from_kind,
+          from_id: row.from_id,
+          to_kind: row.to_kind,
+          to_id: row.to_id,
+          props: row.props,
+          valid_from: row.valid_from ?? undefined,
+          valid_to: row.valid_to ?? undefined,
+          created_at: row.created_at,
+          updated_at: row.updated_at,
+          deleted_at: row.deleted_at ?? undefined,
+        }),
+      );
+    }
+  }
+  return { nodes, edges };
 }
 
 /** Reads the current `identityClosure` table for delta sync after identity writes. */

@@ -15,9 +15,15 @@ import { InvalidEdgeWeightError } from "@nicia-ai/typegraph/errors";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
-import type { BloodCsrStatusError } from "../src";
+import type {
+  BloodCsrStatusError,
+  R2SnapshotBucket,
+  WorkersCacheLike,
+} from "../src";
 import {
   createBloodCsrAccelerator,
+  loadSnapshotFromCacheOrR2,
+  saveSnapshotToR2AndCache,
   STATUS_INVALID_SNAPSHOT,
   withBloodCsr,
 } from "../src";
@@ -538,8 +544,8 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
         "concept_target",
       ]);
 
-      // 4. hybridGraphRag({ hydrate: true }) on cold-loaded snapshot issues at most 2 SQL statements
-      //    (1 batched nodes query + 1 batched edges query; inside 1 read-only tx)
+      // 4. hybridGraphRag({ hydrate: true }) on cold-loaded snapshot issues EXACTLY 1 SQL statement
+      //    (single fused UNION ALL statement hydrating both nodes and edges in 1 RTT!)
       executeSpy.mockClear();
       const coldRagHydrated = await coldAccel.hybridGraphRag({
         query,
@@ -552,9 +558,138 @@ describe("Blood CSR v2: Zero-V8-Mirror, Columnar Weights, SQ8 SIMD128 Vectors & 
         maxBridgeHops: 3,
         hydrate: true,
       });
-      expect(executeSpy.mock.calls.length).toBeLessThanOrEqual(2);
+      expect(executeSpy).toHaveBeenCalledTimes(1);
       expect(coldRagHydrated.subgraph.hydratedNodes).toHaveLength(4);
       expect(coldRagHydrated.subgraph.hydratedEdges).toHaveLength(3);
+
+      // Exact full-graph PPR mode (approxEpsilon: 0) matches default ACL Forward Push rankings
+      const coldRagExact = await coldAccel.hybridGraphRag({
+        query,
+        vectorSeedK: 1,
+        minScore: 0.9,
+        edges: ["mentions"],
+        direction: "out",
+        expandOntology: true,
+        approxEpsilon: 0,
+        topK: 4,
+        maxBridgeHops: 3,
+        hydrate: false,
+      });
+      expect(coldRagExact.results.map((entry) => entry.id)).toEqual(rankedIds);
+
+      // Standalone O(1/ε) localPersonalizedPageRank matches exact personalizedPageRank
+      const exactPpr = await coldStore.algorithms.personalizedPageRank({
+        edges: ["mentions"],
+        direction: "out",
+        expandOntology: true,
+        seeds: [{ id: "paper_seed", kind: "ResearchPaper", weight: 1 }],
+      });
+      const localPpr = await coldAccel.localPersonalizedPageRank({
+        edges: ["mentions"],
+        direction: "out",
+        expandOntology: true,
+        approxEpsilon: 1e-6,
+        seeds: [{ id: "paper_seed", kind: "ResearchPaper", weight: 1 }],
+      });
+      expect(localPpr.map((row) => row.id)).toEqual(
+        exactPpr.filter((row) => row.score > 1e-6).map((row) => row.id),
+      );
+      for (const localRow of localPpr) {
+        const match = exactPpr.find((row) => row.id === localRow.id);
+        expect(Math.abs(localRow.score - (match?.score ?? 0))).toBeLessThan(
+          1e-3,
+        );
+      }
+
+      // Cloudflare R2 + Workers Cache API snapshot adapter (miss -> R2 -> PoP cache hit)
+      const r2Storage = new Map<string, Uint8Array>();
+      const popCache = new Map<string, Response>();
+      let r2Gets = 0;
+      const mockBucket: R2SnapshotBucket = {
+        get(key) {
+          r2Gets += 1;
+          const stored = r2Storage.get(key);
+          if (stored === undefined) return Promise.resolve(undefined);
+          return Promise.resolve({
+            arrayBuffer() {
+              const copy = new Uint8Array(stored.byteLength);
+              copy.set(stored);
+              return Promise.resolve(copy.buffer);
+            },
+          });
+        },
+        put(key, value) {
+          const bytes =
+            value instanceof ArrayBuffer ?
+              new Uint8Array(value)
+            : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+          r2Storage.set(key, new Uint8Array(bytes));
+          return Promise.resolve();
+        },
+      };
+      const mockCache: WorkersCacheLike = {
+        match(request) {
+          const key = typeof request === "string" ? request : request.url;
+          return Promise.resolve(popCache.get(key)?.clone());
+        },
+        put(request, response) {
+          const key = typeof request === "string" ? request : request.url;
+          popCache.set(key, response.clone());
+          return Promise.resolve();
+        },
+      };
+
+      const saved = await saveSnapshotToR2AndCache(accelerator, {
+        bucket: mockBucket,
+        key: "graphs/rag-v2.tgcsr",
+      });
+      expect(saved.byteLength).toBe(snapshot.byteLength);
+
+      const r2Accel = createBloodCsrAccelerator(baseStore, {
+        syncMode: "manual",
+      });
+      const fromR2 = await loadSnapshotFromCacheOrR2(r2Accel, {
+        bucket: mockBucket,
+        cache: mockCache,
+        key: "graphs/rag-v2.tgcsr",
+      });
+      expect(fromR2).toEqual({
+        loaded: true,
+        source: "r2",
+        byteLength: snapshot.byteLength,
+      });
+      expect(r2Gets).toBe(1);
+
+      // Second load hits the PoP Cache API without touching R2!
+      const cacheAccel = createBloodCsrAccelerator(baseStore, {
+        syncMode: "manual",
+      });
+      const fromCache = await loadSnapshotFromCacheOrR2(cacheAccel, {
+        bucket: mockBucket,
+        cache: mockCache,
+        key: "graphs/rag-v2.tgcsr",
+      });
+      expect(fromCache).toEqual({
+        loaded: true,
+        source: "cache",
+        byteLength: snapshot.byteLength,
+      });
+      expect(r2Gets).toBe(1);
+
+      executeSpy.mockClear();
+      const cachedRag = await cacheAccel.hybridGraphRag({
+        query,
+        vectorSeedK: 1,
+        minScore: 0.9,
+        edges: ["mentions"],
+        direction: "out",
+        expandOntology: true,
+        topK: 4,
+        maxBridgeHops: 3,
+        hydrate: false,
+      });
+      expect(executeSpy).toHaveBeenCalledTimes(0);
+      expect(cachedRag.results.map((entry) => entry.id)).toEqual(rankedIds);
 
       // 5. Malformed .tgcsr v2 snapshot is refused cleanly without trapping WASM
       await expect(

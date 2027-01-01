@@ -9,10 +9,21 @@ export {
   type HybridGraphRagResult,
   type HybridGraphRagSubgraphEdgeRef,
   type HybridGraphRagWitnessPath,
+  type LocalPersonalizedPageRankOptions,
   type VectorSearchOptions,
   type VectorSearchResult,
   withBloodCsr,
 } from "./accelerator";
+export {
+  loadSnapshotFromCacheOrR2,
+  type LoadSnapshotFromCacheOrR2Options,
+  type LoadSnapshotFromCacheOrR2Result,
+  type R2SnapshotBucket,
+  type R2SnapshotObjectBody,
+  saveSnapshotToR2AndCache,
+  type SaveSnapshotToR2Options,
+  type WorkersCacheLike,
+} from "./cloudflare-snapshot";
 export { type VectorMetricName } from "./schema-discovery";
 export {
   type BloodCsrSyncMode,

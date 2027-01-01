@@ -83,6 +83,8 @@ const DEFAULT_RAG_VECTOR_SEED_K = 20;
 const DEFAULT_RAG_TOP_K = 10;
 const DEFAULT_RAG_RRF_K = 60;
 const DEFAULT_RAG_MAX_BRIDGE_HOPS = 2;
+const DEFAULT_LOCAL_PPR_EPSILON = 5e-4;
+const DEFAULT_LOCAL_PPR_MAX_PUSHES = 200_000;
 
 const UNHANDLED: AcceleratorOutcome<never> = { handled: false };
 
@@ -179,8 +181,14 @@ export type HybridGraphRagOptions<G extends GraphDef = GraphDef> = Readonly<{
   resolveIdentity?: boolean | undefined;
   /** PPR damping factor in `[0, 1)` (default: `0.85`). */
   dampingFactor?: number | undefined;
-  /** PPR convergence tolerance (default: `1e-8`). */
+  /** PPR convergence tolerance for exact mode (default: `1e-8`). */
   tolerance?: number | undefined;
+  /**
+   * Andersen–Chung–Lang Forward Push residual threshold (`> 0`, default: `1e-4`)
+   * for $O(1/\epsilon)$ local PPR independent of total graph size $N$.
+   * Pass `0` to run exact full-graph power iteration instead.
+   */
+  approxEpsilon?: number | undefined;
   /** Maximum PPR iterations (default: `1000`). */
   maxIterations?: number | undefined;
   /** Number of top-ranked reasoning nodes returned (default: `10`). */
@@ -231,6 +239,24 @@ export type HybridGraphRagResult = Readonly<{
   paths: readonly HybridGraphRagWitnessPath[];
 }>;
 
+export type LocalPersonalizedPageRankOptions<G extends GraphDef = GraphDef> =
+  Readonly<{
+    edges: readonly (keyof G["edges"] & string)[];
+    seeds: readonly PersonalizedPageRankSeed<G>[];
+    direction?: TraversalDirection | undefined;
+    nodeKinds?: readonly (keyof G["nodes"] & string)[] | undefined;
+    expandOntology?: boolean | undefined;
+    resolveIdentity?: boolean | undefined;
+    dampingFactor?: number | undefined;
+    /** Residual push threshold `ε > 0` (default: `1e-4`). Smaller = higher precision. */
+    approxEpsilon?: number | undefined;
+    /** Safety ceiling on forward-push steps (default: `200_000`). */
+    maxPushes?: number | undefined;
+    topK?: number | undefined;
+    weightProperty?: string | undefined;
+    defaultWeight?: number | undefined;
+  }>;
+
 export type BloodCsrAccelerator<G extends GraphDef = GraphDef> =
   GraphAlgorithmAccelerator<G> &
     Readonly<{
@@ -248,6 +274,10 @@ export type BloodCsrAccelerator<G extends GraphDef = GraphDef> =
       vectorSearch: (
         options: VectorSearchOptions<G>,
       ) => Promise<readonly VectorSearchResult[]>;
+      /** O(1/ε) Andersen–Chung–Lang Forward Push Local PPR (independent of total graph size N). */
+      localPersonalizedPageRank: (
+        options: LocalPersonalizedPageRankOptions<G>,
+      ) => Promise<readonly PageRankScore[]>;
       /** Fused single-call Hybrid GraphRAG (SQ8 seed fusion + semantic PPR + subgraph & witness paths). */
       hybridGraphRag: (
         options: HybridGraphRagOptions<G>,
@@ -1616,6 +1646,115 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
       return outcome.handled ? outcome.value : [];
     },
 
+    async localPersonalizedPageRank(options_) {
+      assertWithinBitmaskCapacity(sync, "localPersonalizedPageRank");
+      const ctx = createAcceleratorContext(store);
+      assertValidEdgeKinds(ctx, options_.edges);
+      assertValidNodeKinds(ctx, options_.nodeKinds);
+      const normalizedSeeds = normalizePprSeeds(options_.seeds);
+      const damping = options_.dampingFactor ?? DEFAULT_DAMPING_FACTOR;
+      if (!Number.isFinite(damping) || damping < 0 || damping >= 1) {
+        throw new ConfigurationError(
+          `localPersonalizedPageRank dampingFactor must be finite and in [0, 1), got ${String(damping)}.`,
+          { dampingFactor: damping },
+        );
+      }
+      const approxEpsilon = options_.approxEpsilon ?? DEFAULT_LOCAL_PPR_EPSILON;
+      if (!Number.isFinite(approxEpsilon) || approxEpsilon <= 0) {
+        throw new ConfigurationError(
+          `localPersonalizedPageRank approxEpsilon must be finite and > 0, got ${String(approxEpsilon)}.`,
+          { approxEpsilon },
+        );
+      }
+      const maxPushes = options_.maxPushes ?? DEFAULT_LOCAL_PPR_MAX_PUSHES;
+      assertPositiveSafeInt(
+        maxPushes,
+        "localPersonalizedPageRank",
+        "maxPushes",
+      );
+      assertPositiveSafeInt(options_.topK, "localPersonalizedPageRank", "topK");
+      if (options_.weightProperty !== undefined) {
+        assertWeightPropertyName(
+          "localPersonalizedPageRank",
+          options_.weightProperty,
+          options_.defaultWeight,
+        );
+      } else if (options_.defaultWeight !== undefined) {
+        throw new ConfigurationError(
+          "localPersonalizedPageRank defaultWeight requires weightProperty.",
+          { defaultWeight: options_.defaultWeight },
+        );
+      }
+
+      const direction = options_.direction ?? "out";
+      const resolvedNodeKinds = resolveSemanticNodeKinds(
+        ctx,
+        options_.nodeKinds,
+        options_.expandOntology,
+      );
+      const nodeMask = sync.nodeKindMask(resolvedNodeKinds);
+      const { fwdMask, invMask, allEdgeKinds } = resolveMasks(
+        ctx,
+        sync,
+        options_.edges,
+        direction,
+        options_.expandOntology,
+        mutationHook,
+      );
+      const allEdgeMask = sync.edgeKindMask(allEdgeKinds);
+
+      const outcome = await runWithCircuitBreaker(ctx, false, async () => {
+        const { engine, handle } = requireEngineAndHandle();
+        const useEdgeWeights = options_.weightProperty !== undefined;
+        const edgeWeights =
+          useEdgeWeights ?
+            await resolveAuditedEdgeWeights(
+              ctx,
+              sync,
+              allEdgeKinds,
+              allEdgeMask,
+              options_.weightProperty,
+              options_.defaultWeight,
+            )
+          : new Float64Array(0);
+        const seedNodeIndices = new Uint32Array(normalizedSeeds.length);
+        const seedWeights = new Float64Array(normalizedSeeds.length);
+        for (const [index, seed] of normalizedSeeds.entries()) {
+          const nodeIndex = sync.lookupNodeIndex(seed.kind, seed.id);
+          if (nodeIndex === undefined) {
+            throw new ConfigurationError(
+              "localPersonalizedPageRank seeds must identify visible nodes inside the selected induced subgraph.",
+              { missingSeeds: [{ id: seed.id, kind: seed.kind }] },
+            );
+          }
+          seedNodeIndices[index] = nodeIndex;
+          seedWeights[index] = seed.weight;
+        }
+        const raw = engine.localPageRank(handle, {
+          nodeKindMask: nodeMask,
+          fwdMask,
+          invMask,
+          isBoth: direction === "both",
+          resolveIdentity: options_.resolveIdentity === true,
+          damping,
+          approxEpsilon,
+          maxPushes,
+          topK: options_.topK ?? 0,
+          seedNodes: seedNodeIndices,
+          seedWeights,
+          edgeWeights,
+          useEdgeWeights,
+        });
+        const decoded = sync.decodeNodes(raw.map((entry) => entry.node));
+        return raw.map((entry, index): PageRankScore => ({
+          id: decoded[index]?.id ?? "",
+          kind: decoded[index]?.kind ?? "",
+          score: entry.score,
+        }));
+      });
+      return outcome.handled ? outcome.value : [];
+    },
+
     async hybridGraphRag(options_) {
       assertWithinBitmaskCapacity(sync, "hybridGraphRag");
       const ctx = createAcceleratorContext(store);
@@ -1659,6 +1798,13 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
         throw new ConfigurationError(
           `hybridGraphRag tolerance must be finite and greater than 0, got ${String(tolerance)}.`,
           { tolerance },
+        );
+      }
+      const approxEpsilon = options_.approxEpsilon ?? DEFAULT_LOCAL_PPR_EPSILON;
+      if (!Number.isFinite(approxEpsilon) || approxEpsilon < 0) {
+        throw new ConfigurationError(
+          `hybridGraphRag approxEpsilon must be finite and >= 0, got ${String(approxEpsilon)}.`,
+          { approxEpsilon },
         );
       }
       const rrfK = options_.rrfK ?? DEFAULT_RAG_RRF_K;
@@ -1767,6 +1913,7 @@ export function createBloodCsrAccelerator<G extends GraphDef>(
             resolveIdentity: options_.resolveIdentity === true,
             damping,
             tolerance,
+            approxEpsilon,
             maxIters,
             topK,
             maxBridgeHops,
