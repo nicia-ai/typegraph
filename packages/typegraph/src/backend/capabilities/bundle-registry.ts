@@ -992,12 +992,13 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Physical names read by the compiler and schema-checked reads. The optional schema-version binding is required only by checked reads; its absence refuses that operation. Edge acyclicity adds three readers; the schema-commit tightening probe reads the proposed acyclic and composition relations through one of them.",
-    // 31, including the namespace fork's and managed PostgreSQL copy's backend table-name probes, the graph storage inventory's one resolution of the graph-relation names, and three acyclicity readers. Previously 25, not the grep tier's 23: store/store.ts holds two `backend.tableNames`
+    // 32, including the one that tells a too-long-value refusal on the shared
+    // node or edge table from any other, the namespace fork's and managed PostgreSQL copy's backend table-name probes, the graph storage inventory's one resolution of the graph-relation names, and three acyclicity readers. Previously 25, not the grep tier's 23: store/store.ts holds two `backend.tableNames`
     // accesses on one physical line, which a line-keyed grep counts once but
     // the type-aware scanner counts as two access nodes (§Baselines). The
     // forked working-copy strategy and managed PostgreSQL copy read the
     // connected backend's names to fence physical target bindings.
-    accesses: 31,
+    accesses: 32,
   },
   // The session expression is shared by inventory counts and recorded owner
   // reads; both use the session snapshot predicate in backend/graph-storage.ts.

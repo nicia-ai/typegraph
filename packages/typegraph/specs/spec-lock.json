@@ -9,7 +9,7 @@
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/transaction-gate.ts": "78384ef2ea22805c3244f27c0f17645ae7d92b2df44359762727e09f976c7328",
         "src/store/operation-scope.ts": "14e5c9099777736129b9fe459de9f31b15c2a51831364eff58766b23a881e86c",
-        "src/store/store.ts": "206ca160e957014b750962a38db0e5d69148969817d5ed3557a1611db6bc0a42"
+        "src/store/store.ts": "b9729a5a117692dc201dcdcd47e790eb5ab3d465e54b7953522b2067dd2025bc"
       }
     },
     "ConnectionOwnership": {

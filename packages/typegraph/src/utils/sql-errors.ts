@@ -619,6 +619,50 @@ export function isNotNullColumnViolation(
 }
 
 /**
+ * The PostgreSQL functions that refuse an index row over the 8191 bytes any
+ * index row may have. Their error carries no relation and no index, so the
+ * `routine` protocol field is what separates it from the other 54000 failures
+ * (an oversized tsvector or jsonb value, for example).
+ */
+const POSTGRES_INDEX_ROW_ROUTINES: ReadonlySet<unknown> = new Set([
+  "index_form_tuple",
+  "index_form_tuple_context",
+]);
+
+/** The index a too-long value was refused by, as far as PostgreSQL names it. */
+export type IndexRowTooLargeReport = Readonly<{
+  index: string | undefined;
+  table: string | undefined;
+}>;
+
+/**
+ * Classifies PostgreSQL's refusal of a value that is too long for an index
+ * (SQLSTATE 54000), or returns `undefined` for any other failure.
+ *
+ * PostgreSQL has two such errors. A row over a third of a page is refused by
+ * the B-tree, which reports the index and its table in the constraint and
+ * relation fields. A row over 8191 bytes is refused before the B-tree sees it
+ * and names nothing. Neither is read from the message, which is translated.
+ */
+export function classifyIndexRowTooLarge(
+  error: unknown,
+): IndexRowTooLargeReport | undefined {
+  for (const link of errorChain(error)) {
+    if (!canReadProperty(link)) continue;
+    if (Reflect.get(link, "code") !== POSTGRES_PROGRAM_LIMIT_EXCEEDED_CODE)
+      continue;
+    const index = firstStringField(link, POSTGRES_CONSTRAINT_FIELDS);
+    if (
+      index !== undefined ||
+      POSTGRES_INDEX_ROW_ROUTINES.has(Reflect.get(link, "routine"))
+    ) {
+      return { index, table: firstStringField(link, POSTGRES_RELATION_FIELDS) };
+    }
+  }
+  return undefined;
+}
+
+/**
  * Whether the engine reported a duplicate of one unique index.
  *
  * PostgreSQL identifies the index directly. SQLite exposes only its extended

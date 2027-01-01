@@ -1269,6 +1269,48 @@ Every reason comes from the snapshot the verdict used, so a failure never
 contradicts the check that raised it. A premise-less justification fires, so it
 never appears as a failure.
 
+### `IndexRowTooLargeError`
+
+Thrown when PostgreSQL refuses a write because a value is too long for a B-tree index (SQLSTATE `54000`).
+The index can belong to a kind other than the one you write, because all kinds share one table.
+`store.materializeIndexes()` also reports it, as the `error` of a `failed` entry, when an existing row
+holds such a value.
+
+```typescript
+try {
+  await store.nodes.Article.create({ body: longText });
+} catch (error) {
+  if (error instanceof IndexRowTooLargeError) {
+    console.log(error.details);
+    // {
+    //   operation: "write",
+    //   reportedIndex: "idx_tg_node_tag_body_…",
+    //   indexes: [{
+    //     physicalName: "idx_tg_node_tag_body_…",
+    //     indexName: "idx_tg_node_tag_body_…",
+    //     entity: "node",
+    //     kind: "Tag",
+    //     fields: ["/body"],
+    //   }],
+    //   writtenKinds: ["Article"],
+    // }
+    console.log(error.suggestion); // what to change
+  }
+}
+```
+
+Import it from `@nicia-ai/typegraph/errors`.
+
+- `reportedIndex` is absent when PostgreSQL did not name the index, which happens for values over about
+  8 kB. `indexes` then lists every declared index that may have refused the value. An index TypeGraph
+  creates itself, such as the one behind a unique constraint, is possible too.
+- `indexes` is empty when PostgreSQL named an index that this graph does not declare. Another graph in the
+  same tables may declare it.
+- A value that is too long for one of TypeGraph's own indexes, such as a very long node id, is still
+  reported with the error of the database driver.
+
+See [Long text in B-tree indexes](/performance/indexes#long-text-in-b-tree-indexes-on-postgresql).
+
 ## Not Found Errors
 
 ### `NodeNotFoundError`
@@ -3034,6 +3076,7 @@ try {
 | `COMPOSITION_WINDOW_REQUIRES_FRESH_SNAPSHOT` | `ConfigurationError` (`details.code`) | user | A composition window decision ran on a snapshot-isolation session whose fence cannot show the snapshot to be fresh; use `read_committed` |
 | `UNIQUENESS_VIOLATION` | `UniquenessError` | constraint | Uniqueness constraint violated |
 | `EDGE_MATCH_IDENTITY_CONFLICT` | `EdgeMatchIdentityConflictError` | constraint | A direct edge write collided with its declared endpoint/property identity |
+| `INDEX_ROW_TOO_LARGE` | `IndexRowTooLargeError` | user | On PostgreSQL, a value is too long for a B-tree index, possibly one that another kind declares |
 | `NODE_NOT_FOUND` | `NodeNotFoundError` | user | Referenced node doesn't exist |
 | `EDGE_NOT_FOUND` | `EdgeNotFoundError` | user | Referenced edge doesn't exist |
 | `KIND_NOT_FOUND` | `KindNotFoundError` | user | Unknown node/edge type |

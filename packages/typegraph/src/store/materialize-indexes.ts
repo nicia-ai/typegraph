@@ -57,6 +57,7 @@ import {
   prepareRelationalIndexNames,
   relationalIndexPhysicalName,
 } from "../indexes/physical-name";
+import { explainIndexBuildRowTooLarge } from "../indexes/row-too-large";
 import {
   generateSystemIndexDDL,
   resolveSystemIndexNames,
@@ -553,7 +554,16 @@ async function materializeRelationalIndex(
         // the backend's serialization.
         await ensureTrigramExtension(backend);
       }
-      await requireDefined(backend.executeDdl)(ddl);
+      try {
+        await requireDefined(backend.executeDdl)(ddl);
+      } catch (error) {
+        throw explainIndexBuildRowTooLarge(
+          error,
+          backend,
+          declaration,
+          physicalName,
+        );
+      }
     },
     existingByStatusKey,
     physicalRebuildPreload: unusableIndexes,

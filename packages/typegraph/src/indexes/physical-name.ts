@@ -102,14 +102,25 @@ export async function prepareRelationalIndexNames(
   }
 }
 
+/**
+ * {@link relationalIndexPhysicalName}, or `undefined` for a declaration the
+ * backend's allocation has no name for, so no index of it exists there.
+ */
+export function findRelationalIndexPhysicalName(
+  backend: GraphBackend,
+  declaration: RelationalIndexDeclaration,
+): string | undefined {
+  const bound = indexNameBinding(backend);
+  if (bound === undefined) return declaration.name;
+  return bound.names.get(relationalIndexIdentity(declaration));
+}
+
 /** Resolve one declaration through the backend that owns its physical tables. */
 export function relationalIndexPhysicalName(
   backend: GraphBackend,
   declaration: RelationalIndexDeclaration,
 ): string {
-  const bound = indexNameBinding(backend);
-  if (bound === undefined) return declaration.name;
-  const physicalName = bound.names.get(relationalIndexIdentity(declaration));
+  const physicalName = findRelationalIndexPhysicalName(backend, declaration);
   if (physicalName !== undefined) return physicalName;
   throw new ConfigurationError(
     `Managed PostgreSQL working copy cannot materialize undeclared index "${declaration.name}".`,
