@@ -107,6 +107,11 @@ const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
     reason:
       "the postgres-js driver savepoint scope of a transaction session, entered only from runSessionSavepoint on that session's own handle; its opener and the driver's closing rollback are admitted on the session's execution",
   },
+  "drizzle/doltlite-connection.ts#SQL SAVEPOINT": {
+    count: 1,
+    reason:
+      "the driver's own transaction(), which better-sqlite3 ships and DoltLite lacks: called inside an open transaction it nests, as better-sqlite3's does; the backend itself opens its units through the unit owner",
+  },
   "session-savepoint.ts#SQL SAVEPOINT": { count: 1, reason: SESSION_SAVEPOINT },
   "session-savepoint.ts#SQL RELEASE SAVEPOINT": {
     count: 2,

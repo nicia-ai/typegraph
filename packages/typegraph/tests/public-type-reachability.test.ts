@@ -4,7 +4,8 @@
  * keeps equal to the build).
  *
  * Semver covers every entrypoint except the backend-authoring ones, `/backend`
- * and `/adapters/drizzle/engine` (README "Stability"). Two contracts follow:
+ * and `/adapters/drizzle/engine`, and the experimental DoltLite ones (README
+ * "Stability"). Two contracts follow:
  *
  * 1. `etc/root-export-moves.json`, the shipped record of where each name that
  *    left the root in 0.75.0 now lives, sends a consumer to an entrypoint that
@@ -32,6 +33,7 @@ import { DECLARATION_LOADS } from "../scripts/declaration-loads";
 import {
   AUTHORING_ENTRYPOINTS,
   COVERED_ENTRYPOINTS,
+  EXPERIMENTAL_ENTRYPOINTS,
 } from "../scripts/entrypoint-stability";
 
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, "..");
@@ -928,8 +930,10 @@ function collapseWhitespace(text: string): string {
 }
 
 describe("public type reachability", () => {
-  it("classifies every package entrypoint as covered or authoring", () => {
-    expect(sorted(packageExportKeys())).toEqual(sorted(ENTRYPOINTS));
+  it("classifies every package entrypoint as covered, authoring or experimental", () => {
+    expect(sorted(packageExportKeys())).toEqual(
+      sorted([...ENTRYPOINTS, ...EXPERIMENTAL_ENTRYPOINTS]),
+    );
   });
 
   it("routes every moved name to an entrypoint that exports it, covered first", () => {

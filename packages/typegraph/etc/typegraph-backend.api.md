@@ -4586,8 +4586,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly assertBaseSchemaCurrent: {
         readonly kind: "reasoned";
-        readonly reason: "SELECT-only sibling of base adoption, consulted by verified and graph-template entry points plus recorded pruning and the managed libSQL installation postcondition so incompatible storage fails before use. Custom backends may omit it only when they own base-schema compatibility themselves; lookup preserves the legacy no-gate contract, while pruning explicitly refuses a missing lifecycle assertion.";
-        readonly accesses: 5;
+        readonly reason: "SELECT-only sibling of base adoption, consulted by verified and graph-template entry points plus recorded pruning, the managed libSQL installation postcondition and a read-only DoltLite open so incompatible storage fails before use. Custom backends may omit it only when they own base-schema compatibility themselves; lookup preserves the legacy no-gate contract, while pruning explicitly refuses a missing lifecycle assertion.";
+        readonly accesses: 6;
     };
     readonly ensureEdgeMatchIdentityStorage: {
         readonly kind: "reasoned";
@@ -4611,8 +4611,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly bootstrapTables: {
         readonly kind: "reasoned";
-        readonly reason: "One-shot provisioning hook consulted by createStore and the managed libSQL legacy fallback before any capability question exists; it has no operation that could refuse or degrade.";
-        readonly accesses: 4;
+        readonly reason: "One-shot provisioning hook consulted by createStore, the managed libSQL legacy fallback, and the managed DoltLite factory before any capability question exists; it has no operation that could refuse or degrade.";
+        readonly accesses: 5;
     };
     readonly tableNames: {
         readonly kind: "reasoned";

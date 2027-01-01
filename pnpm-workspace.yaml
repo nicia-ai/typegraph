@@ -8,6 +8,8 @@ onlyBuiltDependencies:
   - workerd
 
 ignoredBuiltDependencies:
+  # Its install script only builds from source where no prebuilt binary ships.
+  - "@dolthub/doltlite"
   - better-sqlite3
 
 # Starlight 0.43 and starlight-blog 0.30 depend on satteri ^0.10 while

@@ -1152,6 +1152,17 @@ const EMPTY_FORGOTTEN_EXPORT_DEBT: ForgottenExportDebt = {
 // `StatisticsRelation` (+1) at each of the 19 entrypoints that render the
 // backend. `./backend` exports the type directly and is unchanged.
 const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
+  // The managed DoltLite Store and native working-copy entrypoints render the
+  // same portable Store/GraphBackend graph as the existing adapters. Pin only
+  // their measured symbol sets; established entrypoint debt is unchanged.
+  "./doltlite": {
+    count: 1041,
+    sha256: "ebdd340b8a4ed7867fff9e43914dd71367808a51c7b7a54ad06377ec2acf8452",
+  },
+  "./adapters/drizzle/doltlite": {
+    count: 1036,
+    sha256: "3a95859d22a66da38c957371159e1279b32384bfe4aa37e20cd3867b88e07ae8",
+  },
   // Meta-edge removal: removing the public `InferenceType`
   // union (never re-exported from most entrypoints, only pulled in
   // transitively through `MetaEdgeProperties`/`SerializedMetaEdge`) dropped

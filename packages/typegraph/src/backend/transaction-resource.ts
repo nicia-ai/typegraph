@@ -105,6 +105,9 @@
  *   connection, like better-sqlite3; `query` and `filename` are what separate
  *   it structurally from better-sqlite3 (`pragma`, `name`), so the mark never
  *   rests on a session's constructor name, which bundlers rename.
+ * - DoltLite `DatabaseSync` (`prepare` + `exec` + its own `doltCommit`,
+ *   `doltBranch` and `doltCheckout`): same site, via `isDoltliteClient`. One
+ *   synchronous connection per object.
  * - sql.js `Database` (`prepare` + `exec` + `run` + `export` +
  *   `getRowsModified`) — same site, via `isSqlJsClient`. One in-WASM handle
  *   executed in-process; `export` and `getRowsModified` are sql.js's own API

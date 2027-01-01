@@ -32,6 +32,8 @@ const ENTRY = {
   "backend/postgres/working-copy": "src/backend/postgres/working-copy.ts",
   "backend/postgres/pglite": "src/backend/postgres/pglite.ts",
   "backend/postgres/pglite-store": "src/backend/postgres/pglite-store.ts",
+  "backend/doltlite/index": "src/backend/doltlite/index.ts",
+  "backend/doltlite/store": "src/backend/doltlite/store.ts",
   "backend/drizzle/engine/index": "src/backend/drizzle/engine/index.ts",
 } as const;
 
@@ -106,6 +108,7 @@ export const OUT_DIR = "dist";
  * dependencies and peers. The declaration rollup reads the same list.
  */
 export const EXTERNAL = [
+  "@dolthub/doltlite",
   "better-sqlite3",
   "@libsql/client",
   "bun:sqlite",

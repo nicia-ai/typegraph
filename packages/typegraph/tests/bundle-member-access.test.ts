@@ -58,7 +58,9 @@ const STATICALLY_REQUIRED_COUNT = 2;
 // once, in its connected-edge read: 132 -> 133.
 // A recorded adoption takes its two fences through the fused lock: 133 -> 134.
 // An edge update's planning read selects `lockEdges` once: 134 -> 135.
-const REASONED_FLOOR = 135;
+// The managed DoltLite factory bootstraps a writable file and asserts the base
+// schema of a read-only one: 135 -> 137.
+const REASONED_FLOOR = 137;
 // Cached projection/relation rows and scalar terminals use executeRaw through
 // the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
 // Adopted vector evolution checks the root capability before fencing and
@@ -119,7 +121,8 @@ const EXCLUDED_COUNT = 5;
 // The shared query template cache adds four reads and the fused fences of a
 // recorded adoption one: 365 -> 370. An edge update's planning read selects
 // `lockEdges` once: 370 -> 371. `updateEdgePropsBatch` adds four: 371 -> 375.
-const TOTAL_ROW_COUNT = 375;
+// The managed DoltLite factory bootstraps or asserts the base schema: 375 -> 377.
+const TOTAL_ROW_COUNT = 377;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",

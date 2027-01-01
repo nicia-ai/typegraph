@@ -45,6 +45,7 @@ import {
   type AnySqliteDatabase,
   isBetterSqlite3Client,
   isBunSqliteClient,
+  isDoltliteClient,
   isSqlJsClient,
 } from "../src/backend/drizzle/execution/sqlite-execution";
 import {
@@ -909,6 +910,22 @@ function createSqlJsClient(
   };
 }
 
+/**
+ * A DoltLite `DatabaseSync`, duck-typed to the members `isDoltliteClient`
+ * reads: the `node:sqlite` API plus the version-control methods.
+ */
+function createDoltliteClient(): Record<string, unknown> {
+  return {
+    prepare: (): object => createAllBearingStatement(),
+    exec: (): undefined => undefined,
+    doltCommit: (): string => "",
+    doltBranch: (): undefined => undefined,
+    doltCheckout: (): undefined => undefined,
+    isOpen: true,
+    inTransaction: false,
+  };
+}
+
 /** The same client shape minus one member — a near miss of a driver's shape. */
 function withoutMember(
   client: Readonly<Record<string, unknown>>,
@@ -1055,7 +1072,7 @@ describe("serialized SQLite client detection", () => {
   });
 
   it("does not mistake one identified driver for another", () => {
-    // The three prepare-capable shapes are mutually exclusive on the members
+    // The four prepare-capable shapes are mutually exclusive on the members
     // that identify them, so no client is marked by an arm meant for a
     // different driver.
     const betterSqlite3 = openBetterSqlite3Client();
@@ -1066,6 +1083,21 @@ describe("serialized SQLite client detection", () => {
     expect(isSqlJsClient(createBunSqliteClient())).toBe(false);
     expect(isBetterSqlite3Client(createSqlJsClient())).toBe(false);
     expect(isBunSqliteClient(createSqlJsClient())).toBe(false);
+    for (const client of [
+      betterSqlite3,
+      createBunSqliteClient(),
+      createSqlJsClient(),
+    ]) {
+      expect(isDoltliteClient(client)).toBe(false);
+    }
+    const doltlite = createDoltliteClient();
+    expect(isSerializedSqliteClient(doltlite)).toBe(true);
+    expect(isBetterSqlite3Client(doltlite)).toBe(false);
+    expect(isBunSqliteClient(doltlite)).toBe(false);
+    expect(isSqlJsClient(doltlite)).toBe(false);
+    expect(
+      isSerializedSqliteClient(withoutMember(doltlite, "doltCommit")),
+    ).toBe(false);
   });
 
   it("marks an embedded-replica libsql client, whose statements still route through the one local handle", () => {

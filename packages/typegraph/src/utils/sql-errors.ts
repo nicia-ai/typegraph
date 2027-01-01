@@ -25,6 +25,7 @@ import { typeGraphGlobalSymbol } from "./global-symbol";
 
 const SQLITE_MISSING_TABLE_PATTERN = "no such table";
 const SQLITE_GENERIC_ERROR_CODE = "SQLITE_ERROR";
+const SQLITE_GENERIC_ERROR_EXTENDED_CODE = 1;
 const SQLITE_NOT_AUTHORIZED_CODE = "SQLITE_AUTH";
 
 /**
@@ -45,13 +46,25 @@ const SQLITE_NOT_AUTHORIZED_CODE = "SQLITE_AUTH";
 const SQLITE_STALE_SNAPSHOT_CODE = "SQLITE_BUSY_SNAPSHOT";
 const SQLITE_STALE_SNAPSHOT_EXTENDED_CODE = 517;
 
+/** Base result codes `SQLITE_BUSY` and `SQLITE_LOCKED`, the low byte of their extended forms. */
+const SQLITE_WRITER_SLOT_BUSY_BASE_CODES: ReadonlySet<number> = new Set([5, 6]);
+
 /** A SQLite writer-slot wait failure, excluding stale DEFERRED snapshots. */
 export function isSqliteWriterSlotBusy(error: unknown): boolean {
+  if (isSqliteStaleSnapshotError(error)) return false;
   for (const link of errorChain(error)) {
     if (!canReadProperty(link)) continue;
     const code: unknown = Reflect.get(link, "code");
-    if (code === SQLITE_STALE_SNAPSHOT_CODE) return false;
     if (code === "SQLITE_BUSY" || code === "SQLITE_LOCKED") return true;
+    const isBusy = SQLITE_EXTENDED_CODE_FIELDS.some((field) => {
+      const value: unknown = Reflect.get(link, field);
+      return (
+        typeof value === "number" &&
+        value > 0 &&
+        SQLITE_WRITER_SLOT_BUSY_BASE_CODES.has(value & 0xff)
+      );
+    });
+    if (isBusy) return true;
   }
   return false;
 }
@@ -246,8 +259,9 @@ function sqliteErrorCode(link: unknown): unknown {
 
 /**
  * Whether the link carries a SQLite result code in either spelling a driver
- * reports it: better-sqlite3's symbolic `code`, or libSQL's numeric
- * `rawCode`/`extendedCode`.
+ * reports it: better-sqlite3's symbolic `code`, libSQL's numeric
+ * `rawCode`/`extendedCode`, or the numeric `errcode` of the `node:sqlite` API
+ * that DoltLite follows.
  */
 function hasSqliteResultCode(
   link: object,
@@ -257,6 +271,15 @@ function hasSqliteResultCode(
   if (Reflect.get(link, "code") === symbolic) return true;
   return SQLITE_EXTENDED_CODE_FIELDS.some(
     (field) => Reflect.get(link, field) === extended,
+  );
+}
+
+/** Whether the link carries the generic `SQLITE_ERROR` in either spelling. */
+function hasSqliteGenericError(link: object): boolean {
+  return hasSqliteResultCode(
+    link,
+    SQLITE_GENERIC_ERROR_CODE,
+    SQLITE_GENERIC_ERROR_EXTENDED_CODE,
   );
 }
 
@@ -431,7 +454,11 @@ const SQLITE_UNIQUE_VIOLATION_CODE = "SQLITE_CONSTRAINT_UNIQUE";
 const SQLITE_UNIQUE_VIOLATION_EXTENDED_CODE = 2067;
 const SQLITE_NOT_NULL_VIOLATION_CODE = "SQLITE_CONSTRAINT_NOTNULL";
 const SQLITE_NOT_NULL_VIOLATION_EXTENDED_CODE = 1299;
-const SQLITE_EXTENDED_CODE_FIELDS = ["rawCode", "extendedCode"] as const;
+const SQLITE_EXTENDED_CODE_FIELDS = [
+  "rawCode",
+  "extendedCode",
+  "errcode",
+] as const;
 
 /**
  * A relation plus the names its PRIMARY KEY constraint can carry — how far a
@@ -642,10 +669,9 @@ export function isSqliteMissingEdgeMatchIdentityColumnError(
 ): boolean {
   for (const link of errorChain(error)) {
     if (!canReadProperty(link)) continue;
-    const code: unknown = Reflect.get(link, "code");
     const message = sqliteErrorMessage(link);
     if (
-      code === "SQLITE_ERROR" &&
+      hasSqliteGenericError(link) &&
       typeof message === "string" &&
       /^(?:no such column: (?:[^.]+\.)?|table .+ has no column named |no column named )"?match_identity_(?:name|key)"?(?: - should this be a string literal in single-quotes\?)?$/.test(
         message,
@@ -665,7 +691,7 @@ export function isSqliteDuplicateColumnError(
   for (const link of errorChain(error)) {
     if (
       canReadProperty(link) &&
-      Reflect.get(link, "code") === "SQLITE_ERROR" &&
+      hasSqliteGenericError(link) &&
       sqliteErrorMessage(link) === `duplicate column name: ${column}`
     )
       return true;
@@ -703,7 +729,7 @@ export function isEdgeMatchIdentityStorageUnavailableError(
       }
     }
     if (
-      code === "SQLITE_ERROR" &&
+      hasSqliteGenericError(link) &&
       message ===
         "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
     ) {

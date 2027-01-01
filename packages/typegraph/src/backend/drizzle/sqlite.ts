@@ -221,6 +221,7 @@ import {
   getDurableObjectStorageClient,
   isBetterSqlite3Client,
   isBunSqliteClient,
+  isDoltliteClient,
   isLibsqlTransaction,
   isLocalLibsqlClient,
   isSqlJsClient,
@@ -1722,7 +1723,7 @@ export { isLocalLibsqlClient } from "./execution";
  * Returns the single connection a Drizzle database serializes every statement
  * onto, if its driver is one we can positively identify as such.
  *
- * Five drivers qualify, each by its own named predicate — a driver is marked on
+ * Six drivers qualify, each by its own named predicate — a driver is marked on
  * evidence of WHAT IT IS, never on the absence of a disqualifier:
  *
  * - **better-sqlite3** ({@link isBetterSqlite3Client}): a single, synchronous
@@ -1730,6 +1731,8 @@ export { isLocalLibsqlClient } from "./execution";
  *   for all of them.
  * - **bun:sqlite** ({@link isBunSqliteClient}): the same one synchronous
  *   connection, reached through `drizzle-orm/bun-sqlite`.
+ * - **DoltLite** ({@link isDoltliteClient}): one synchronous connection with the
+ *   `node:sqlite` API.
  * - **sql.js** ({@link isSqlJsClient}): one in-WASM database handle; every
  *   wrapper's statements run on it in order.
  * - **Cloudflare Durable Object storage** (`drizzle(ctx.storage)`): one storage
@@ -1760,6 +1763,7 @@ function getSerializedSqliteConnection(
   if (
     isBetterSqlite3Client(client) ||
     isBunSqliteClient(client) ||
+    isDoltliteClient(client) ||
     isSqlJsClient(client)
   ) {
     return client as object;
@@ -3794,7 +3798,8 @@ function readSqliteInTransaction(client: object): boolean {
 
 /**
  * How the driver confirms that a transaction the engine opened on `db` is
- * still open (proof 4): better-sqlite3's and bun:sqlite's `inTransaction`,
+ * still open (proof 4): better-sqlite3's, bun:sqlite's and DoltLite's
+ * `inTransaction`,
  * the connection's own autocommit state. `undefined` for a driver that
  * reports none (`@libsql/client` before 0.18 hides its connection, sql.js
  * and Durable Object storage expose no transaction state): its token is never
@@ -3808,7 +3813,9 @@ function sqliteConnectionProbe(
   if (identity?.source !== "detected") return undefined;
   const client = identity.connection;
   if (
-    (!isBetterSqlite3Client(client) && !isBunSqliteClient(client)) ||
+    (!isBetterSqlite3Client(client) &&
+      !isBunSqliteClient(client) &&
+      !isDoltliteClient(client)) ||
     !("inTransaction" in client)
   ) {
     return undefined;

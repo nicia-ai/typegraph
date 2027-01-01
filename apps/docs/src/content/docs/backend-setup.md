@@ -1,15 +1,101 @@
 ---
 title: Backend Setup
-description: Configure SQLite and PostgreSQL backends for TypeGraph
+description: Configure SQLite, PostgreSQL, PGlite, and DoltLite backends for TypeGraph
 ---
 
 TypeGraph stores graph data in your existing relational database using Drizzle ORM adapters.
-This guide covers setting up SQLite, PostgreSQL, and PGlite backends.
+This guide covers setting up SQLite, PostgreSQL, PGlite, and DoltLite backends.
 
 :::note[Custom indexes]
 TypeGraph migrations create the core tables and built-in indexes. For application-specific indexes
 on JSON properties (and Drizzle/drizzle-kit integration), see [Indexes](/performance/indexes).
 :::
+
+## DoltLite
+
+DoltLite embeds a versioned SQLite-compatible database. TypeGraph reuses its SQLite dialect,
+FTS5, schema lifecycle, identity, recorded history, and revision journal.
+
+This backend is experimental: its entrypoints are outside the
+[semver-covered application API](/backend-authoring#stability) and may change in any release.
+
+Install the Node binding, version 0.51.15 or later, and Drizzle. The binding ships prebuilt for
+macOS, Linux, and Windows:
+
+```sh
+npm install @dolthub/doltlite drizzle-orm
+```
+
+The managed entrypoint returns a typed Store:
+
+```typescript
+import { createDoltliteStore } from "@nicia-ai/typegraph/doltlite";
+
+const store = await createDoltliteStore(graph, {
+  path: "./graph.db",
+  store: { history: true, revisionTracking: true },
+});
+```
+
+Omit `path` for a private in-memory database. Pass `branch` to pin an existing native branch.
+Use filesystem paths, not SQLite `file:` URIs. `busyTimeoutMs` defaults to zero so an async
+writer on another connection fails promptly rather than blocking the event loop while the
+first transaction waits to resume. Contention and stale snapshots retain distinct native codes;
+retry a refused write in a fresh transaction.
+
+`@dolthub/doltlite` and `drizzle-orm` are optional peers. The managed factory reports missing
+peers as `ConfigurationError` with `MISSING_PEER_DEPENDENCY`; install them with
+`npm install @dolthub/doltlite drizzle-orm`.
+The explicit `@nicia-ai/typegraph/adapters/drizzle/doltlite` entrypoint exposes
+`createDoltliteBackend`, its Drizzle database, and the native connection. It eagerly loads
+Drizzle, so importing it without that peer reports a raw module-resolution error
+(`npm install drizzle-orm`).
+
+Vector search uses exact vec1 cosine or Euclidean distance. Declare embedding fields with
+`embedding(dimensions, { indexType: "none" })`. Filtering and pagination operate on the exact
+ranked results; vector and fulltext predicates support the shared fusion API. `inner_product`,
+ANN indexes, training parameters, and `efSearch` are unsupported and refused, so an embedding field
+with the default index type is refused too. `vector: false` disables vector storage. Recorded-time
+queries refuse current-only vector and fulltext indexes, as on other backends.
+
+`openMode: "read-only"` opens an existing, already provisioned file, refuses every write, and
+verifies the schema instead of migrating it. A file provisioned by an older release must first be
+opened by a writer, which upgrades its base schema.
+
+The native adapter also exports `commitDoltlite(store, message)` and
+`doltliteWorkingCopyStrategy()`. A checkpoint includes the entire native database branch,
+including other graphs sharing that file. Checkpoints are refused inside an open SQL/Store
+transaction. The working-copy strategy requires file-backed storage, checkpoints an exact
+native commit, opens an independent branch-pinned connection, verifies TypeGraph's base
+version, and releases the temporary branch on close. Apply changes through TypeGraph's
+semantic graph merge; raw `dolt_merge()` does not reconcile recorded clocks or lineage.
+Native branch names do not change the base Store's connection or schema cache.
+
+### DoltLite capability parity
+
+| Capability | DoltLite behavior |
+| --- | --- |
+| Typed queries, schema evolution, identity, history, revision journal | Shared SQLite implementation and conformance suites |
+| Writer exclusion | One writer per file; competing writers fail with structured busy codes |
+| Fulltext and fusion | FTS5; fixed tokenizer language, with vector/fulltext fusion |
+| Vector search | Exact cosine/L2, index type `none`; ANN and frontier tuning refused |
+| Working copies | Native file-backed branches; TypeGraph semantic merge and managed cleanup |
+| Recorded vector/fulltext queries | Refused because the indexes are current-only |
+| Native commit inside a Store transaction | Refused by the managed checkpoint API |
+
+:::caution[Erasure and native history]
+[`store.erase()`](/schemas-stores#storeerasereferences) removes data from TypeGraph's tables and its
+recorded history. Native DoltLite commits made before the erasure, including the checkpoints
+`doltliteWorkingCopyStrategy()` takes, still contain it. To remove it from the file, rewrite or drop
+those commits and branches and collect garbage with DoltLite's own tools.
+:::
+
+One durable writer owns the database file, even across branches. Raw access through the
+native connection can bypass the managed checkpoint guard: DoltLite version-control commands
+may commit an enclosing SQL transaction. Use the managed APIs when operating on a Store.
+Backup and restore must preserve the native DoltLite file and its history, not SQLite page
+images; follow DoltLite's supported backup/GC procedures. Browser/WASM and Windows are not
+validated.
 
 ## SQLite
 

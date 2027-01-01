@@ -116,6 +116,7 @@ backend lane registers the suite from several slice files rather than one:
 | PGlite | `postgres/pglite-integration-slice-{0..3}.test.ts` | `postgres/pglite-integration-lane.ts` |
 | node-postgres | `postgres/postgres-integration-slice-{0..3}.test.ts` | `postgres/postgres-integration-lane.ts` |
 | postgres-js | `postgres/postgres-js-integration-slice-{0..3}.test.ts` | `postgres/postgres-js-integration-lane.ts` |
+| DoltLite (`pnpm test:doltlite`) | `tests/doltlite/doltlite-integration-slice-{0..3}.test.ts` | `tests/doltlite/doltlite-integration-lane.ts` |
 
 A slice file only states `slice: { index, count }`; the lane module owns the
 backend factories and lifecycle hooks, so every slice of a lane is set up
@@ -683,6 +684,7 @@ only SQLite unit/property tests). The jobs are:
 | **Type Tests** | `test:types` against TypeScript 5.9.3 and 6.0.3; packed-consumer checks against 7.0.2 |
 | **Test (PostgreSQL)** | `test:postgres` against `pgvector/pgvector:1.0.0-pg18` (PostgreSQL + pgvector), plus a PostgreSQL perf sanity check |
 | **Test (Durable Objects SQLite)** | `test:do` — the workerd / Cloudflare Durable Objects SQLite lane |
+| **DoltLite** | `smoke:doltlite`, `test:doltlite`, `test:doltlite:merge` — the experimental DoltLite backend on Node 22 and 24: its smoke, the shared adapter and integration suites with its own cases, and the graph-merge matrix |
 | **Build artifacts** | `turbo run build` in parallel with the test jobs |
 | **Build** | Final required gate that succeeds only after the build and every test job above pass |
 

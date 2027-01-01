@@ -1,6 +1,6 @@
 /**
  * Which package entrypoints semver covers. Semver covers every entrypoint
- * except the backend-authoring ones (README "Stability");
+ * except the backend-authoring and the experimental ones (README "Stability");
  * `tests/public-type-reachability.test.ts` proves this classification names
  * every `package.json` export exactly once, and the declaration-emit smoke
  * test (`scripts/test-types.ts consumer`) compiles one consumer fixture per
@@ -46,4 +46,14 @@ export const COVERED_ENTRYPOINTS = [
 export const AUTHORING_ENTRYPOINTS = [
   "./backend",
   "./adapters/drizzle/engine",
+] as const;
+
+/**
+ * The experimental DoltLite entrypoints. Semver does not cover them until the
+ * backend graduates, so the covered-surface walk does not read them; moving one
+ * into {@link COVERED_ENTRYPOINTS} subjects it to that walk.
+ */
+export const EXPERIMENTAL_ENTRYPOINTS = [
+  "./doltlite",
+  "./adapters/drizzle/doltlite",
 ] as const;

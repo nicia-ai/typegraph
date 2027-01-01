@@ -26,6 +26,7 @@ import { drizzle as drizzlePostgresJs } from "drizzle-orm/postgres-js";
 import pg from "pg";
 import postgres from "postgres";
 
+import { createDoltliteBackend } from "../../src/backend/doltlite";
 import { createPostgresBackend } from "../../src/backend/postgres";
 import { createLocalPgliteBackend } from "../../src/backend/postgres/pglite";
 import { createLibsqlBackend } from "../../src/backend/sqlite/libsql";
@@ -106,6 +107,25 @@ export function openReopenableSqliteStorage(): Promise<ReopenableStorage> {
         ...(first ? {} : { schemaProvisioning: "dml-only" }),
       });
       return Promise.resolve({ backend, end: () => backend.close() });
+    },
+    () => {
+      rmSync(directory, { recursive: true, force: true });
+    },
+  );
+}
+
+/** DoltLite over a temporary database file. */
+export function openReopenableDoltliteStorage(): Promise<ReopenableStorage> {
+  const directory = temporaryDirectory("typegraph-reopen-doltlite-");
+  const databasePath = path.join(directory, "graph.db");
+  return reopenableStorage(
+    async (first) => {
+      const { backend } = await createDoltliteBackend({
+        path: databasePath,
+        vector: false,
+        ...(first ? {} : { schemaProvisioning: "dml-only" }),
+      });
+      return { backend, end: () => backend.close() };
     },
     () => {
       rmSync(directory, { recursive: true, force: true });
