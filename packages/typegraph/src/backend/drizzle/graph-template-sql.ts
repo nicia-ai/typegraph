@@ -120,6 +120,88 @@ export function sqliteInstantiateGraphTemplateStatement(
   `;
 }
 
+type PostgresGraphTemplateFragments = Readonly<{
+  /** The `template` relation: the one registered document the params name. */
+  template: SqlFragment;
+  /** The schema-row INSERT, selecting `from`. */
+  insertSchema: (from: SqlFragment) => SqlFragment;
+  /** The contribution-marker INSERT, selecting `from` joined to the markers. */
+  insertMarkers: (from: SqlFragment) => SqlFragment;
+}>;
+
+/** The text both PostgreSQL forms of an instantiation are written from. */
+function postgresGraphTemplateFragments(
+  params: InstantiateGraphTemplateSqlParams,
+): PostgresGraphTemplateFragments {
+  const schemaVersions = sql.identifier(params.schemaVersionsTableName);
+  const templates = sql.identifier(params.templatesTableName);
+  const contributions = sql.identifier(
+    params.contributionMaterializationsTableName,
+  );
+  const active = getDialect("postgres").booleanLiteral(true);
+  // Spliced verbatim into a statement whose text is snapshot-asserted
+  // (tests/engine-profile-parity.test.ts); autofix would reindent it.
+  /* eslint-disable unicorn/template-indent */
+  return {
+    template: sql`template AS (
+      SELECT schema_hash, schema_doc FROM ${templates}
+      WHERE template_id = ${params.templateId}
+        AND schema_hash = ${params.templateSchemaHash}
+    )`,
+    insertSchema: (
+      from,
+    ) => sql`INSERT INTO ${schemaVersions} (graph_id, version, schema_hash, schema_doc, created_at, is_active)
+      SELECT ${params.graphId}, 1, ${params.schemaHash},
+        jsonb_set(jsonb_set(jsonb_set(template.schema_doc, '{graphId}', to_jsonb(${params.graphId}::text), true), '{version}', '1'::jsonb, true), '{generatedAt}', to_jsonb(to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')), true),
+        clock_timestamp(), ${active}
+      FROM ${from}
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${schemaVersions}
+        WHERE graph_id = ${params.graphId}
+          AND (version != 1 OR schema_hash != ${params.schemaHash} OR is_active != ${active})
+      )
+      ON CONFLICT(graph_id, version) DO UPDATE SET schema_hash = EXCLUDED.schema_hash
+      WHERE ${schemaVersions}.schema_hash = EXCLUDED.schema_hash AND ${schemaVersions}.is_active = ${active}
+      RETURNING *`,
+    insertMarkers: (from) => sql`INSERT INTO ${contributions} (
+        graph_id, logical_name, owner, table_name, signature,
+        materialized_at, last_attempted_at, last_error
+      )
+      SELECT ${params.graphId}, source.logical_name, source.owner, source.table_name,
+        source.signature, source.materialized_at, source.last_attempted_at,
+        source.last_error
+      FROM ${from}
+      JOIN ${contributions} AS source
+        ON source.graph_id = (template.schema_doc ->> 'graphId')
+      ON CONFLICT (graph_id, logical_name, owner, table_name) DO UPDATE SET
+        signature = EXCLUDED.signature,
+        materialized_at = EXCLUDED.materialized_at,
+        last_attempted_at = EXCLUDED.last_attempted_at,
+        last_error = EXCLUDED.last_error`,
+  };
+  /* eslint-enable unicorn/template-indent */
+}
+
+/**
+ * The `locked` member of an instantiation's `WITH` and what reads it: the
+ * advisory lock the schema-commit fence takes, or nothing under a `row` plan,
+ * whose caller took the fence row already.
+ */
+function postgresGraphTemplateLock(
+  params: InstantiateGraphTemplateSqlParams,
+  plan: WriteFencePlan,
+): Readonly<{ relation: SqlFragment; from: SqlFragment }> {
+  if (plan.kind === "row")
+    return { relation: sql.empty(), from: sql`template` };
+  return {
+    // eslint-disable-next-line unicorn/template-indent -- spliced verbatim, as above.
+    relation: sql`locked AS (
+      SELECT ${advisoryLockSingleExpression(params.graphId)}
+    ), `,
+    from: sql`template, locked`,
+  };
+}
+
 /**
  * PostgreSQL's schema-row template clone: one statement, its `inserted` CTE
  * the schema INSERT and its `markers` CTE copying the template's contribution
@@ -144,57 +226,43 @@ export function postgresInstantiateGraphTemplateStatement(
   params: InstantiateGraphTemplateSqlParams,
   plan: WriteFencePlan,
 ): SqlFragment {
-  const schemaVersions = sql.identifier(params.schemaVersionsTableName);
-  const templates = sql.identifier(params.templatesTableName);
-  const contributions = sql.identifier(
-    params.contributionMaterializationsTableName,
-  );
-  const active = getDialect("postgres").booleanLiteral(true);
-  const lockedCte =
-    plan.kind === "row" ? sql.empty() : (
-      // eslint-disable-next-line unicorn/template-indent -- this text is spliced verbatim into the statement below, whose own byte-identical shape is snapshot-asserted (tests/engine-profile-parity.test.ts); autofix would reindent it to this closure's nesting depth and change the captured statement text.
-      sql`locked AS (
-      SELECT ${advisoryLockSingleExpression(params.graphId)}
-    ), `
-    );
-  const insertedFrom = plan.kind === "row" ? sql`template` : sql`template, locked`;
+  const { template, insertSchema, insertMarkers } =
+    postgresGraphTemplateFragments(params);
+  const lock = postgresGraphTemplateLock(params, plan);
+  // eslint-disable-next-line unicorn/template-indent -- as above.
+  const markerSource = sql`template
+      CROSS JOIN inserted`;
   return sql`
-    WITH ${lockedCte}template AS (
-      SELECT schema_hash, schema_doc FROM ${templates}
-      WHERE template_id = ${params.templateId}
-        AND schema_hash = ${params.templateSchemaHash}
-    ), inserted AS (
-      INSERT INTO ${schemaVersions} (graph_id, version, schema_hash, schema_doc, created_at, is_active)
-      SELECT ${params.graphId}, 1, ${params.schemaHash},
-        jsonb_set(jsonb_set(jsonb_set(template.schema_doc, '{graphId}', to_jsonb(${params.graphId}::text), true), '{version}', '1'::jsonb, true), '{generatedAt}', to_jsonb(to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')), true),
-        clock_timestamp(), ${active}
-      FROM ${insertedFrom}
-      WHERE NOT EXISTS (
-        SELECT 1 FROM ${schemaVersions}
-        WHERE graph_id = ${params.graphId}
-          AND (version != 1 OR schema_hash != ${params.schemaHash} OR is_active != ${active})
-      )
-      ON CONFLICT(graph_id, version) DO UPDATE SET schema_hash = EXCLUDED.schema_hash
-      WHERE ${schemaVersions}.schema_hash = EXCLUDED.schema_hash AND ${schemaVersions}.is_active = ${active}
-      RETURNING *
+    WITH ${lock.relation}${template}, inserted AS (
+      ${insertSchema(lock.from)}
     ), markers AS (
-      INSERT INTO ${contributions} (
-        graph_id, logical_name, owner, table_name, signature,
-        materialized_at, last_attempted_at, last_error
-      )
-      SELECT ${params.graphId}, source.logical_name, source.owner, source.table_name,
-        source.signature, source.materialized_at, source.last_attempted_at,
-        source.last_error
-      FROM template
-      CROSS JOIN inserted
-      JOIN ${contributions} AS source
-        ON source.graph_id = (template.schema_doc ->> 'graphId')
-      ON CONFLICT (graph_id, logical_name, owner, table_name) DO UPDATE SET
-        signature = EXCLUDED.signature,
-        materialized_at = EXCLUDED.materialized_at,
-        last_attempted_at = EXCLUDED.last_attempted_at,
-        last_error = EXCLUDED.last_error
+      ${insertMarkers(markerSource)}
     )
     SELECT * FROM inserted
   `;
+}
+
+/**
+ * The same instantiation for an engine without writes inside a `WITH`
+ * (`StatementForms`): the schema INSERT, then the marker copy, which the
+ * caller runs in the same transaction and only once the first returned a row.
+ */
+export function postgresInstantiateGraphTemplateStatements(
+  params: InstantiateGraphTemplateSqlParams,
+  plan: WriteFencePlan,
+): Readonly<{ insertSchema: SqlFragment; copyMarkers: SqlFragment }> {
+  const { template, insertSchema, insertMarkers } =
+    postgresGraphTemplateFragments(params);
+  const lock = postgresGraphTemplateLock(params, plan);
+  return {
+    insertSchema: sql`
+      WITH ${lock.relation}${template}
+      ${insertSchema(lock.from)}
+    `,
+    copyMarkers: sql`
+      WITH ${template}
+      ${insertMarkers(sql`template`)}
+      RETURNING graph_id
+    `,
+  };
 }

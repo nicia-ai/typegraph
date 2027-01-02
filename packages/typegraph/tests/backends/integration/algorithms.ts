@@ -15,8 +15,11 @@ import {
   defineEdge,
   defineGraph,
   defineNode,
+  implies,
+  inverseOf,
   KindNotFoundError,
   type Store,
+  subClassOf,
 } from "../../../src";
 import {
   deriveBackend,
@@ -3235,6 +3238,326 @@ export function registerAlgorithmIntegrationTests(
             ]),
           ),
         );
+      });
+    });
+
+    describe("semantic options (expand, expansion, resolveIdentity)", () => {
+      const SemanticEntity = defineNode("SemanticEntity", {
+        schema: z.object({ name: z.string() }),
+      });
+      const SemanticPerson = defineNode("SemanticPerson", {
+        schema: z.object({ name: z.string() }),
+      });
+      const SemanticEngineer = defineNode("SemanticEngineer", {
+        schema: z.object({ name: z.string() }),
+      });
+      const semKnows = defineEdge("semKnows", {
+        schema: z.object({ weight: z.number().optional() }),
+      });
+      const semMentors = defineEdge("semMentors", {
+        schema: z.object({ weight: z.number().optional() }),
+      });
+      const semMentoredBy = defineEdge("semMentoredBy", {
+        schema: z.object({ weight: z.number().optional() }),
+      });
+      const semPeer = defineEdge("semPeer", {
+        schema: z.object({ weight: z.number().optional() }),
+      });
+
+      const semanticGraph = defineGraph({
+        id: "integration_semantic_algorithms",
+        nodes: {
+          SemanticEntity: { type: SemanticEntity },
+          SemanticPerson: { type: SemanticPerson },
+          SemanticEngineer: { type: SemanticEngineer },
+        },
+        edges: {
+          semKnows: {
+            type: semKnows,
+            from: [SemanticEntity, SemanticPerson, SemanticEngineer],
+            to: [SemanticEntity, SemanticPerson, SemanticEngineer],
+          },
+          semMentors: {
+            type: semMentors,
+            from: [SemanticEntity, SemanticPerson, SemanticEngineer],
+            to: [SemanticEntity, SemanticPerson, SemanticEngineer],
+          },
+          semMentoredBy: {
+            type: semMentoredBy,
+            from: [SemanticEntity, SemanticPerson, SemanticEngineer],
+            to: [SemanticEntity, SemanticPerson, SemanticEngineer],
+          },
+          semPeer: {
+            type: semPeer,
+            from: [SemanticEntity, SemanticPerson, SemanticEngineer],
+            to: [SemanticEntity, SemanticPerson, SemanticEngineer],
+          },
+        },
+        ontology: [
+          subClassOf(SemanticPerson, SemanticEntity),
+          subClassOf(SemanticEngineer, SemanticPerson),
+          implies(semMentors, semKnows),
+          inverseOf(semMentoredBy, semMentors),
+          inverseOf(semPeer, semPeer),
+        ],
+        identity: { sameIdAcrossKinds: "ignore" },
+      });
+
+      it("runs every algorithm with resolveIdentity: true identically across backends", async () => {
+        const store = await context.createStore(semanticGraph);
+        const alice = await store.nodes.SemanticPerson.create(
+          { name: "Alice" },
+          { id: "alice" },
+        );
+        const aliceAlias = await store.nodes.SemanticEngineer.create(
+          { name: "Alice Alias" },
+          { id: "alice_alias" },
+        );
+        const bob = await store.nodes.SemanticEngineer.create(
+          { name: "Bob" },
+          { id: "bob" },
+        );
+        const carol = await store.nodes.SemanticPerson.create(
+          { name: "Carol" },
+          { id: "carol" },
+        );
+
+        // bob --semMentoredBy(w=4)--> aliceAlias (inverseOf semMentors -> logical aliceAlias -> bob, w=4)
+        // bob --semKnows(w=2)--> carol
+        // carol --semKnows(w=3)--> alice
+        await store.edges.semMentoredBy.create(
+          bob,
+          aliceAlias,
+          { weight: 4 },
+          { id: "e-ba" },
+        );
+        await store.edges.semKnows.create(
+          bob,
+          carol,
+          { weight: 2 },
+          { id: "e-bc" },
+        );
+        await store.edges.semKnows.create(
+          carol,
+          alice,
+          { weight: 3 },
+          { id: "e-ca" },
+        );
+        await store.identity.assertSame(alice, aliceAlias);
+
+        // Canonical class representative for {("SemanticEngineer", "alice_alias"), ("SemanticPerson", "alice")} is ("SemanticEngineer", "alice_alias").
+        await expect(
+          store.algorithms.canReach(alice, carol, {
+            edges: ["semKnows"],
+            expand: "all",
+          }),
+        ).resolves.toBe(false);
+        await expect(
+          store.algorithms.canReach(alice, carol, {
+            edges: ["semKnows"],
+            expand: "all",
+            resolveIdentity: true,
+          }),
+        ).resolves.toBe(true);
+
+        const path = await store.algorithms.shortestPath(alice, carol, {
+          edges: ["semKnows"],
+          expand: "all",
+          resolveIdentity: true,
+        });
+        expect(path).toEqual({
+          nodes: [
+            { id: "alice_alias", kind: "SemanticEngineer" },
+            { id: "bob", kind: "SemanticEngineer" },
+            { id: "carol", kind: "SemanticPerson" },
+          ],
+          depth: 2,
+        });
+
+        const weighted = await store.algorithms.weightedShortestPath(
+          alice,
+          carol,
+          {
+            edges: ["semKnows"],
+            expand: "all",
+            weightProperty: "weight",
+            resolveIdentity: true,
+          },
+        );
+        expect(weighted).toEqual({
+          nodes: [
+            { id: "alice_alias", kind: "SemanticEngineer" },
+            { id: "bob", kind: "SemanticEngineer" },
+            { id: "carol", kind: "SemanticPerson" },
+          ],
+          depth: 2,
+          totalWeight: 6,
+        });
+
+        const widest = await store.algorithms.widestPathScores(alice, {
+          edges: ["semKnows"],
+          expand: "all",
+          weightProperty: "weight",
+          resolveIdentity: true,
+        });
+        expect(widest).toEqual([
+          { id: "bob", kind: "SemanticEngineer", score: 4 },
+          { id: "carol", kind: "SemanticPerson", score: 2 },
+        ]);
+
+        const reached = await store.algorithms.reachable(alice, {
+          edges: ["semKnows"],
+          expand: "all",
+          resolveIdentity: true,
+        });
+        expect(reached).toEqual([
+          { id: "alice_alias", kind: "SemanticEngineer", depth: 0 },
+          { id: "bob", kind: "SemanticEngineer", depth: 1 },
+          { id: "carol", kind: "SemanticPerson", depth: 2 },
+        ]);
+
+        const nbrs = await store.algorithms.neighbors(alice, {
+          edges: ["semKnows"],
+          expand: "all",
+          depth: 1,
+          resolveIdentity: true,
+        });
+        expect(nbrs).toEqual([
+          { id: "bob", kind: "SemanticEngineer", depth: 1 },
+        ]);
+
+        await expect(
+          store.algorithms.degree(alice, {
+            edges: ["semKnows"],
+            direction: "out",
+            expand: "all",
+            resolveIdentity: true,
+          }),
+        ).resolves.toBe(1);
+
+        const wcc = await store.algorithms.weaklyConnectedComponents({
+          edges: ["semKnows"],
+          expand: "all",
+          nodeKinds: ["SemanticEntity"],
+          expansion: "subclasses",
+          resolveIdentity: true,
+        });
+        expect(wcc).toHaveLength(3);
+        expect(new Set(wcc.map((row) => row.componentId)).size).toBe(1);
+
+        const scc = await store.algorithms.stronglyConnectedComponents({
+          edges: ["semKnows"],
+          expand: "all",
+          nodeKinds: ["SemanticEntity"],
+          expansion: "subclasses",
+          resolveIdentity: true,
+        });
+        expect(scc).toHaveLength(3);
+        expect(scc.every((row) => row.size === 3 && row.hasCycle)).toBe(true);
+
+        const cycles = await store.algorithms.findCycles({
+          edges: ["semKnows"],
+          expand: "all",
+          nodeKinds: ["SemanticEntity"],
+          expansion: "subclasses",
+          resolveIdentity: true,
+        });
+        expect(cycles).toEqual({
+          cycles: [
+            {
+              nodes: [
+                { id: "alice_alias", kind: "SemanticEngineer" },
+                { id: "bob", kind: "SemanticEngineer" },
+                { id: "carol", kind: "SemanticPerson" },
+              ],
+              edges: [
+                { id: "e-ba", kind: "semMentoredBy" },
+                { id: "e-bc", kind: "semKnows" },
+                { id: "e-ca", kind: "semKnows" },
+              ],
+              length: 3,
+            },
+          ],
+          truncated: false,
+        });
+
+        const labels = await store.algorithms.labelPropagation({
+          edges: ["semKnows"],
+          expand: "all",
+          nodeKinds: ["SemanticEntity"],
+          expansion: "subclasses",
+          resolveIdentity: true,
+        });
+        expect(labels).toHaveLength(3);
+        expect(new Set(labels.map((row) => row.labelId)).size).toBe(1);
+
+        const ranks = await store.algorithms.pageRank({
+          edges: ["semKnows"],
+          expand: "all",
+          nodeKinds: ["SemanticEntity"],
+          expansion: "subclasses",
+          resolveIdentity: true,
+        });
+        expect(ranks).toHaveLength(3);
+        expect(ranks.reduce((sum, row) => sum + row.score, 0)).toBeCloseTo(
+          1,
+          5,
+        );
+
+        const ppr = await store.algorithms.personalizedPageRank({
+          edges: ["semKnows"],
+          expand: "all",
+          nodeKinds: ["SemanticEntity"],
+          expansion: "subclasses",
+          seeds: [{ id: alice.id, kind: "SemanticPerson", weight: 1 }],
+          resolveIdentity: true,
+        });
+        expect(ppr).toHaveLength(3);
+        expect(ppr.reduce((sum, row) => sum + row.score, 0)).toBeCloseTo(1, 5);
+      });
+
+      it("excludes single-physical-edge 2-cycles under self-inverse expansion across backends", async () => {
+        const store = await context.createStore(semanticGraph);
+        const a = await store.nodes.SemanticPerson.create(
+          { name: "A" },
+          { id: "peer-a" },
+        );
+        const b = await store.nodes.SemanticPerson.create(
+          { name: "B" },
+          { id: "peer-b" },
+        );
+        await store.edges.semPeer.create(a, b, {}, { id: "peer-e1" });
+
+        await expect(
+          store.algorithms.findCycles({
+            edges: ["semPeer"],
+            expand: "inverse",
+            maxCycles: 1,
+          }),
+        ).resolves.toEqual({ cycles: [], truncated: false });
+
+        await store.edges.semPeer.create(b, a, {}, { id: "peer-e2" });
+        await expect(
+          store.algorithms.findCycles({
+            edges: ["semPeer"],
+            expand: "inverse",
+          }),
+        ).resolves.toEqual({
+          cycles: [
+            {
+              nodes: [
+                { id: "peer-a", kind: "SemanticPerson" },
+                { id: "peer-b", kind: "SemanticPerson" },
+              ],
+              edges: [
+                { id: "peer-e1", kind: "semPeer" },
+                { id: "peer-e2", kind: "semPeer" },
+              ],
+              length: 2,
+            },
+          ],
+          truncated: false,
+        });
       });
     });
   });

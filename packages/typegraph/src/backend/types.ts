@@ -404,6 +404,21 @@ export type BackendCapabilities = Readonly<{
    * {@link RecordedCommitExecution}. Absent is `"per-step"`.
    */
   recordedCommit?: RecordedCommitExecution;
+  /**
+   * Whether the engine runs an `INSERT`, `UPDATE` or `DELETE` as a member of a
+   * `WITH` clause. Absent is what the dialect has: PostgreSQL does, SQLite does
+   * not. A PostgreSQL-dialect engine without it declares `false`, with
+   * `atomicNodeInsertClaims: false` and a `recordedCommit` below
+   * `"single-statement"`, and such a write is sent as several statements.
+   */
+  writesInWith?: boolean;
+  /**
+   * Whether a batch write may read its rows from one JSON parameter through
+   * `json_populate_recordset`. Absent is what the dialect has, as above.
+   * `false` binds every value apart, and needs a `recordedCommit` below
+   * `"single-statement"`.
+   */
+  rowsFromJson?: boolean;
   /** Atomically retains caller-key mutation outcomes in the configured Store operation relation. */
   durableStoreOperations?: boolean;
   /** How this backend executes work and establishes atomicity. */

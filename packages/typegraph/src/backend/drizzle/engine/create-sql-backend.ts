@@ -16,6 +16,7 @@ import { recordReadOnlyEngineHandle } from "../../../store/native-transaction-st
 import { WRITE_MEMBER_KEYS } from "../../../store/operations/write-members";
 import { requireDefined } from "../../../utils/presence";
 import { registerSerializationFailureClassifier } from "../../../utils/sql-errors";
+import { assertStatementFormDeclarations } from "../../capabilities/statement-forms";
 import {
   isFirstPartyProfile,
   markFirstPartyFactory,
@@ -497,6 +498,7 @@ export function createSqlBackend<TTx>(
   if (isFirstParty) markFirstPartyFactory(declarationFenceTarget);
   const fencePlan = resolveWriteFencePlan(declarationFenceTarget);
 
+  assertStatementFormDeclarations(declarationFenceTarget);
   const capabilities = finalizeEngineCapabilities(
     profile.declaredCapabilities,
     {

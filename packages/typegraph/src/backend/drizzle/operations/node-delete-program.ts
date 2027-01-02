@@ -21,13 +21,16 @@
 import { type AnyColumn, type SQL, sql, type SQLWrapper } from "drizzle-orm";
 
 import { type AtomicNodeDeleteBatchInput } from "../../capabilities/atomic-mutation-program";
+import {
+  statementFormsOf,
+  type StatementTarget,
+} from "../../capabilities/statement-forms";
 import type { SqlDialect } from "../../types";
 import {
   buildAtomicDeletedNodeClaimReleaseWithSchemaFence,
   SCHEMA_FENCE_ALIAS,
   schemaFenceCte,
 } from "./atomic-node-claims";
-import { DIALECT_WRITES_IN_CTE } from "./fused-program-statements";
 import { buildLockNodeIds } from "./nodes";
 import { buildSchemaFenceProbe } from "./schema";
 import { quotedColumn, type RowLockClause, type Tables } from "./shared";
@@ -163,12 +166,12 @@ export type NodeDeleteCompletionRow = Readonly<{ fence_matched: boolean }>;
  */
 export function buildNodeDeleteCompletion(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   input: AtomicNodeDeleteBatchInput,
   timestamp: string,
   schemaLockClause: SQL,
 ): SQL | undefined {
-  if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
+  if (!statementFormsOf(target).writesInWith) return undefined;
   const names = statementRelationNames(tables, [
     "tg_restriction",
     "tg_claim_release",

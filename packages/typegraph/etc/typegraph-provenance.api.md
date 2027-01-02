@@ -234,6 +234,8 @@ type BackendCapabilities = Readonly<{
     recordedAnchorLookup?: boolean;
     recordedAnchorPruning?: boolean;
     recordedCommit?: RecordedCommitExecution;
+    writesInWith?: boolean;
+    rowsFromJson?: boolean;
     durableStoreOperations?: boolean;
     execution: Readonly<{
         interactiveTransactions: boolean;
@@ -307,7 +309,7 @@ type BaseStoreOptions = Readonly<{
 }>;
 
 // @public
-type BaseTraversalOptions<G extends GraphDef> = TemporalAlgorithmOptions & IterativeMemoryOptions & Readonly<{
+type BaseTraversalOptions<G extends GraphDef> = TemporalAlgorithmOptions & SemanticAlgorithmOptions & IterativeMemoryOptions & Readonly<{
     edges: readonly EdgeKinds<G>[];
     maxHops?: number;
     direction?: TraversalDirection$1;
@@ -1347,7 +1349,7 @@ type DeepReadonlyInput<T> = T extends (string | number | boolean | bigint | symb
 type DefaultAliasExpansionAxis = Exclude<AliasExpansionAxis, "narrower">;
 
 // @public
-type DegreeOptions<G extends GraphDef> = TemporalAlgorithmOptions & Readonly<{
+type DegreeOptions<G extends GraphDef> = TemporalAlgorithmOptions & SemanticAlgorithmOptions & Readonly<{
     edges?: readonly EdgeKinds<G>[];
     direction?: TraversalDirection$1;
 }>;
@@ -2982,9 +2984,10 @@ type FilteredApproximateSearch = Readonly<{
 type FilteredApproximateSearchMode = "filter-pushdown" | "iterative-scan" | "post-filter";
 
 // @public
-type FindCyclesOptions<G extends GraphDef> = TemporalAlgorithmOptions & Readonly<{
+type FindCyclesOptions<G extends GraphDef> = TemporalAlgorithmOptions & SemanticAlgorithmOptions & Readonly<{
     edges: readonly EdgeKinds<G>[];
     nodeKinds?: readonly NodeKinds<G>[];
+    expansion?: DefaultAliasExpansionAxis | undefined;
     maxCycles?: number;
     maxLength?: number;
     maxWorkingSetSize?: number;
@@ -4490,9 +4493,10 @@ type LabelPropagationMembership = Readonly<{
 }>;
 
 // @public
-type LabelPropagationOptions<G extends GraphDef> = TemporalAlgorithmOptions & IterativeMemoryOptions & Readonly<{
+type LabelPropagationOptions<G extends GraphDef> = TemporalAlgorithmOptions & SemanticAlgorithmOptions & IterativeMemoryOptions & Readonly<{
     edges: readonly EdgeKinds<G>[];
     nodeKinds?: readonly NodeKinds<G>[];
+    expansion?: DefaultAliasExpansionAxis | undefined;
     maxIterations?: number;
     onMaxIterations?: "throw" | "return";
 }>;
@@ -4727,7 +4731,7 @@ type NeighborResult<G extends GraphDef, K extends EdgeKinds<G>> = Readonly<{
 }>;
 
 // @public
-type NeighborsOptions<G extends GraphDef> = TemporalAlgorithmOptions & IterativeMemoryOptions & Readonly<{
+type NeighborsOptions<G extends GraphDef> = TemporalAlgorithmOptions & SemanticAlgorithmOptions & IterativeMemoryOptions & Readonly<{
     edges: readonly EdgeKinds<G>[];
     depth?: number;
     direction?: TraversalDirection$1;
@@ -5349,9 +5353,10 @@ type OuterReferenceExpressionNode = Readonly<{
 }>;
 
 // @public
-type PageRankOptions<G extends GraphDef> = TemporalAlgorithmOptions & IterativeMemoryOptions & Readonly<{
+type PageRankOptions<G extends GraphDef> = TemporalAlgorithmOptions & SemanticAlgorithmOptions & IterativeMemoryOptions & Readonly<{
     edges: readonly EdgeKinds<G>[];
     nodeKinds?: readonly NodeKinds<G>[];
+    expansion?: DefaultAliasExpansionAxis | undefined;
     direction?: TraversalDirection$1;
     weightProperty?: string;
     defaultWeight?: number;
@@ -6737,6 +6742,12 @@ type SelectiveField = Readonly<{
 }>;
 
 // @public
+type SemanticAlgorithmOptions = Readonly<{
+    expand?: TraversalExpansion | undefined;
+    resolveIdentity?: boolean | undefined;
+}>;
+
+// @public
 type SerializedClosures = Readonly<{
     subClassAncestors: Record<string, readonly string[]>;
     subClassDescendants: Record<string, readonly string[]>;
@@ -7436,9 +7447,10 @@ type StronglyConnectedComponentMembership = Readonly<{
 }>;
 
 // @public
-type StronglyConnectedComponentsOptions<G extends GraphDef> = TemporalAlgorithmOptions & Readonly<{
+type StronglyConnectedComponentsOptions<G extends GraphDef> = TemporalAlgorithmOptions & SemanticAlgorithmOptions & Readonly<{
     edges: readonly EdgeKinds<G>[];
     nodeKinds?: readonly NodeKinds<G>[];
+    expansion?: DefaultAliasExpansionAxis | undefined;
     cyclesOnly?: boolean;
     maxWorkingSetSize?: number;
 }>;
@@ -8310,9 +8322,10 @@ type WeaklyConnectedComponentMembership = Readonly<{
 }>;
 
 // @public
-type WeaklyConnectedComponentsOptions<G extends GraphDef> = TemporalAlgorithmOptions & IterativeMemoryOptions & Readonly<{
+type WeaklyConnectedComponentsOptions<G extends GraphDef> = TemporalAlgorithmOptions & SemanticAlgorithmOptions & IterativeMemoryOptions & Readonly<{
     edges: readonly EdgeKinds<G>[];
     nodeKinds?: readonly NodeKinds<G>[];
+    expansion?: DefaultAliasExpansionAxis | undefined;
     minComponentSize?: number;
     maxIterations?: number;
 }>;

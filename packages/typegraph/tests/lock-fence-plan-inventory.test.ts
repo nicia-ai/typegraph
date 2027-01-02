@@ -4,7 +4,7 @@
  * Three ratchets, all comment-stripped AST scans over `src/**` (modelled on
  * `tests/recursive-traversal-inventory.test.ts`):
  *
- *  1. `resolveWriteFencePlan` has exactly **32** call sites — the 8 lock
+ *  1. `resolveWriteFencePlan` has exactly **34** call sites — the 8 lock
  *     sites (J1-J8), the 2 construction gates (J9a recorded-clock
  *     ownership, J9b identity), the adopted-transaction writer-slot proof
  *     (J9c), the 3 consumers of the PostgreSQL schema fence (J14
@@ -23,8 +23,10 @@
  *     read-set writer-slot witness, and the PostgreSQL exclusive schema-clear
  *     / unversioned-write fence (J30), and whether a capture scope's graph
  *     lock reports the isolation (J31), the history-carrying create programs
- *     (J32), a removal's vector-table lock (J33) and whether an edge update's
- *     planning read needs a row lock (J34) — enumerated in both directions, keyed
+ *     (J32), a removal's vector-table lock (J33), whether an edge update's
+ *     planning read needs a row lock (J34), and whether a statement can carry
+ *     the schema fence, for a transaction's mutation programs (J35) and the
+ *     store's node upsert batch (J36) — enumerated in both directions, keyed
  *     on `(file, trimmed line)` so line drift cannot rot the pin.
  *
  *     J18 is not one of J1-J8: those eight sites are the ones that used to
@@ -46,10 +48,10 @@
  *     J14 and J15 REFUSE like J1-J8: both fence a read-then-write sequence
  *     that spans statements, so the lock is what makes the check binding
  *     through to the write, and skipping it would leave a check-then-write
- *     race rather than a slower but correct path. J16 is the ONLY degrading
- *     site, because its predicate lives INSIDE the insert statement: one
- *     statement cannot race itself, so an empty clause is correct at any
- *     isolation level — which is the posture SQLite has always run in.
+ *     race rather than a slower but correct path. J16 withholds the
+ *     fused statement instead: a version check inside the write reads the
+ *     statement's snapshot, so without a lock it is correct only where
+ *     writers run one at a time, and elsewhere the store takes J15 first.
  *  2. Zero dialect-literal comparisons (any `===`/`!==`/`==`/`!=` comparison
  *     with a `"postgres"`/`"sqlite"` string literal as either operand, or a
  *     `case` clause testing one — an EXACT mirror of the ESLint selectors,
@@ -115,8 +117,22 @@ type InventoryEntry = Readonly<{
   reason: string;
 }>;
 
-/** The 32 `resolveWriteFencePlan` call sites (Contract J, I8). */
+/** The 34 `resolveWriteFencePlan` call sites (Contract J, I8). */
 const CALL_SITES: readonly InventoryEntry[] = [
+  {
+    file: "backend/drizzle/postgres.ts",
+    line: "statementCarriesSchemaFence(resolveWriteFencePlan(backend))",
+    site: "J35",
+    reason:
+      "A transaction backend registers the bundled atomic mutation programs only where a statement carries the schema fence; they check the schema version beside their write and take no fence row.",
+  },
+  {
+    file: "store/store.ts",
+    line: "if (!statementCarriesSchemaFence(resolveWriteFencePlan(txBackend))) {",
+    site: "J36",
+    reason:
+      "writeNodeUpsertBatch has no portable form to fall back to, so it takes the schema fence as its own statement first where the batch statement cannot carry it.",
+  },
   {
     file: "store/operations/edge-operations.ts",
     line: "serializesWriters(resolveWriteFencePlan(target))",
@@ -248,7 +264,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     line: "const schemaFenceFusionPlan = resolveWriteFencePlan(fenceTarget);",
     site: "J16",
     reason:
-      "schemaFenceInsertLockClause resolves the plan for the FOR SHARE the fused managed-insert programs carry INSIDE their own statement. The ONLY degrading site: an in-statement predicate cannot race itself, so an empty clause stays correct.",
+      "schemaFenceInsertLockClause resolves the plan for the FOR SHARE the fused managed-insert programs carry INSIDE their own statement, and offers no such program where the plan is a fence row, which no clause can take. An empty clause is correct only for serialized writers.",
   },
   {
     file: "backend/drizzle/engine/create-sql-backend.ts",
@@ -287,10 +303,10 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "backend/drizzle/sqlite.ts",
-    line: "resolveWriteFencePlan(fenceTarget),",
+    line: "const fencePlan = resolveWriteFencePlan(fenceTarget);",
     site: "J24",
     reason:
-      "The SQLite operation layer resolves the plan into its node-row lock plan (`resolveNodeRowLockPlan`); under engine-serialized (every bundled SQLite driver) it takes no node-row locks, so the closed node-delete program omits its leading lock slots, which would lock nothing. PostgreSQL resolves the same decision off J16's plan.",
+      "The SQLite operation layer resolves the plan into its node-row lock plan (`resolveNodeRowLockPlan`) and into whether it offers fused managed writes; under engine-serialized (every bundled SQLite driver) it takes no node-row locks, so the closed node-delete program omits its leading lock slots, which would lock nothing. PostgreSQL resolves the same decision off J16's plan.",
   },
   {
     file: "store/operations/node-operations.ts",
@@ -502,13 +518,13 @@ function scanSourceTree<T>(
   );
 }
 
-describe("T17 — resolveWriteFencePlan has exactly 32 call sites", () => {
+describe("T17 — resolveWriteFencePlan has exactly 34 call sites", () => {
   const found = scanSourceTree(scanForResolveCalls);
   const diff = diffAgainstInventory(found, CALL_SITES);
 
-  it("has exactly the 32 declared call sites, both directions", () => {
-    expect(found).toHaveLength(32);
-    expect(CALL_SITES).toHaveLength(32);
+  it("has exactly the 34 declared call sites, both directions", () => {
+    expect(found).toHaveLength(34);
+    expect(CALL_SITES).toHaveLength(34);
     const undeclaredReport = diff.undeclared.map(
       (site) => `${site.file}:${String(site.lineNumber)}  ${site.line}`,
     );

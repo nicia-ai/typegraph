@@ -22,6 +22,7 @@ import {
   sqliteContributions,
 } from "../src/backend/drizzle/ddl";
 import { BASE_CONTRIBUTION_OWNER } from "../src/backend/table-contribution";
+import { isNextBaseSchemaVersion } from "../src/utils/base-schema-version";
 
 function shapeDigest(
   contributions: ReturnType<
@@ -38,9 +39,15 @@ function shapeDigest(
 
 describe("base schema shape ratchet", () => {
   it("keeps the immutable release ledger contiguous", () => {
-    expect(BASE_SCHEMA_RELEASES.map((release) => release.version)).toEqual(
-      BASE_SCHEMA_RELEASES.map((_, index) => index + 1),
+    const versions: readonly number[] = BASE_SCHEMA_RELEASES.map(
+      (release) => release.version,
     );
+    expect(versions[0]).toBe(1);
+    for (const [index, version] of versions.slice(1).entries())
+      expect(
+        isNextBaseSchemaVersion(versions[index] ?? 0, version),
+        `${String(version)} must be the next minor or major version`,
+      ).toBe(true);
     expect(BASE_SCHEMA_RELEASES.at(-1)?.version).toBe(
       CURRENT_BASE_SCHEMA_VERSION,
     );

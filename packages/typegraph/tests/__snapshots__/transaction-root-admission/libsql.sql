@@ -179,7 +179,7 @@ INSERT INTO "tra_edge_claims" ( "graph_id", "axis", "key", "edge_id", "updated_a
 ### claimEdgeCardinalityBatch: fulfilled
 INSERT INTO "tra_edge_claims" ("graph_id", "axis", "key", "edge_id", "updated_at") VALUES (?, ?, ?, ?, ?) ON CONFLICT ("graph_id", "axis", "key") DO UPDATE SET "updated_at" = "tra_edge_claims"."updated_at" RETURNING "axis" as axis, "key" as key, "edge_id" as holder_edge_id
 ### purgeEdgeClaims: fulfilled
-DELETE FROM "tra_edge_claims" WHERE ( "graph_id", "axis", "key" ) IN ( SELECT "tra_edge_claims"."graph_id", "tra_edge_claims"."axis", "tra_edge_claims"."key" FROM "tra_edge_claims" WHERE "tra_edge_claims"."graph_id" = ? AND "tra_edge_claims"."edge_id" IN (?) ORDER BY "tra_edge_claims"."axis", "tra_edge_claims"."key" )
+DELETE FROM "tra_edge_claims" WHERE "graph_id" = ? AND "edge_id" IN (?)
 ### upsertFulltext: fulfilled
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = ?
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = ?

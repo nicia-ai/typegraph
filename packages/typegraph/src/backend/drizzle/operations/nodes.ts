@@ -17,6 +17,10 @@ import type {
   AtomicNodeResolvedUpdateEntry,
 } from "../../capabilities/atomic-mutation-program";
 import {
+  statementFormsOf,
+  type StatementTarget,
+} from "../../capabilities/statement-forms";
+import {
   type NodeSetUpdateFragments,
   nodeSetUpdateFragments,
 } from "../../node-set-update-bindings";
@@ -34,10 +38,7 @@ import type {
 } from "../../types";
 import { toDrizzleSql } from "../execution/types";
 import type { AtomicContributionEvidence } from "./contribution-evidence";
-import {
-  DIALECT_WRITES_IN_CTE,
-  verifiedWriteStatement,
-} from "./fused-program-statements";
+import { verifiedWriteStatement } from "./fused-program-statements";
 import {
   bindIds,
   type BoundIds,
@@ -435,7 +436,7 @@ export function buildInsertNodeNoReturn(
 /** The rows of a plain batch insert, in the order of `nodeColumnList`. */
 function nodeRowsToInsert(
   nodes: Tables["nodes"],
-  dialect: SqlDialect,
+  target: StatementTarget,
   params: readonly InsertNodeParams[],
   timestamp: string,
 ): SQL {
@@ -445,7 +446,7 @@ function nodeRowsToInsert(
       params.map((nodeParams) => ({ params: nodeParams })),
       timestamp,
     ),
-    dialect,
+    target,
   );
   if (given !== undefined) return given;
   const values = params.map((nodeParams) => {
@@ -460,14 +461,14 @@ function nodeRowsToInsert(
  */
 export function buildInsertNodesBatch(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   params: readonly InsertNodeParams[],
   timestamp: string,
 ): SQL {
   const { nodes } = tables;
   return sql`
     INSERT INTO ${nodes} (${nodeColumnList(nodes)})
-    ${nodeRowsToInsert(nodes, dialect, params, timestamp)}
+    ${nodeRowsToInsert(nodes, target, params, timestamp)}
   `;
 }
 
@@ -476,14 +477,14 @@ export function buildInsertNodesBatch(
  */
 export function buildInsertNodesBatchReturning(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   params: readonly InsertNodeParams[],
   timestamp: string,
 ): SQL {
   const { nodes } = tables;
   return sql`
     INSERT INTO ${nodes} (${nodeColumnList(nodes)})
-    ${nodeRowsToInsert(nodes, dialect, params, timestamp)}
+    ${nodeRowsToInsert(nodes, target, params, timestamp)}
     RETURNING *
   `;
 }
@@ -498,7 +499,7 @@ export function buildInsertNodesBatchReturning(
  */
 export function buildInsertNodesBatchWithSchemaFence(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   params: readonly InsertNodeParams[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -543,7 +544,7 @@ export function buildInsertNodesBatchWithSchemaFence(
           params.map((nodeParams) => ({ params: nodeParams })),
           timestamp,
         ),
-        dialect,
+        target,
       )}
     )
     INSERT INTO ${nodes} (${columns})
@@ -565,7 +566,7 @@ export function buildInsertNodesBatchWithSchemaFence(
  */
 function buildAtomicNodeWriteBatchWithSchemaFence(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   entries: readonly AtomicNodePostimageEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -683,7 +684,7 @@ function buildAtomicNodeWriteBatchWithSchemaFence(
         AND ${schemaVersions.isActive} = TRUE
       ${schemaLockClause}
     ), "input_rows" (${inputColumnList}) AS (
-      ${rowsOf(givenNodes(nodes, entries, timestamp), dialect)}
+      ${rowsOf(givenNodes(nodes, entries, timestamp), target)}
     )
     INSERT INTO ${nodes} AS ${sql.identifier(targetAlias)} (${columns})
     SELECT ${inputSelect}
@@ -709,7 +710,7 @@ function buildAtomicNodeWriteBatchWithSchemaFence(
 /** Schema-fenced create batch with caller-id resurrection semantics. */
 export function buildAtomicNodeBatchWithSchemaFence(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   entries: readonly AtomicNodeBatchEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -719,7 +720,7 @@ export function buildAtomicNodeBatchWithSchemaFence(
 ): SQL {
   return buildAtomicNodeWriteBatchWithSchemaFence(
     tables,
-    dialect,
+    target,
     entries,
     timestamp,
     schemaFence,
@@ -733,7 +734,7 @@ export function buildAtomicNodeBatchWithSchemaFence(
 /** Schema-fenced blind replacement: create missing, replace live, revive tombstones. */
 export function buildAtomicNodeReplacementBatchWithSchemaFence(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   entries: readonly AtomicNodeReplacementEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -742,7 +743,7 @@ export function buildAtomicNodeReplacementBatchWithSchemaFence(
 ): SQL {
   return buildAtomicNodeWriteBatchWithSchemaFence(
     tables,
-    dialect,
+    target,
     entries,
     timestamp,
     schemaFence,
@@ -1286,12 +1287,16 @@ function nodePreimagePredicate(
  * program form this deliberately has no schema fence: its caller already owns
  * the graph write transaction and may be capture-wrapped. The version count
  * gate still makes every replacement one all-or-nothing row transition.
+ *
+ * `rowLock` holds the complete version-eligible set before the count gate
+ * admits any update. Without it a writer that commits while the UPDATE waits
+ * takes its row out of the update alone; the caller refuses a partial result.
  */
 export function buildResolvedNodeUpdateBatch(
   tables: Tables,
   params: ResolvedNodeUpdateBatchParams,
   timestamp: string,
-  rowLockClause: SQL,
+  rowLock?: RowLockClause,
 ): SQL {
   const entries = params.entries;
   const first = entries[0];
@@ -1310,7 +1315,7 @@ export function buildResolvedNodeUpdateBatch(
        AND ${nodePreimagePredicate(nodeRowPreimageOperands(nodes), input.preimage)}
       WHERE ${nodes.deletedAt} IS NULL
       ORDER BY ${nodes.id}
-      ${rowLockClause}
+      ${rowLock?.() ?? sql.empty()}
     )
     ${updateNodesFromInput(
       nodes,
@@ -1344,7 +1349,7 @@ type NodePostimage = Readonly<{
  */
 function nodePostimageRows(
   nodes: Tables["nodes"],
-  dialect: SqlDialect,
+  target: StatementTarget,
   postimages: readonly NodePostimage[],
 ): Readonly<{ columns: SQL; query: SQL }> {
   const columns = [
@@ -1364,7 +1369,7 @@ function nodePostimageRows(
       columns.map((column) => quotedColumn(column)),
       sql`, `,
     ),
-    query: rowsOf({ table: nodes, columns, rows: () => rows }, dialect),
+    query: rowsOf({ table: nodes, columns, rows: () => rows }, target),
   };
 }
 
@@ -1386,7 +1391,7 @@ function nodePostimageRows(
  */
 export function buildAssertAtomicNodeMutationPostimages(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   creates: readonly AtomicNodePostimageEntry[],
   updates: readonly AtomicNodeResolvedUpdateEntry[],
   timestamp: string,
@@ -1411,7 +1416,7 @@ export function buildAssertAtomicNodeMutationPostimages(
   const expected = sql`${sql.identifier("expected_postimages")}`;
   const expectedColumn = (column: AnyColumn): SQL =>
     sql`${expected}.${quotedColumn(column)}`;
-  const expectedRows = nodePostimageRows(nodes, dialect, entries);
+  const expectedRows = nodePostimageRows(nodes, target, entries);
 
   return refuseIncompleteNodeWrite(
     nodes,
@@ -1558,17 +1563,17 @@ export function buildAssertAtomicNodeProjectionEvidence(
  * document is bound once.
  *
  * `undefined` for a dialect that cannot place a write inside a `WITH`
- * ({@link DIALECT_WRITES_IN_CTE}); the program then keeps its statements.
+ * ({@link StatementTarget}); the program then keeps its statements.
  */
 export function buildVerifiedNodeResolvedUpdate(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   entries: readonly AtomicNodeResolvedUpdateEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
 ): SQL | undefined {
-  if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
+  if (!statementFormsOf(target).writesInWith) return undefined;
   const { nodes } = tables;
   const guarded = guardedNodeUpdate(
     tables,
@@ -1606,12 +1611,13 @@ export function buildVerifiedNodeResolvedUpdate(
 /** Reads the asserted rows only while the same schema fence remains current. */
 export function buildReadAtomicNodeMutationPostimages(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   graphId: string,
   kind: string,
   ids: readonly string[],
   schemaFence: SchemaWriteFenceParams,
 ): SQL {
+  const { dialect } = statementFormsOf(target);
   const { nodes, schemaVersions } = tables;
   return sql`
     SELECT ${nodes}.*

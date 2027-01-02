@@ -1060,15 +1060,31 @@ export function buildTakeOverEdgeClaimGuarded(
  * The order holds within this statement. A purge whose edge ids span several
  * statements locks its rows first, across all of them, with
  * {@link buildLockEdgeClaimTargets}.
+ *
+ * Without row locks the DELETE has to name the edges itself. Read through a
+ * subquery they would be decided once, before the DELETE waits for a writer
+ * that is taking a claim over, and the new owner's claim would go with the old
+ * edge; PostgreSQL checks the DELETE's own predicate again on the row it gets.
  */
 export function buildPurgeEdgeClaims(
   tables: Tables,
-  params: PurgeEdgeClaimsParams,
   dialect: SqlDialect,
-  rowLockClause: SQL,
+  params: PurgeEdgeClaimsParams,
+  rowLock?: RowLockClause,
 ): SQL {
   const { edgeClaims } = tables;
   const claimsName = getTableName(edgeClaims);
+  const edgeIds = sql.join(
+    params.edgeIds.map((edgeId) => sql`${edgeId}`),
+    sql`, `,
+  );
+  if (rowLock === undefined) {
+    return sql`
+      DELETE FROM ${edgeClaims}
+      WHERE ${quotedColumn(edgeClaims.graphId)} = ${params.graphId}
+        AND ${quotedColumn(edgeClaims.edgeId)} IN (${edgeIds})
+    `;
+  }
   return sql`
     DELETE FROM ${edgeClaims}
     WHERE (
@@ -1082,12 +1098,9 @@ export function buildPurgeEdgeClaims(
         ${qualifiedColumn(claimsName, edgeClaims.key)}
       FROM ${edgeClaims}
       WHERE ${qualifiedColumn(claimsName, edgeClaims.graphId)} = ${params.graphId}
-        AND ${qualifiedColumn(claimsName, edgeClaims.edgeId)} IN (${sql.join(
-          params.edgeIds.map((edgeId) => sql`${edgeId}`),
-          sql`, `,
-        )})
+        AND ${qualifiedColumn(claimsName, edgeClaims.edgeId)} IN (${edgeIds})
       ORDER BY ${claimTargetOrder(tables, dialect)}
-      ${rowLockClause}
+      ${rowLock()}
     )
   `;
 }
@@ -1126,10 +1139,10 @@ export function buildReadEdgeClaimTargets(
  */
 export function buildLockEdgeClaimTargets(
   tables: Tables,
+  dialect: SqlDialect,
   graphId: string,
   targets: readonly Readonly<{ axis: string; key: string }>[],
-  dialect: SqlDialect,
-  rowLockClause: SQL,
+  rowLock: RowLockClause,
 ): SQL {
   const { edgeClaims } = tables;
   const claimsName = getTableName(edgeClaims);
@@ -1145,7 +1158,7 @@ export function buildLockEdgeClaimTargets(
         sql`, `,
       )})
     ORDER BY ${claimTargetOrder(tables, dialect)}
-    ${rowLockClause}
+    ${rowLock()}
   `;
 }
 

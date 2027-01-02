@@ -1570,7 +1570,8 @@ numbered privileged adoption lifecycle runs.
 
 `createVerifiedStore`, `assertSchemaCurrent`, and the DML-only graph-template
 APIs read this marker and throw `BaseSchemaMigrationError` when it is missing,
-stale, or newer than the running library. They never attempt repair. Every
+stale, or of a [later major version](#base-schema-versions-and-rolling-deploys)
+than the running library's. They never attempt repair. Every
 schema commit reads it too, so `store.evolve()`, `store.removeKinds()` and
 `withEvolvedTransaction()` on a store a plain `createStore` attached refuse
 the same way before writing, rather than committing a schema document onto a
@@ -1586,6 +1587,49 @@ a breaking graph-schema change while that edge kind has any physical rows,
 including tombstones. Export the affected edges, hard-delete them, publish the
 new schema, and import them again so every row receives a key under the new
 declaration.
+
+### Base-schema versions and rolling deploys
+
+Base-schema versions after 10 follow semver, as `major.minor`:
+
+| Change | What it does | A worker of the previous release |
+| ------ | ------------ | -------------------------------- |
+| Minor (10.0 to 10.1) | Adds a table or an index | Keeps opening, reading and writing the database, also on connections it already holds |
+| Major (10.1 to 11.0) | Anything else, for example a new column | Refuses to open the database, with `reason: "newer"` |
+
+A new column is a major change even when it is nullable. TypeGraph sends prepared statements that
+return whole rows, and PostgreSQL refuses to run one again after the columns of its table changed
+(`cached plan must not change result type`), so workers that are already connected would fail.
+
+A patch release of the package never changes the base schema. A minor or major release can, and its
+release notes name the new version.
+
+To deploy a release that raises the minor version without stopping workers:
+
+1. Run the migration: a privileged `createStoreWithSchema()` of the new release, or the published
+   DDL. Running workers and workers of the old release that start afterwards keep working.
+2. Replace the workers. The new release refuses a database that step 1 has not reached, so the
+   migration always comes first.
+
+Rolling the workers back is the same in reverse, and leaves the database as it is. For a major
+version, stop the old workers, migrate, then start the new ones.
+
+Creating an index on a large table blocks its writers until the index is built. Build it first with
+`CREATE INDEX CONCURRENTLY`, as the release's notes describe, to keep the workers writing.
+
+Three limits apply:
+
+- TypeGraph 0.78 and earlier open only the exact version they were built for. The first base-schema
+  change after them still needs the order of a major version when 0.78 workers are running.
+- An old worker does not maintain what it does not know. Wait until every worker runs the new release
+  before you use a feature that depends on the new storage. This matters most for `store.erase()`: an
+  older release cannot erase data from a table it has never heard of.
+- Cloning a [PostgreSQL working copy](/graph-merge/#postgresql-table-backed-working-copies) needs
+  a source at exactly the running release's version, because the clone copies every column.
+
+The marker stores one integer. Versions up to 10 are stored as they are, and later ones as
+`major * 1000 + minor`, so 10.1 is `10001` and 11.0 is `11000`. Externally managed DDL writes that
+integer, and `BaseSchemaMigrationError.details` reports it.
 
 ### Base-schema version 10: the erasure floor
 
@@ -2250,6 +2294,8 @@ can inspect the same object as `backend.capabilities`. The shape is:
 | `recursiveTraversal?.{supported,reason}`                                   | Whether the engine can compute a bounded transitive closure of a relation in one round trip — a recursive CTE, or a graph-native expansion operator. **Absent means supported** |
 | `dateIndexExpressions?`                                                    | Whether a declared index may read a date-typed property in a key, covering column or partial-index predicate. Every bundled backend declares `true`. `false` makes index materialization refuse such a declaration, and makes queries read an indexed date through the ordinary cast. **Absent means supported** |
 | `recordedCommit?` | How much of a history commit one statement may carry: `"per-step"`, `"atomic-clock"` (SQLite) or `"single-statement"` (PostgreSQL). Absent means `"per-step"` (see below) |
+| `writesInWith?` | Whether the engine runs an `INSERT`, `UPDATE` or `DELETE` inside a `WITH` clause. Absent means what the dialect has: yes on PostgreSQL, no on SQLite (see below) |
+| `rowsFromJson?` | Whether a batch write may read its rows from one JSON parameter through `json_populate_recordset`. Absent means what the dialect has: yes on PostgreSQL, no on SQLite (see below) |
 | `writeFence?.{mechanism,drain}`                                            | How this engine excludes concurrent writers, and how far a caller can drain a table lock — see [Write fence declaration](#write-fence-declaration-writefence) |
 
 `recordedCommit` is a promise about your engine, and TypeGraph does not probe for it. `"atomic-clock"` needs an `UPDATE`
@@ -2257,8 +2303,11 @@ that re-reads a row it waited for and supports `RETURNING`. `"single-statement"`
 `INSERT` and `UPDATE` inside `WITH`, all reading the snapshot the statement started with. A backend built from
 `createPostgresBackend()`, `buildPostgresEngineProfile()` or `POSTGRES_CAPABILITIES` inherits `"single-statement"`.
 If your PostgreSQL-compatible engine lacks those statements, declare `capabilities: { recordedCommit: "per-step" }`;
-otherwise history-enabled writes fail when they commit. The engine must also support `json_populate_recordset` over
-a table's row type, whatever you declare: batch inserts use it on every store.
+otherwise history-enabled writes fail when they commit.
+
+A PostgreSQL-compatible engine may also lack writes inside `WITH`, or `json_populate_recordset` over a table's row
+type. Declare `writesInWith: false` or `rowsFromJson: false`, and TypeGraph uses several statements, or binds every
+value on its own, instead. See [Declining a statement form](/backend-authoring#declining-a-statement-form).
 
 `expr.collect()` requires `orderedAggregates: true`. Bundled PostgreSQL supports it. Supported preparable synchronous
 SQLite clients and the dedicated async `createLibsqlBackend()` factory are probed when the backend
@@ -3449,6 +3498,8 @@ TypeGraph choosing separate query semantics per backend:
 | Durable edge match identity (`capabilities.durableEdgeMatchIdentity`) | ✓ bundled adapters | ✓ bundled adapters | Both dialects persist the same canonical key and use a unique database arbiter. A custom backend must satisfy the full capability contract above or leave the capability absent |
 | Managed node projection fusion                        | ✓ registered atomic bulk programs; singleton fallback | ✓ registered atomic bulk programs; singleton create fusion | Eligible node bulk creates and resolved updates group fulltext/vector transitions into the same atomic program as their row mutations on both dialects. PostgreSQL additionally fuses an eligible singleton generated-ID create into one SQL statement when every active strategy supplies an inserted-node builder |
 | Managed node claim fusion (`capabilities.atomicNodeInsertClaims`) | ✗ portable transactional fallback             | ✓ PostgreSQL/PGlite                        | SQLite keeps claim acquisition and insertion in the portable transaction. PostgreSQL transaction receivers fuse supported claim plans; a root non-transactional receiver is limited to exactly one generated-id, same-kind uniqueness claim with no other side effects |
+| Writes inside `WITH` (`capabilities.writesInWith`)    | ✗ several statements                                 | ✓, declinable                             | A PostgreSQL-dialect engine without them declares `false` and sends the same writes as several statements of one transaction. `tx.writeNodeUpsertBatch()` has no such form and throws `UnsupportedBackendCapabilityError` there, as on SQLite |
+| Batch rows as one JSON parameter (`capabilities.rowsFromJson`) | ✗ one parameter per value                   | ✓, declinable                             | A PostgreSQL-dialect engine without `json_populate_recordset` declares `false`. Batches are then split by the bind-parameter limit, as on SQLite |
 | Managed edge cardinality fusion                       | ✗ portable transactional fallback                    | ✓ PostgreSQL/PGlite transaction receivers | SQLite keeps its guarded claim and edge insert in the portable transaction. PostgreSQL can combine endpoint liveness, exactly one cardinality claim (source *or* target), and the insert in one statement after any required graph lock. An edge kind constraining **both** axes always takes the portable guarded-claim path on every engine — the fused command carries at most one claim per write in this version |
 | Atomic SQL transport (`capabilities.execution.atomicBatch`) | ✓ on certified D1/libSQL roots; otherwise `none` | ✓ on bundled recognized PostgreSQL drivers, including neon-http | `root` means the exact backend owns the atomic boundary; `session` means the exact object is already bound to an open transaction and the outer transaction owns commit/rollback. Both require identity-keyed executor registration. Neon HTTP uses its native transaction batch; session-capable `pg`, postgres-js, neon-serverless, and PGlite drivers can execute programs on one pinned Drizzle transaction. Unrecognized drivers remain `none`. A custom backend must pass the framework-agnostic conformance runner before opting in; omitted support keeps the portable path |
 | Eligible registered managed writes                    | ✓ bundled SQLite roots, including D1 and libSQL     | ✓ bundled PostgreSQL roots, including neon-http | Eligible singleton generated-ID nodes and `cardinality: "many"` edges use one authoritative create statement. Eligible node updates may carry fulltext/vector replacements; unconstrained non-durable-identity edge updates, direct edge deletes, and plain restricted node deletes use one authoritative read/gate plus one registered atomic mutation. Generated-, caller-, or mixed-ID node `bulkInsert`/`bulkCreate` batches compose supported multi-claim/cross-scope claim sets with projections in one schema-fenced native program; direct edge programs also maintain durable match identity and cardinality claims. Direct edge `bulkDelete` and plain restricted node `bulkDelete` use the same mutation profile. Eligible mixed `bulkUpsertById` sets, including node projections, use the profile on serverless roots and on exact bundled PostgreSQL transaction sessions; a generic derived backend still loses the evidence. A custom backend may opt in per family only after registering its exact transport and semantic executor. Unregistered or otherwise ineligible families, projected/identity-enabled node deletes, over-budget claimed members, cascade/disconnect deletes, and other managed writes retain the existing path |

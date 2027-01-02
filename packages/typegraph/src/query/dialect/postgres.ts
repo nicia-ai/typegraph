@@ -13,7 +13,6 @@ import { type JsonPointer, parseJsonPointer } from "../json-pointer";
 import { sql, type SqlFragment } from "../sql-fragment";
 import { applyAggregateFilter } from "./aggregate-filter";
 import { tsvectorStrategy } from "./fulltext-strategy";
-import { likeEscapeClause } from "./like-escape";
 import {
   decimalTextsDenoteOneValue,
   DOUBLE_OVERFLOW_BOUNDARY,
@@ -668,15 +667,13 @@ export const postgresDialect: BuiltinDialectAdapter = {
   // String Operations
   // ============================================================
 
+  // No `ESCAPE` clause: backslash is PostgreSQL's default (`./like-escape`).
   like(column, pattern) {
-    return sql`${column} LIKE ${pattern} ${likeEscapeClause}`;
+    return sql`${column} LIKE ${pattern}`;
   },
 
   ilike(column, pattern) {
-    // PostgreSQL has native ILIKE operator. Declaring backslash as the escape
-    // character is a no-op (it is the LIKE default) but keeps the emitted SQL
-    // identical in intent to SQLite, which has no default escape character.
-    return sql`${column} ILIKE ${pattern} ${likeEscapeClause}`;
+    return sql`${column} ILIKE ${pattern}`;
   },
 
   // ============================================================

@@ -224,6 +224,7 @@ import {
   TOMBSTONE_LOCKED_NODES_PARAMS_PER_ID,
 } from "./operations/node-delete-program";
 import { SCHEMA_FENCE_REFUSED } from "./operations/node-projections";
+import { type RowLockClause } from "./operations/shared";
 import {
   type BundledOperationStrategy,
   type CommonOperationStrategy,
@@ -2535,8 +2536,8 @@ export function createCommonOperationFamilies(
     : NO_NODE_ROW_LOCK_CLAUSES;
   const endpointLock = nodeRowLockClauses.edgeEndpoint;
 
-  /** The locks of a write of several edges; none where rows are not locked. */
-  const edgeRowLocks =
+  /** The locks a write of several rows takes; none where rows are not locked. */
+  const writeRowLocks =
     nodeRowLocks.kind === "row-lock" ? nodeRowLockClauses : undefined;
 
   /**
@@ -2548,7 +2549,7 @@ export function createCommonOperationFamilies(
     edges: readonly T[],
     idOf: (edge: T) => string,
   ): readonly T[] {
-    return edgeRowLocks === undefined ? edges : (
+    return writeRowLocks === undefined ? edges : (
         edges.toSorted((left, right) =>
           compareCodePoints(idOf(left), idOf(right)),
         )
@@ -4839,7 +4840,7 @@ export function createCommonOperationFamilies(
                   input,
                   timestamp,
                   atomicSchemaFenceLockClause,
-                  edgeRowLocks?.update,
+                  writeRowLocks?.update,
                 ),
                 maxBindParameters,
               );
@@ -4860,7 +4861,7 @@ export function createCommonOperationFamilies(
                 { ...input, ids },
                 timestamp,
                 atomicSchemaFenceLockClause,
-                edgeRowLocks?.update,
+                writeRowLocks?.update,
               ),
             ),
             cardinality: "many" as const,
@@ -4956,7 +4957,7 @@ export function createCommonOperationFamilies(
                     timestamp,
                     input.schemaFence,
                     atomicSchemaFenceLockClause,
-                    edgeRowLocks?.update,
+                    writeRowLocks?.update,
                   ),
                 ),
               compileVerifiedUpdate: (updates) =>
@@ -4967,7 +4968,7 @@ export function createCommonOperationFamilies(
                     timestamp,
                     input.schemaFence,
                     atomicSchemaFenceLockClause,
-                    edgeRowLocks?.update,
+                    writeRowLocks?.update,
                   ),
                   maxBindParameters,
                 ),
@@ -5096,7 +5097,7 @@ export function createCommonOperationFamilies(
                     timestamp,
                     input.schemaFence,
                     atomicSchemaFenceLockClause,
-                    edgeRowLocks?.update,
+                    writeRowLocks?.update,
                   ),
                 ),
               compileAssertion: (creates, updates) =>
@@ -5827,16 +5828,25 @@ export function createCommonOperationFamilies(
     // edge read does, so the edge-read chunk budget bounds it.
     const chunks = chunkArray(uniqueEdgeIds, batchConfig.getEdgesChunkSize);
     try {
-      // Each purge statement locks its own rows in claim-target order; locks
-      // are held to commit, so a purge spanning several statements locks
-      // every row first, in one order across all of them.
+      // Where this backend takes row locks, each purge statement locks its own
+      // rows in claim-target order; locks are held to commit, so a purge
+      // spanning several statements locks every row first, in one order across
+      // all of them.
       const lockOrder = operationStrategy.claimPurgeLockOrder;
-      if (chunks.length > 1 && lockOrder !== undefined) {
-        await lockClaimRowsInTargetOrder(graphId, chunks, lockOrder);
+      const rowLock = writeRowLocks?.delete;
+      if (
+        chunks.length > 1 &&
+        lockOrder !== undefined &&
+        rowLock !== undefined
+      ) {
+        await lockClaimRowsInTargetOrder(graphId, chunks, lockOrder, rowLock);
       }
       for (const chunk of chunks) {
         await execution.execRun(
-          operationStrategy.buildPurgeEdgeClaims({ graphId, edgeIds: chunk }),
+          operationStrategy.buildPurgeEdgeClaims(
+            { graphId, edgeIds: chunk },
+            rowLock,
+          ),
         );
       }
     } catch (error) {
@@ -5859,6 +5869,7 @@ export function createCommonOperationFamilies(
     graphId: string,
     chunks: readonly (readonly string[])[],
     lockOrder: NonNullable<CommonOperationStrategy["claimPurgeLockOrder"]>,
+    rowLock: RowLockClause,
   ): Promise<void> {
     const targets: { axis: string; key: string }[] = [];
     for (const chunk of chunks) {
@@ -5880,7 +5891,7 @@ export function createCommonOperationFamilies(
     );
     for (const run of chunkArray(ordered, targetChunkSize)) {
       await execution.execAll(
-        lockOrder.buildLockEdgeClaimTargets(graphId, run),
+        lockOrder.buildLockEdgeClaimTargets(graphId, run, rowLock),
       );
     }
   }
@@ -6372,46 +6383,58 @@ export function createCommonOperationFamilies(
           return updateNodeAsync(query);
         },
 
-        async updateResolvedNodesBatch(
-          params: ResolvedNodeUpdateBatchParams,
-        ): Promise<readonly NodeRow[]> {
-          if (params.entries.length === 0) return [];
-          const first = requireDefined(params.entries[0]);
-          if (
-            !resolvedNodeUpdateBatchFitsBindBudget(
-              params.entries.length,
-              maxBindParameters,
-            )
-          ) {
-            throw new ConfigurationError(
-              "Resolved node update batch exceeds the backend bind-parameter budget",
-              {
-                operation: "updateResolvedNodesBatch",
-                capability: "maxBindParameters",
-                maxBindParameters,
-              },
-            );
-          }
-          if (
-            params.entries.some(
-              (entry) =>
-                entry.graphId !== first.graphId || entry.kind !== first.kind,
-            ) ||
-            new Set(params.entries.map((entry) => entry.id)).size !==
-              params.entries.length
-          ) {
-            throw new ConfigurationError(
-              "Resolved node update batches require distinct ids from one graph and kind",
-              { operation: "updateResolvedNodesBatch", kind: first.kind },
-            );
-          }
-          const query = operationStrategy.buildResolvedNodeUpdateBatch(
-            params,
-            nowIso(),
-          );
-          const rows = await execution.execAll<Record<string, unknown>>(query);
-          return rows.map((row) => rowMappers.toNodeRow(row));
-        },
+        // All-or-nothing: every row has to hold what was read before any is
+        // written. Only row locks (or writers that run one at a time) keep a
+        // row from changing while the statement waits for another, so a backend
+        // whose fence rows stand in for them offers no such member, and the
+        // store writes row by row.
+        ...(nodeRowLocks.kind === "fence-row" ?
+          {}
+        : {
+            async updateResolvedNodesBatch(
+              params: ResolvedNodeUpdateBatchParams,
+            ): Promise<readonly NodeRow[]> {
+              if (params.entries.length === 0) return [];
+              const first = requireDefined(params.entries[0]);
+              if (
+                !resolvedNodeUpdateBatchFitsBindBudget(
+                  params.entries.length,
+                  maxBindParameters,
+                )
+              ) {
+                throw new ConfigurationError(
+                  "Resolved node update batch exceeds the backend bind-parameter budget",
+                  {
+                    operation: "updateResolvedNodesBatch",
+                    capability: "maxBindParameters",
+                    maxBindParameters,
+                  },
+                );
+              }
+              if (
+                params.entries.some(
+                  (entry) =>
+                    entry.graphId !== first.graphId ||
+                    entry.kind !== first.kind,
+                ) ||
+                new Set(params.entries.map((entry) => entry.id)).size !==
+                  params.entries.length
+              ) {
+                throw new ConfigurationError(
+                  "Resolved node update batches require distinct ids from one graph and kind",
+                  { operation: "updateResolvedNodesBatch", kind: first.kind },
+                );
+              }
+              const query = operationStrategy.buildResolvedNodeUpdateBatch(
+                params,
+                nowIso(),
+                writeRowLocks?.update,
+              );
+              const rows =
+                await execution.execAll<Record<string, unknown>>(query);
+              return rows.map((row) => rowMappers.toNodeRow(row));
+            },
+          }),
 
         updateNodeSet: async (
           params: UpdateNodeSetParams,
@@ -6540,7 +6563,7 @@ export function createCommonOperationFamilies(
           params.graphId,
           params.kind,
           params.id,
-          edgeRowLocks?.delete,
+          writeRowLocks?.delete,
         );
         const removedEdges = await execution.execAll<{ id: string }>(
           deleteEdgesQuery,
@@ -6607,7 +6630,7 @@ export function createCommonOperationFamilies(
                   params.graphId,
                   params.kind,
                   chunk,
-                  edgeRowLocks?.delete,
+                  writeRowLocks?.delete,
                 ),
               );
               const chunkEdgeIds = removedEdges.map((row) => row.id);
@@ -6754,7 +6777,7 @@ export function createCommonOperationFamilies(
               ...(params.kind === undefined ? {} : { kind: params.kind }),
             },
             timestamp,
-            edgeRowLocks?.update,
+            writeRowLocks?.update,
           );
           await execution.execRun(query);
         }
@@ -6779,7 +6802,7 @@ export function createCommonOperationFamilies(
               ids: chunk,
               ...(params.kind === undefined ? {} : { kind: params.kind }),
             },
-            edgeRowLocks?.delete,
+            writeRowLocks?.delete,
           );
           const removed = await execution.execAll<{ id: string }>(query);
           for (const row of removed) removedIds.push(row.id);

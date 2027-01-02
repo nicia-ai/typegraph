@@ -45,6 +45,13 @@ type CycleVertex = Readonly<{
 
 type CycleHop = Readonly<{
   identity: PathEdge;
+  /**
+   * Second-smallest distinct physical edge for the same `(source, target)` pair,
+   * when one exists. Used to form an edge-simple 2-cycle when both directions
+   * share the same primary physical edge (for example, under self-inverse
+   * `inverseOf(peer, peer)` with a second parallel or reverse edge).
+   */
+  alternateIdentity: PathEdge | undefined;
   target: CycleVertex;
 }>;
 
@@ -134,7 +141,7 @@ export function enumerateElementaryCycles(
 
     const stack: SearchFrame[] = [];
     const pathNodes = new Set<CycleVertex>();
-    const pathEdges: PathEdge[] = [];
+    const pathHops: CycleHop[] = [];
     let returnDistances: ReadonlyMap<CycleVertex, number> | undefined;
 
     function enter(node: CycleVertex, outgoing = node.outgoing): void {
@@ -149,16 +156,19 @@ export function enumerateElementaryCycles(
       if (edge.done) {
         stack.pop();
         pathNodes.delete(frame.node);
-        pathEdges.pop();
+        pathHops.pop();
         continue;
       }
 
       spendSteps(1);
-      const { identity, target } = edge.value;
+      const hop = edge.value;
+      const { target } = hop;
       const bound = searchBound();
       if (target === start) {
         const length = stack.length;
         if (length > bound) continue;
+        const cycleEdges = resolveCycleEdges(pathHops, hop);
+        if (cycleEdges === undefined) continue;
         if (cycleCount === maxCycles && length >= longestKeptLength()) {
           // Equal length found later is canonically later: it is the cut.
           truncated = true;
@@ -170,7 +180,7 @@ export function enumerateElementaryCycles(
         spendSteps(length - 1);
         keep({
           nodes: stack.map(({ node }) => node.identity),
-          edges: [...pathEdges, identity],
+          edges: cycleEdges,
           length,
         });
         continue;
@@ -190,7 +200,7 @@ export function enumerateElementaryCycles(
       // already on the path. Pruning here preserves the order of all cycles.
       if (distance !== undefined && stack.length + distance <= bound) {
         enter(target);
-        pathEdges.push(identity);
+        pathHops.push(hop);
       }
     }
     if (maxLength > 1) retireCycleVertex(start);
@@ -265,24 +275,46 @@ function buildCycleVertices(nodes: Iterable<WorkingNode>): CycleVertex[] {
 
     for (const node of component) {
       const source = requireDefined(vertices.get(node));
-      const representativeHops = new Map<WorkingNode, WorkingEdge>();
+      const representativeHops = new Map<
+        WorkingNode,
+        { primary: WorkingEdge; alternate: WorkingEdge | undefined }
+      >();
       for (const edge of node.outgoing) {
         if (!vertices.has(edge.target)) continue;
         const existing = representativeHops.get(edge.target);
-        if (
-          existing === undefined ||
-          (compareCodePoints(edge.identity.id, existing.identity.id) ||
-            compareCodePoints(edge.identity.kind, existing.identity.kind)) < 0
+        if (existing === undefined) {
+          representativeHops.set(edge.target, {
+            primary: edge,
+            alternate: undefined,
+          });
+          continue;
+        }
+        if (isSamePhysicalEdge(edge.identity, existing.primary.identity)) {
+          continue;
+        }
+        if (compareEdges(edge.identity, existing.primary.identity) < 0) {
+          existing.alternate = existing.primary;
+          existing.primary = edge;
+        } else if (
+          existing.alternate === undefined ||
+          compareEdges(edge.identity, existing.alternate.identity) < 0
         ) {
-          representativeHops.set(edge.target, edge);
+          existing.alternate = edge;
         }
       }
       const hops = [...representativeHops.values()].toSorted((left, right) =>
-        compareNodes(left.target.identity, right.target.identity),
+        compareNodes(
+          left.primary.target.identity,
+          right.primary.target.identity,
+        ),
       );
-      for (const edge of hops) {
-        const target = requireDefined(vertices.get(edge.target));
-        const hop = { identity: edge.identity, target };
+      for (const { primary, alternate } of hops) {
+        const target = requireDefined(vertices.get(primary.target));
+        const hop: CycleHop = {
+          identity: primary.identity,
+          alternateIdentity: alternate?.identity,
+          target,
+        };
         source.outgoing.push(hop);
         if (target === source) {
           target.selfLoop = hop;
@@ -294,6 +326,47 @@ function buildCycleVertices(nodes: Iterable<WorkingNode>): CycleVertex[] {
     }
   }
   return starts;
+}
+
+function isSamePhysicalEdge(left: PathEdge, right: PathEdge): boolean {
+  return left.id === right.id && left.kind === right.kind;
+}
+
+function compareEdges(left: PathEdge, right: PathEdge): number {
+  return (
+    compareCodePoints(left.id, right.id) ||
+    compareCodePoints(left.kind, right.kind)
+  );
+}
+
+/**
+ * Resolves the physical edge sequence for a candidate elementary cycle,
+ * excluding any 2-cycle that would reuse the same physical edge twice (such as
+ * traversing one `inverseOf(peer, peer)` edge forward and backward).
+ *
+ * Self-loops (length 1) use their edge once and are kept. Cycles of length >= 3
+ * visit distinct unordered vertex pairs, so every hop is necessarily a distinct
+ * physical edge. For length 2, picks the lexicographically smallest pair of
+ * distinct physical edges from the two hops' primary/alternate candidates.
+ */
+function resolveCycleEdges(
+  pathHops: readonly CycleHop[],
+  closingHop: CycleHop,
+): readonly PathEdge[] | undefined {
+  if (pathHops.length !== 1) {
+    return [...pathHops.map((hop) => hop.identity), closingHop.identity];
+  }
+  const firstHop = requireDefined(pathHops[0]);
+  if (!isSamePhysicalEdge(firstHop.identity, closingHop.identity)) {
+    return [firstHop.identity, closingHop.identity];
+  }
+  if (closingHop.alternateIdentity !== undefined) {
+    return [firstHop.identity, closingHop.alternateIdentity];
+  }
+  if (firstHop.alternateIdentity !== undefined) {
+    return [firstHop.alternateIdentity, closingHop.identity];
+  }
+  return undefined;
 }
 
 function compareNodes(left: PathNode, right: PathNode): number {

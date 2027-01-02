@@ -123,7 +123,10 @@ import {
 } from "../capabilities/declarations";
 import { downgradeAtomicBatch } from "../capabilities/execution";
 import { resolveNodeRowLockPlan } from "../capabilities/node-row-lock-plan";
-import { markSchemaFencedInsertEligibleUnderFence } from "../capabilities/schema-fenced-insert";
+import {
+  markSchemaFencedInsertEligibleUnderFence,
+  statementCarriesSchemaFence,
+} from "../capabilities/schema-fenced-insert";
 import {
   markFirstPartyFactory,
   registerFirstPartyProfile,
@@ -1206,6 +1209,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
     (context: SqliteOperationContext) => {
       const { executionAdapter } = context;
       const { execAll, execGet, execGetSync, execRun } = context.helpers();
+      const fencePlan = resolveWriteFencePlan(fenceTarget);
       return createCommonOperationFamilies(
         buildCommonOperationOptions({
           batchConfig,
@@ -1228,10 +1232,9 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
             toSchemaVersionRow,
             toUniqueRow,
           },
-          schemaFenceLockClause: sql.raw(""),
-          nodeRowLocks: resolveNodeRowLockPlan(
-            resolveWriteFencePlan(fenceTarget),
-          ),
+          schemaFenceLockClause:
+            statementCarriesSchemaFence(fencePlan) ? sql.raw("") : undefined,
+          nodeRowLocks: resolveNodeRowLockPlan(fencePlan),
           getContributionMaterializer: () => materializerOf(context),
           fusion: { atomicProgramsAtTransactionScope: false },
         }),

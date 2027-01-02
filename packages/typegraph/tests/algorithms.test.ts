@@ -9,7 +9,14 @@ import { sql as drizzleSql } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { defineEdge, defineGraph, defineNode } from "../src";
+import {
+  defineEdge,
+  defineGraph,
+  defineNode,
+  implies,
+  inverseOf,
+  subClassOf,
+} from "../src";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import type {
@@ -2698,6 +2705,32 @@ describe("store.algorithms", () => {
       ).rejects.toBeInstanceOf(ConfigurationError);
     });
 
+    it("refuses resolveIdentity outside current mode including asOf", async () => {
+      await expect(
+        store.algorithms.reachable(ids.alice, {
+          edges: ["knows"],
+          temporalMode: "asOf",
+          asOf: "2025-01-01T00:00:00.000Z",
+          resolveIdentity: true,
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+      await expect(
+        store.algorithms.shortestPath(ids.alice, ids.bob, {
+          edges: ["knows"],
+          temporalMode: "asOf",
+          asOf: "2025-01-01T00:00:00.000Z",
+          resolveIdentity: true,
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+      await expect(
+        store.algorithms.degree(ids.alice, {
+          edges: ["knows"],
+          temporalMode: "includeEnded",
+          resolveIdentity: true,
+        }),
+      ).rejects.toBeInstanceOf(ConfigurationError);
+    });
+
     it("rejects malformed workingMemory values across iterative algorithms", async () => {
       // SET LOCAL work_mem cannot take arbitrary text, so the option accepts
       // only <digits><kB|MB|GB> — no spaces, fractions, lowercase units, or
@@ -3391,6 +3424,396 @@ describe("store.algorithms temporal behavior", () => {
         excludeSource: true,
       });
       expect(reached.map((row) => row.id)).toContain(b.id);
+    });
+  });
+
+  describe("semantic options (expand, expansion, resolveIdentity)", () => {
+    it("shares one KindRegistry fixpoint closure between traverse(expand: 'all') and algorithms while keeping expand modes distinct", async () => {
+      const Item = defineNode("Item", {
+        schema: z.object({ name: z.string() }),
+      });
+      const edgeA = defineEdge("edgeA", { schema: z.object({}) });
+      const edgeB = defineEdge("edgeB", { schema: z.object({}) });
+      const edgeC = defineEdge("edgeC", { schema: z.object({}) });
+      const edgeD = defineEdge("edgeD", { schema: z.object({}) });
+
+      const closureGraph = defineGraph({
+        id: "algorithms_edge_closure_fixpoint",
+        nodes: { Item: { type: Item } },
+        edges: {
+          edgeA: { type: edgeA, from: [Item], to: [Item] },
+          edgeB: { type: edgeB, from: [Item], to: [Item] },
+          edgeC: { type: edgeC, from: [Item], to: [Item] },
+          edgeD: { type: edgeD, from: [Item], to: [Item] },
+        },
+        ontology: [
+          inverseOf(edgeA, edgeB),
+          implies(edgeC, edgeB),
+          inverseOf(edgeC, edgeD),
+        ],
+      });
+
+      const closureBackend = createTestBackend();
+      const closureStore = createStore(closureGraph, closureBackend, {
+        queryDefaults: {
+          traversalExpansion: "all",
+          expansion: "subclasses",
+        },
+      });
+      const x = await closureStore.nodes.Item.create(
+        { name: "X" },
+        { id: "x" },
+      );
+      const y = await closureStore.nodes.Item.create(
+        { name: "Y" },
+        { id: "y" },
+      );
+      const zNode = await closureStore.nodes.Item.create(
+        { name: "Z" },
+        { id: "z" },
+      );
+      // One D edge (x -> y) reachable from A only after 2nd inverse step:
+      // A <--inv--> B <--imp-- C <--inv--> D
+      await closureStore.edges.edgeD.create(x, y, {});
+      // One B edge (z -> x) reachable from A in a single inverse step:
+      await closureStore.edges.edgeB.create(zNode, x, {});
+
+      // Query builder traverse("edgeA", { expand: "all" }) now reaches both y (via D) and z (via B).
+      const traversedAll = await closureStore
+        .query()
+        .from("Item", "src")
+        .whereNode("src", (source) => source.id.eq("x"))
+        .traverse("edgeA", "e", { expand: "all" })
+        .to("Item", "dst")
+        .select((ctx) => ctx.dst.id)
+        .execute();
+      expect([...traversedAll].toSorted()).toEqual(["y", "z"]);
+
+      // Algorithms default to expand: "none" (do NOT inherit queryDefaults.traversalExpansion).
+      expect(
+        await closureStore.algorithms.neighbors(x, { edges: ["edgeA"] }),
+      ).toEqual([]);
+
+      // expand: "implying" never flips direction.
+      expect(
+        await closureStore.algorithms.neighbors(x, {
+          edges: ["edgeA"],
+          expand: "implying",
+        }),
+      ).toEqual([]);
+
+      // expand: "inverse" stays a single inverse step (reaches z via B, NOT y via D).
+      const inverseNeighbors = await closureStore.algorithms.neighbors(x, {
+        edges: ["edgeA"],
+        expand: "inverse",
+      });
+      expect(inverseNeighbors.map((row) => row.id)).toEqual(["z"]);
+
+      // expand: "all" runs full fixpoint and matches traverse("edgeA", { expand: "all" }).
+      const allNeighbors = await closureStore.algorithms.neighbors(x, {
+        edges: ["edgeA"],
+        expand: "all",
+      });
+      expect(allNeighbors.map((row) => row.id).toSorted()).toEqual(["y", "z"]);
+    });
+
+    it("resolves expand, expansion, and indexed identity classes across algorithms and refuses invalid options", async () => {
+      const Entity = defineNode("Entity", {
+        schema: z.object({ name: z.string() }),
+      });
+      const Engineer = defineNode("Engineer", {
+        schema: z.object({ name: z.string() }),
+      });
+      const mentors = defineEdge("mentors", { schema: z.object({}) });
+      const mentoredBy = defineEdge("mentoredBy", { schema: z.object({}) });
+
+      const semanticGraph = defineGraph({
+        id: "algorithms_semantic_core",
+        nodes: {
+          Entity: { type: Entity },
+          Person: { type: Person },
+          Engineer: { type: Engineer },
+        },
+        edges: {
+          knows: {
+            type: knows,
+            from: [Entity, Person, Engineer],
+            to: [Entity, Person, Engineer],
+          },
+          mentors: {
+            type: mentors,
+            from: [Entity, Person, Engineer],
+            to: [Entity, Person, Engineer],
+          },
+          mentoredBy: {
+            type: mentoredBy,
+            from: [Entity, Person, Engineer],
+            to: [Entity, Person, Engineer],
+          },
+        },
+        ontology: [
+          subClassOf(Person, Entity),
+          subClassOf(Engineer, Person),
+          implies(mentors, knows),
+          inverseOf(mentoredBy, mentors),
+        ],
+        identity: { sameIdAcrossKinds: "ignore" },
+      });
+
+      const semBackend = createTestBackend();
+      const semStore = createStore(semanticGraph, semBackend, {
+        queryDefaults: {
+          expansion: "subclasses",
+          traversalExpansion: "all",
+        },
+      });
+      const a = await semStore.nodes.Person.create(
+        { name: "Alice" },
+        { id: "a" },
+      );
+      const aAlias = await semStore.nodes.Engineer.create(
+        { name: "Alice Alias" },
+        { id: "a_alias" },
+      );
+      const b = await semStore.nodes.Engineer.create(
+        { name: "Bob" },
+        { id: "b" },
+      );
+      const c = await semStore.nodes.Person.create(
+        { name: "Carol" },
+        { id: "c" },
+      );
+
+      // b --mentoredBy--> aAlias (inverseOf mentors -> logical aAlias -> b)
+      // b --knows--> c
+      await semStore.edges.mentoredBy.create(b, aAlias, {});
+      await semStore.edges.knows.create(b, c, {});
+      await semStore.identity.assertSame(a, aAlias);
+
+      // Without resolveIdentity, a cannot reach c; with expand: "all" + resolveIdentity, a -> b -> c!
+      expect(
+        await semStore.algorithms.canReach(a, c, {
+          edges: ["knows"],
+          expand: "all",
+        }),
+      ).toBe(false);
+      expect(
+        await semStore.algorithms.canReach(a, c, {
+          edges: ["knows"],
+          expand: "all",
+          resolveIdentity: true,
+        }),
+      ).toBe(true);
+
+      const path = await semStore.algorithms.shortestPath(a, c, {
+        edges: ["knows"],
+        expand: "all",
+        resolveIdentity: true,
+      });
+      expect(path?.depth).toBe(2);
+      // Canonical class representative for {("Engineer", "a_alias"), ("Person", "a")} is ("Engineer", "a_alias").
+      expect(path?.nodes.map((node) => node.id)).toEqual(["a_alias", "b", "c"]);
+
+      expect(
+        await semStore.algorithms.degree(a, {
+          edges: ["knows"],
+          direction: "out",
+          expand: "all",
+          resolveIdentity: true,
+        }),
+      ).toBe(1);
+
+      // nodeKinds defaults to expansion: "exact" (does NOT inherit queryDefaults.expansion).
+      const exactWcc = await semStore.algorithms.weaklyConnectedComponents({
+        edges: ["knows"],
+        nodeKinds: ["Entity"],
+      });
+      expect(exactWcc).toEqual([]);
+
+      // expansion: "subclasses" expands Entity -> {Entity, Person, Engineer}.
+      const subclassWcc = await semStore.algorithms.weaklyConnectedComponents({
+        edges: ["knows"],
+        expand: "all",
+        nodeKinds: ["Entity"],
+        expansion: "subclasses",
+        resolveIdentity: true,
+      });
+      expect(subclassWcc).toHaveLength(3);
+      expect(new Set(subclassWcc.map((row) => row.componentId)).size).toBe(1);
+
+      // Refusals: expansion: "narrower", expansion: "subclasses" without nodeKinds, and swapped values.
+      await expect(
+        semStore.algorithms.pageRank({
+          edges: ["knows"],
+          nodeKinds: ["Entity"],
+          expansion: "narrower" as never,
+        }),
+      ).rejects.toThrow(ConfigurationError);
+      await expect(
+        semStore.algorithms.pageRank({
+          edges: ["knows"],
+          expansion: "subclasses",
+        }),
+      ).rejects.toThrow(ConfigurationError);
+      await expect(
+        semStore.algorithms.neighbors(a, {
+          edges: ["knows"],
+          expand: "subclasses" as never,
+        }),
+      ).rejects.toThrow(ConfigurationError);
+      await expect(
+        semStore.algorithms.pageRank({
+          edges: ["knows"],
+          nodeKinds: ["Entity"],
+          expansion: "all" as never,
+        }),
+      ).rejects.toThrow(ConfigurationError);
+
+      // resolveIdentity + asOf is strictly refused
+      await expect(
+        semStore.algorithms.pageRank({
+          edges: ["knows"],
+          resolveIdentity: true,
+          temporalMode: "asOf",
+          asOf: BEFORE,
+        }),
+      ).rejects.toThrow(ConfigurationError);
+    });
+
+    it("excludes single-physical-edge 2-cycles under self-inverse expansion while keeping real two-edge 2-cycles and self-loops", async () => {
+      const PeerNode = defineNode("PeerNode", {
+        schema: z.object({ name: z.string() }),
+      });
+      const peer = defineEdge("peer", { schema: z.object({}) });
+      const specialPeer = defineEdge("specialPeer", { schema: z.object({}) });
+      const peerGraph = defineGraph({
+        id: "self_inverse_cycles",
+        nodes: { PeerNode: { type: PeerNode } },
+        edges: {
+          peer: { type: peer, from: [PeerNode], to: [PeerNode] },
+          specialPeer: {
+            type: specialPeer,
+            from: [PeerNode],
+            to: [PeerNode],
+          },
+        },
+        ontology: [inverseOf(peer, peer), implies(specialPeer, peer)],
+      });
+
+      const localBackend = createTestBackend();
+      const localStore = createStore(peerGraph, localBackend);
+      const a = await localStore.nodes.PeerNode.create(
+        { name: "A" },
+        { id: "a" },
+      );
+      const b = await localStore.nodes.PeerNode.create(
+        { name: "B" },
+        { id: "b" },
+      );
+      const c = await localStore.nodes.PeerNode.create(
+        { name: "C" },
+        { id: "c" },
+      );
+      const d = await localStore.nodes.PeerNode.create(
+        { name: "D" },
+        { id: "d" },
+      );
+
+      // Single physical peer edge between a and b: NOT a real 2-cycle.
+      await localStore.edges.peer.create(a, b, {}, { id: "e-ab" });
+      for (const expand of ["inverse", "all"] as const) {
+        const singleEdgeResult = await localStore.algorithms.findCycles({
+          edges: ["peer"],
+          expand,
+          maxCycles: 1,
+        });
+        expect(singleEdgeResult).toEqual({ cycles: [], truncated: false });
+      }
+      // SCC still reports mutual reachability (hasCycle: true) for {a, b}.
+      const scc = await localStore.algorithms.stronglyConnectedComponents({
+        edges: ["peer"],
+        expand: "inverse",
+        cyclesOnly: true,
+      });
+      expect(
+        scc.map((row) => ({ id: row.id, hasCycle: row.hasCycle })),
+      ).toEqual([
+        { id: "a", hasCycle: true },
+        { id: "b", hasCycle: true },
+      ]);
+
+      // Excluded single-edge 2-cycles must not consume maxCycles or set truncated.
+      await localStore.edges.peer.create(c, c, {}, { id: "e-cc" });
+      const withLoop = await localStore.algorithms.findCycles({
+        edges: ["peer"],
+        expand: "all",
+        maxCycles: 1,
+      });
+      expect(withLoop).toEqual({
+        cycles: [
+          {
+            nodes: [{ id: "c", kind: "PeerNode" }],
+            edges: [{ id: "e-cc", kind: "peer" }],
+            length: 1,
+          },
+        ],
+        truncated: false,
+      });
+
+      // Adding a second physical edge between a and b creates a real 2-cycle with distinct edges.
+      await localStore.edges.peer.create(b, a, {}, { id: "e-ba" });
+      const twoEdge = await localStore.algorithms.findCycles({
+        edges: ["peer"],
+        expand: "inverse",
+      });
+      expect(twoEdge.truncated).toBe(false);
+      expect(twoEdge.cycles).toEqual([
+        {
+          nodes: [{ id: "c", kind: "PeerNode" }],
+          edges: [{ id: "e-cc", kind: "peer" }],
+          length: 1,
+        },
+        {
+          nodes: [
+            { id: "a", kind: "PeerNode" },
+            { id: "b", kind: "PeerNode" },
+          ],
+          edges: [
+            { id: "e-ab", kind: "peer" },
+            { id: "e-ba", kind: "peer" },
+          ],
+          length: 2,
+        },
+      ]);
+
+      // Asymmetric case: e-01 (peer, d -> c) is bidirectional via inverseOf(peer, peer),
+      // while e-02 (specialPeer, c -> d) is queried alongside peer with expand: "inverse"
+      // so specialPeer has no inverse and goes only c -> d. With e-01 < e-02,
+      // c -> d has [primary: e-01, alternate: e-02] and d -> c has only [primary: e-01],
+      // so findCycles must resolve the real 2-cycle to [e-02, e-01].
+      await localStore.edges.peer.create(d, c, {}, { id: "e-01" });
+      await localStore.edges.specialPeer.create(c, d, {}, { id: "e-02" });
+      const asymmetric = await localStore.algorithms.findCycles({
+        edges: ["peer", "specialPeer"],
+        expand: "inverse",
+      });
+      const cdCycle = asymmetric.cycles.find(
+        (cycle) =>
+          cycle.length === 2 &&
+          cycle.nodes[0]?.id === "c" &&
+          cycle.nodes[1]?.id === "d",
+      );
+      expect(cdCycle).toEqual({
+        nodes: [
+          { id: "c", kind: "PeerNode" },
+          { id: "d", kind: "PeerNode" },
+        ],
+        edges: [
+          { id: "e-02", kind: "specialPeer" },
+          { id: "e-01", kind: "peer" },
+        ],
+        length: 2,
+      });
     });
   });
 });
