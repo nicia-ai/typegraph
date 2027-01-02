@@ -115,6 +115,7 @@ import {
   isDriverRollbackReport,
   isPostgresFailedTransactionError,
   isTransactionOutcomeUnknown,
+  leavesStatementOutcomeOpen,
 } from "../../../utils/sql-errors";
 import {
   type NativeTransactionReleasePort,
@@ -275,13 +276,25 @@ interface AttemptEvidence {
    */
   firstEngineError: unknown;
   /**
-   * The failure the transaction is aborted by, while it is aborted: the first
-   * one since a statement last succeeded, as an aborted transaction accepts
-   * nothing but a rollback. `undefined` once it recovered.
+   * The failure the replies say the transaction is aborted by: the first one
+   * since a statement last succeeded, as an aborted transaction accepts
+   * nothing but a rollback. `undefined` once it recovered, and once the answer
+   * to a statement was lost: that statement may have been the rollback to a
+   * savepoint, or the `COMMIT`.
    */
   abortedBy: Readonly<{ conflict: boolean }> | undefined;
+  /**
+   * Whether the body rejected and what ended the attempt is settled: the
+   * driver's own `ROLLBACK` and its outcome say nothing about it.
+   */
+  concluded: boolean;
   /** Every failure a statement settled with, by identity. */
   readonly failures: WeakSet<object>;
+  /**
+   * The failures that may be the lost answer to the `COMMIT`: an answer went
+   * missing after the attempt was handed to its driver.
+   */
+  readonly lostAfterHandOff: WeakSet<object>;
   /** Whether the attempt's work was done and it was handed back to its driver to commit. */
   handedToDriver: boolean;
   /**
@@ -333,8 +346,14 @@ function createStatementObserver(
       evidence.statements = (evidence.statements ?? 0) + 1;
     },
     failed(error) {
+      if (evidence.concluded) return;
+      const answerLost = leavesStatementOutcomeOpen(error);
+      if (answerLost) evidence.abortedBy = undefined;
       if (typeof error === "object" && error !== null) {
         evidence.failures.add(error);
+        if (answerLost && evidence.commitReply.armed) {
+          evidence.lostAfterHandOff.add(error);
+        }
       }
       if (!carriesEngineSqlState(error)) return;
       if (isMarkerRefusal(evidence, error)) {
@@ -348,13 +367,15 @@ function createStatementObserver(
       ) {
         evidence.firstEngineError = error;
       }
-      if (!isPostgresFailedTransactionError(error)) {
+      if (!answerLost && !isPostgresFailedTransactionError(error)) {
         evidence.abortedBy ??= { conflict: isConflict(error) };
       }
     },
     succeeded() {
-      // The `COMMIT` of an aborted transaction succeeds too, as a rollback.
-      if (!evidence.commitReply.armed) evidence.abortedBy = undefined;
+      // The `COMMIT` of an aborted transaction succeeds too, as a rollback, and
+      // so does the `ROLLBACK` a driver sends once the body rejected.
+      if (evidence.commitReply.armed || evidence.concluded) return;
+      evidence.abortedBy = undefined;
     },
     scope(result) {
       if (!(result instanceof Promise)) return;
@@ -362,7 +383,7 @@ function createStatementObserver(
       // sight. Once the scope ends, the transaction is as it was before it.
       const before = evidence.abortedBy;
       const restore = (): void => {
-        evidence.abortedBy = before;
+        if (!evidence.concluded) evidence.abortedBy = before;
       };
       result.then(restore, restore);
     },
@@ -1109,6 +1130,10 @@ async function createTransactionEvidence(
  *   transaction (`detectedBy: "commit-reply"`);
  * - anything else propagates unchanged.
  *
+ * A statement's failure the driver rethrows is no proof of a rollback when it
+ * may be the lost answer to the `COMMIT` itself: the transaction may have
+ * committed, and that failure propagates as the driver's own error.
+ *
  * After a port was handed out, no failure may reach a retry loop as
  * retryable: a refusal of an aborted transaction, the driver's substitution or
  * rollback report, or a failure the backend's conflict classifier accepts is
@@ -1130,18 +1155,22 @@ function attemptFailure(
   const rollback = rollbackFromCommitReply(evidence);
   if (rollback !== undefined) return rollback;
   if (evidence.markerRefused) return transactionEnded(evidence);
-  const substitutedByDriver =
+  const isStatementFailure =
     evidence.handedToDriver &&
     typeof error === "object" &&
     error !== null &&
     evidence.failures.has(error);
+  const substitutedByDriver =
+    isStatementFailure && !evidence.lostAfterHandOff.has(error);
   const reportedByDriver =
     evidence.handedToDriver && isDriverRollbackReport(error);
   const refusedAsAborted =
     isPostgresFailedTransactionError(error) ||
     isOwnEngineAbortRefusal(evidence, error);
   // What ended the attempt: the failure its transaction is still aborted by, or
-  // the rejection itself. A conflict it recovered from is neither.
+  // the rejection itself. A conflict it recovered from is neither, and neither is
+  // one from before a lost answer: nothing says that the transaction stayed
+  // aborted, so the `COMMIT` may have succeeded.
   const conflict = evidence.abortedBy?.conflict === true || isConflict(error);
   if (evidence.released) {
     if (refusedAsAborted) {
@@ -1150,7 +1179,7 @@ function attemptFailure(
         conflict,
       );
     }
-    return substitutedByDriver || reportedByDriver || isConflict(error) ?
+    return isStatementFailure || reportedByDriver || isConflict(error) ?
         releasedAttemptFailed(error, conflict)
       : error;
   }
@@ -1254,7 +1283,9 @@ export async function runMarkedPostgresTransaction<T>(
     statements: undefined,
     firstEngineError: undefined,
     abortedBy: undefined,
+    concluded: false,
     failures: new WeakSet(),
+    lostAfterHandOff: new WeakSet(),
     handedToDriver: false,
     released: false,
     guardedBy: undefined,
@@ -1331,6 +1362,7 @@ export async function runMarkedPostgresTransaction<T>(
         return value;
       } catch (error) {
         await attempt?.settle();
+        evidence.concluded = true;
         throw error;
       } finally {
         attempt?.close();

@@ -87,19 +87,22 @@ describe.each(DESIGNS)("MarkedCommit, planted at %s", (design) => {
 });
 
 describe.each(DESIGNS)("conflict advice, planted at %s", (design) => {
-  it.each(["AdviceIsSafe", "AdviceNamesTheAbort"])(
-    "%s rejects advice taken from a recovered conflict",
-    (invariant) => {
-      const changed = CONFIGS[design]
-        .replace('"none"', '"stale-conflict"')
-        .replaceAll(/^INVARIANT (?!TypeOK).*\n/gm, "")
-        .concat(`INVARIANT ${invariant}\n`);
-      expect(check({ root, modules, config: changed }).result).toMatchObject({
-        status: "invariant",
-        name: invariant,
-      });
-    },
-  );
+  it.each([
+    { mutant: "stale-conflict", invariant: "AdviceNamesTheAbort" },
+    { mutant: "keep-unread", invariant: "AdviceIsSafe" },
+    { mutant: "keep-unread", invariant: "AdviceNamesTheAbort" },
+    { mutant: "cleanup-clears", invariant: "AdviceIsComplete" },
+    { mutant: "lost-reply-rolled-back", invariant: "KnownOutcome" },
+  ])("$invariant rejects $mutant", ({ mutant, invariant }) => {
+    const changed = CONFIGS[design]
+      .replace('"none"', JSON.stringify(mutant))
+      .replaceAll(/^INVARIANT (?!TypeOK).*\n/gm, "")
+      .concat(`INVARIANT ${invariant}\n`);
+    expect(check({ root, modules, config: changed }).result).toMatchObject({
+      status: "invariant",
+      name: invariant,
+    });
+  });
 });
 
 const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
@@ -120,7 +123,10 @@ type Move =
   | "conflict"
   /** The same failures inside a savepoint the caller rolls back to. */
   | "recovered-fail"
-  | "recovered-conflict";
+  | "recovered-conflict"
+  /** That rollback, and a plain statement, whose reply the client loses. */
+  | "recovered-unread"
+  | "unread";
 
 const FAILURES = {
   fail: "select 1/0",
@@ -138,7 +144,11 @@ type Schedule = Readonly<{
    * and opens another, aimed at the window before the `COMMIT`.
    */
   lateTurns: number | undefined;
-  rejects: boolean;
+  /**
+   * How the callback ends: with an error of its own, or with the refusal of one
+   * more statement when the transaction is aborted.
+   */
+  rejects: false | "own" | "refusal";
 }>;
 
 type Clients =
@@ -164,6 +174,10 @@ type Run = Readonly<{
   guarded: boolean;
 }>;
 
+/** Marks a statement whose reply the client reports as timed out. */
+const UNREAD = "/* unread */";
+const PROBE = "select 'probe'";
+
 const LOST_REPLY = new Error("Connection terminated unexpectedly");
 const CALLER_REJECTION = new Error("the callback's own rejection");
 
@@ -181,13 +195,15 @@ function textOf(statement: unknown): string {
 
 function outcomeOf(failure: unknown): string {
   if (failure === undefined) return "success";
-  if (failure instanceof TransactionOutcomeUnknownError) return "unknown";
+  // Before the raw handle is out, the driver's own error says what happened.
   if (
-    failure instanceof TransactionRolledBackError ||
-    failure === CALLER_REJECTION
+    failure instanceof TransactionOutcomeUnknownError ||
+    failure === LOST_REPLY
   ) {
-    return "rolled-back";
+    return "unknown";
   }
+  if (failure instanceof TransactionRolledBackError) return "rolled-back";
+  if (failure === CALLER_REJECTION) return "rejected";
   throw failure;
 }
 
@@ -237,6 +253,12 @@ function openPool(clients: Clients, observe: (text: string) => void): Pool {
           if (clients === "guard-cut" && GUARDED_COMMIT.test(text))
             return query("commit");
           const result = query(statement, ...rest);
+          if (text.includes(UNREAD)) {
+            const timedOut = (): never => {
+              throw new Error("Query read timeout");
+            };
+            return (result as Promise<unknown>).then(timedOut, timedOut);
+          }
           return clients === "reply-lost" && /(^|; )commit$/i.test(text) ?
               (result as Promise<unknown>).then(() => {
                 throw LOST_REPLY;
@@ -265,13 +287,16 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
   await admin.query(`TRUNCATE ${TABLE}`);
 
   const trace: Observation[] = [];
-  function settle(action: "Settle" | "LoseReply" | "Reject"): void {
+  function settle(
+    action: "Settle" | "LoseReply" | "Reject" | "RejectRefused",
+  ): void {
     settled = true;
     trace.push({ action });
   }
   let session = "idle";
-  let aborted = false;
+  let aborted: "conflict" | "other" | undefined;
   let recoverable = false;
+  let refused = false;
   let settled = false;
   let opened = 0;
   let openRow: string | undefined;
@@ -279,16 +304,26 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
   let guarded = false;
   let markerRead = false;
 
+  function loseAnswer(): void {
+    if (session === "idle") return;
+    trace.push({ action: "LoseAnswer", state: { abort: aborted ?? "none" } });
+  }
+
   /** One statement, in the order the connection is handed them. */
   function observe(text: string): void {
     if (settled) return;
     const lower = text.toLowerCase();
     if (lower.startsWith(CALLER)) {
-      const move = lower.slice(CALLER.length).trim();
+      const unread = lower.includes(UNREAD);
+      const move = lower.slice(CALLER.length).replace(UNREAD, "").trim();
+      if (move === PROBE) {
+        if (unread) loseAnswer();
+        return;
+      }
       if (/^(commit|rollback)$/.test(move)) {
         if (session === "idle") return;
         session = "idle";
-        aborted = false;
+        aborted = undefined;
         recoverable = false;
         openRow = undefined;
         trace.push({ action: "End" });
@@ -301,16 +336,15 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
         // belongs to the transaction already labeled.
         openRow ??= /'(.+)'/.exec(move)?.[1];
       } else if (move === `savepoint ${RECOVERY}`) {
-        if (session !== "idle" && !aborted) recoverable = true;
+        if (session !== "idle" && aborted === undefined) recoverable = true;
       } else if (move === `rollback to savepoint ${RECOVERY}`) {
-        if (recoverable && aborted) trace.push({ action: "Recover" });
-        if (recoverable) aborted = false;
-      } else if (session !== "idle" && !aborted) {
-        aborted = true;
-        trace.push({
-          action: "Fail",
-          state: { abort: move === FAILURES.conflict ? "conflict" : "other" },
-        });
+        const wasAborted = aborted !== undefined;
+        if (recoverable) aborted = undefined;
+        if (unread) loseAnswer();
+        else if (recoverable && wasAborted) trace.push({ action: "Recover" });
+      } else if (session !== "idle" && aborted === undefined) {
+        aborted = move === FAILURES.conflict ? "conflict" : "other";
+        trace.push({ action: "Fail", state: { abort: aborted } });
       }
       return;
     }
@@ -325,7 +359,11 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
       markerRead = true;
     } else if (lower === "rollback") {
       // After the separate read, the rollback is that read's refusal.
-      settle(markerRead ? "Settle" : "Reject");
+      settle(
+        markerRead ? "Settle"
+        : refused ? "RejectRefused"
+        : "Reject",
+      );
     }
   }
 
@@ -338,18 +376,37 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
     return (text: string): Promise<unknown> =>
       Promise.resolve(
         handle.execute(nativeSql.raw(`${CALLER} ${text}`) as never),
-      ).catch(ignored);
+      );
+  }
+  /** Ends the callback the way the schedule says, through its own port. */
+  async function reject(
+    attempt: (text: string) => Promise<unknown>,
+  ): Promise<void> {
+    if (schedule.rejects === "own") throw CALLER_REJECTION;
+    if (schedule.rejects !== "refusal") return;
+    try {
+      await attempt(PROBE);
+    } catch (error) {
+      refused = true;
+      throw error;
+    }
   }
   function statementsOf(move: Move): readonly string[] {
     if (move === "replace") {
       opened += 1;
       return ["begin", `insert into ${TABLE} values ('replacement ${opened}')`];
     }
-    if (move === "recovered-fail" || move === "recovered-conflict") {
+    if (move === "unread") return [`${UNREAD} ${PROBE}`];
+    if (
+      move === "recovered-fail" ||
+      move === "recovered-conflict" ||
+      move === "recovered-unread"
+    ) {
+      const rollback = `rollback to savepoint ${RECOVERY}`;
       return [
         `savepoint ${RECOVERY}`,
         FAILURES[move === "recovered-fail" ? "fail" : "conflict"],
-        `rollback to savepoint ${RECOVERY}`,
+        move === "recovered-unread" ? `${UNREAD} ${rollback}` : rollback,
       ];
     }
     return [move === "fail" || move === "conflict" ? FAILURES[move] : move];
@@ -360,10 +417,10 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
   try {
     if (schedule.route === "none") {
       await backend.transaction(async (target) => {
+        const attempt = (text: string): Promise<unknown> =>
+          target.execute(asCompiledRowsSql(sql.raw(`${CALLER} ${text}`)));
         const run = (text: string): Promise<unknown> =>
-          target
-            .execute(asCompiledRowsSql(sql.raw(`${CALLER} ${text}`)))
-            .catch(ignored);
+          attempt(text).catch(ignored);
         await run(`insert into ${TABLE} values ('original')`);
         for (const move of schedule.moves) {
           // This route sends no transaction control of the caller's, and
@@ -372,12 +429,14 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
             continue;
           for (const statement of statementsOf(move)) await run(statement);
         }
-        if (schedule.rejects) throw CALLER_REJECTION;
+        await reject(attempt);
       });
     } else {
       await backend.transactionWithNative(async (_target, native) => {
         trace.push({ action: "Release" });
-        const run = send(native);
+        const attempt = send(native);
+        const run = (text: string): Promise<unknown> =>
+          attempt(text).catch(ignored);
         await run(`insert into ${TABLE} values ('original')`);
         for (const move of schedule.moves) {
           for (const statement of statementsOf(move)) {
@@ -400,7 +459,7 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
             })(),
           );
         }
-        if (schedule.rejects) throw CALLER_REJECTION;
+        await reject(attempt);
       });
     }
   } catch (error) {
@@ -515,6 +574,31 @@ const NAMED: readonly Readonly<{
     outcome: "unknown",
     durable: [],
   },
+  {
+    name: "does not either when the reply to that recovery was lost",
+    schedule: { ...COMPLIANT, moves: ["recovered-unread", "fail"] },
+    outcome: "unknown",
+    durable: [],
+  },
+  {
+    name: "says that a conflict ended it when the callback rejects with a later refusal",
+    schedule: { ...COMPLIANT, moves: ["conflict"], rejects: "refusal" },
+    outcome: "unknown",
+    advice: true,
+    durable: [],
+  },
+  {
+    name: "says so when no raw handle was handed out",
+    schedule: {
+      ...COMPLIANT,
+      route: "none",
+      moves: ["conflict"],
+      rejects: "refusal",
+    },
+    outcome: "rolled-back",
+    advice: true,
+    durable: [],
+  },
 ];
 
 /**
@@ -558,20 +642,34 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
           : "release",
         );
         expect(run.guarded).toBe(
-          clients === "fusing" && schedule.route === "native",
+          clients === "fusing" &&
+            schedule.route === "native" &&
+            schedule.rejects === false,
         );
         expectConforms(schedule, clients, run);
       }
     });
 
     it.each([
-      // Running this one again would insert the row twice.
-      { moves: ["recovered-conflict"], advice: false, durable: ["original"] },
-      { moves: ["conflict"], advice: true, durable: [] },
+      // Running one of the first three again would insert the row twice.
+      {
+        route: "native",
+        moves: ["recovered-conflict"],
+        advice: false,
+        durable: ["original"],
+      },
+      {
+        route: "native",
+        moves: ["recovered-unread"],
+        advice: false,
+        durable: ["original"],
+      },
+      { route: "none", moves: [], advice: false, durable: ["original"] },
+      { route: "native", moves: ["conflict"], advice: true, durable: [] },
     ] as const)(
-      "advises $advice when the reply to the COMMIT after $moves is lost",
-      async ({ moves, advice, durable }) => {
-        const schedule = { ...COMPLIANT, moves };
+      "advises $advice when the reply to the COMMIT after $moves is lost (raw handle: $route)",
+      async ({ route, moves, advice, durable }) => {
+        const schedule: Schedule = { ...COMPLIANT, route, moves };
         const run = await exercise(schedule, "reply-lost");
         expect(run).toMatchObject({ outcome: "unknown", advice, durable });
         expectConforms(schedule, "reply-lost", run);
@@ -598,12 +696,19 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
                 "conflict",
                 "recovered-fail",
                 "recovered-conflict",
+                "recovered-unread",
+                "unread",
               ),
               { maxLength: 4 },
             ),
             floating: fc.boolean(),
             lateTurns: fc.constant(undefined),
-            rejects: fc.boolean(),
+            rejects: fc.constantFrom<Schedule["rejects"]>(
+              false,
+              false,
+              "own",
+              "refusal",
+            ),
           }),
           async (schedule) => {
             const fused = await exercise(schedule, "fusing");

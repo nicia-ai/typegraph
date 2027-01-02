@@ -15,7 +15,15 @@
  */
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool, type PoolClient } from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { z } from "zod";
 
 import {
@@ -101,6 +109,8 @@ type Row = Readonly<{
 
 let pool: Pool | undefined;
 let barrierPool: Pool | undefined;
+/** Two copies of the package give different statements the same prepared name. */
+let copyPool: Pool | undefined;
 
 async function openStore(hooks?: StoreHooks) {
   const [store] = await createStoreWithSchema(
@@ -204,6 +214,16 @@ async function recreateEdge(client: PoolClient): Promise<void> {
   await client.query(`INSERT INTO typegraph_edges SELECT * FROM recreated`);
 }
 
+/** An adapter as an application with the package installed twice loads it. */
+async function importBackendFactoryCopy(): Promise<
+  typeof createPostgresBackend
+> {
+  vi.resetModules();
+  const copy = await import("../../../src/backend/postgres");
+  expect(copy.createPostgresBackend).not.toBe(createPostgresBackend);
+  return copy.createPostgresBackend;
+}
+
 /** The peer hard-deletes node `a` and creates the same node again. */
 async function recreateNode(client: PoolClient): Promise<void> {
   await client.query(
@@ -222,14 +242,16 @@ describe.runIf(process.env["POSTGRES_URL"])("contended row updates", () => {
       connectionString: TEST_DATABASE_URL,
       max: WRITERS + 2,
     });
+    const copies = new Pool({ connectionString: TEST_DATABASE_URL, max: 2 });
     const barrier = new Pool({ connectionString: TEST_DATABASE_URL, max: 3 });
     await runServerSuiteSetup(
       "contended row updates",
-      [writers, barrier],
+      [writers, barrier, copies],
       async () => {
         await barrier.query(generatePostgresMigrationSQL());
         pool = writers;
         barrierPool = barrier;
+        copyPool = copies;
       },
     );
   });
@@ -244,6 +266,7 @@ describe.runIf(process.env["POSTGRES_URL"])("contended row updates", () => {
   afterAll(async () => {
     await pool?.end();
     await barrierPool?.end();
+    await copyPool?.end();
   });
 
   function items() {
@@ -540,25 +563,37 @@ describe.runIf(process.env["POSTGRES_URL"])("contended row updates", () => {
   it.each([
     {
       handle: "was not read",
+      adapter: "this copy of the package",
       readsHandle: false,
       expected: { attempts: 2, error: undefined, saved: { peer: "batch" } },
     },
-    {
+    ...["this copy of the package", "another copy"].map((adapter) => ({
       handle: "was read",
+      adapter,
       readsHandle: true,
       expected: {
         attempts: 1,
-        error: { reason: "native-handle-released", conflict: true },
+        error: {
+          name: TransactionOutcomeUnknownError.name,
+          details: { reason: "native-handle-released", conflict: true },
+        },
         saved: {},
       },
-    },
+    })),
   ])(
-    "asks for a fresh transaction when a lower row comes back, and the raw handle $handle",
-    async ({ readsHandle, expected }) => {
+    "asks for a fresh transaction when a lower row comes back, and the raw handle $handle (adapter from $adapter)",
+    async ({ adapter, readsHandle, expected }) => {
       await items();
+      // The Store raises the request; the adapter has to recognize it.
+      const openBackend =
+        adapter === "another copy" ?
+          await importBackendFactoryCopy()
+        : createPostgresBackend;
       const adapterStore = createAdapterStore(
         graph,
-        createPostgresBackend(drizzle(requireDefined(pool))),
+        openBackend(
+          drizzle(requireDefined(adapter === "another copy" ? copyPool : pool)),
+        ),
       );
       let attempts = 0;
 
@@ -579,10 +614,14 @@ describe.runIf(process.env["POSTGRES_URL"])("contended row updates", () => {
       );
 
       const { props: saved } = await readRow("typegraph_nodes", "b");
+      // By shape: the other copy raises an error class of its own.
       const error =
-        failure instanceof TransactionOutcomeUnknownError ?
-          failure.details
-        : failure;
+        failure === undefined ? undefined : (
+          {
+            name: Reflect.get(failure as object, "name") as unknown,
+            details: Reflect.get(failure as object, "details") as unknown,
+          }
+        );
       expect({ attempts, error, saved }).toEqual(expected);
     },
   );

@@ -27,21 +27,23 @@ import {
 } from "../async-context";
 import { type BackendCapabilities } from "../types";
 
-/** A Store preflight that cannot proceed safely while its attempt holds locks. */
-class TransactionReplayRequired extends Error {}
-
 /**
  * Names a TypeGraph refusal to proceed in this transaction. The owner may
  * replay from a fresh transaction under the same explicit retry budget it
  * uses for database conflicts. No driver SQLSTATE is invented.
+ *
+ * It carries the mark every copy of this package recognizes: the Store raises
+ * it, and an adapter loaded from another copy has to know it for what it is.
  */
 export function transactionReplayRequired(
   operation: string,
   message: string,
 ): TransactionConflictError {
-  return new TransactionConflictError(
-    { operation, attempts: 1 },
-    { cause: new TransactionReplayRequired(message) },
+  return markRetryableConflictError(
+    new TransactionConflictError(
+      { operation, attempts: 1 },
+      { cause: new Error(message) },
+    ),
   );
 }
 
@@ -194,12 +196,9 @@ export function __restoreRetriedUnitAsyncContextForTesting(): void {
  * (`drizzle/execution/postgres-commit-outcome.ts`) asks the same question.
  */
 export function isReplayableFailure(error: unknown, target?: object): boolean {
-  const unwrapped = unwrapNestedConflict(error);
   return (
-    unwrapped instanceof TransactionReplayRequired ||
-    isSerializationFailure(unwrapped, target) ||
-    (error instanceof TransactionConflictError &&
-      isSerializationFailure(error, target))
+    isSerializationFailure(unwrapNestedConflict(error), target) ||
+    isSerializationFailure(error, target)
   );
 }
 

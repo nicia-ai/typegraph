@@ -971,9 +971,10 @@ const SERIALIZATION_FAILURE_SQL_STATES = ["40001", "40P01"] as const;
  * The shape of a SQLSTATE: five upper-case alphanumerics. Distinguishes an
  * engine verdict (`23505`) from a code some other layer minted (a
  * `TypeGraphError`'s `GRAPH_MERGE_ERROR`, a socket's `ECONNRESET`), which
- * says nothing about how the engine classified the failure.
+ * says nothing about how the engine classified the failure. `EPIPE` is the one
+ * socket code with that shape.
  */
-const SQL_STATE_SHAPE = /^[0-9A-Z]{5}$/;
+const SQL_STATE_SHAPE = /^(?!EPIPE$)[0-9A-Z]{5}$/;
 
 /**
  * Whether `error` (or anything in its `.cause` chain) carries a SQLSTATE: the
@@ -988,6 +989,27 @@ export function carriesEngineSqlState(error: unknown): boolean {
     if (typeof code === "string" && SQL_STATE_SHAPE.test(code)) return true;
   }
   return false;
+}
+
+/**
+ * SQLSTATEs that say the answer was lost rather than what it was: a connection
+ * exception, which a pooler reports for a server connection it lost, and
+ * `statement_completion_unknown`.
+ */
+const LOST_ANSWER_SQL_STATE = /^(?:08[0-9A-Z]{3}|40003)$/;
+
+/**
+ * Whether `error` leaves open what the engine did with the statement: no
+ * SQLSTATE (a client-side timeout, a closed socket), or one that says just
+ * that. The statement may have run and succeeded.
+ */
+export function leavesStatementOutcomeOpen(error: unknown): boolean {
+  if (!carriesEngineSqlState(error)) return true;
+  return [...errorChain(error)].some((link) => {
+    if (!canReadProperty(link)) return false;
+    const code: unknown = Reflect.get(link, "code");
+    return typeof code === "string" && LOST_ANSWER_SQL_STATE.test(code);
+  });
 }
 
 /**

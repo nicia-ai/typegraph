@@ -3005,9 +3005,9 @@ If you began the native transaction, roll it back before retrying the batch.
 Pass `retry: { attempts }` to have TypeGraph re-run the callback itself, up to
 `attempts` times total, whenever a conflict is detected. A conflict the callback
 catches still rolled the transaction back, so it is detected too: the attempt
-rejects with `TransactionRolledBackError`, and is retried the same way when any
-error the database reported during the attempt was a conflict (`details.conflict`
-is `true`), whichever error is its `cause`. A transaction whose outcome is
+rejects with `TransactionRolledBackError`, and is retried the same way when the
+conflict ended it (`details.conflict` is `true`). A conflict that the callback
+recovered from, by rolling back to a savepoint, does not count. A transaction whose outcome is
 unknown (`TransactionOutcomeUnknownError`) is never retried, and on PostgreSQL
 that includes every transaction whose callback read `tx.sql` and then did not
 commit (see below):
@@ -3056,7 +3056,11 @@ callback caught it, the first error the database reported. A transaction whose
 `tx.sql` was never read keeps retrying as before.
 
 `details.conflict` is `true` when a conflict ended the attempt. A conflict that
-the callback recovered from, by rolling back to a savepoint, does not count. If your
+the callback recovered from, by rolling back to a savepoint, does not count.
+Neither does one followed by a statement whose reply never arrived, such as a
+client-side timeout or a lost connection: that statement may have been the
+rollback to a savepoint, or the `COMMIT`. `false` therefore does not rule a
+conflict out; check what was saved before running the work again. If your
 callback never ends the transaction through `tx.sql`, a conflict means nothing
 was saved, and you can retry it yourself. The same applies to
 `transactionWithNative()`. Code that catches only `TransactionConflictError`
