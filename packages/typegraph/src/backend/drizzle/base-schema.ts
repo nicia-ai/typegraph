@@ -128,17 +128,22 @@ export const BASE_SCHEMA_RELEASES = [
   },
 ] as const;
 
-function currentBaseSchemaVersion(): number {
-  const release = BASE_SCHEMA_RELEASES.at(-1);
-  if (release === undefined) {
+const RELEASED_BASE_SCHEMA_VERSIONS: readonly number[] =
+  BASE_SCHEMA_RELEASES.map((release) => release.version);
+
+function latestVersion(releases: readonly number[]): number {
+  const version = releases.at(-1);
+  if (version === undefined) {
     throw new CompilerInvariantError(
       "The base schema release ledger must not be empty.",
     );
   }
-  return release.version;
+  return version;
 }
 
-export const CURRENT_BASE_SCHEMA_VERSION = currentBaseSchemaVersion();
+export const CURRENT_BASE_SCHEMA_VERSION = latestVersion(
+  RELEASED_BASE_SCHEMA_VERSIONS,
+);
 
 export type BaseSchemaLifecycle = Readonly<{
   adopt(): Promise<void>;
@@ -233,8 +238,8 @@ export function assertBaseSchemaVersionCurrent(
 export function createBaseSchemaLifecycle(
   options: BaseSchemaLifecycleOptions,
 ): BaseSchemaLifecycle {
-  const releases =
-    options.releases ?? BASE_SCHEMA_RELEASES.map((release) => release.version);
+  const releases = options.releases ?? RELEASED_BASE_SCHEMA_VERSIONS;
+  const currentVersion = latestVersion(releases);
   for (const [index, version] of releases.entries()) {
     const previous = releases[index - 1];
     const follows =
@@ -247,10 +252,6 @@ export function createBaseSchemaLifecycle(
         { previousVersion: previous, actualVersion: version },
       );
     }
-  }
-  const currentVersion = releases.at(-1);
-  if (currentVersion === undefined) {
-    throw new CompilerInvariantError("The base schema has no release.");
   }
   const steps = options.steps.toSorted(
     (left, right) => left.version - right.version,
