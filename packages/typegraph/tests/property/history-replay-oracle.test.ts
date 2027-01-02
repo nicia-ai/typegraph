@@ -145,7 +145,7 @@ describe.each(["sqlite", "pglite"] as const)(
       "reconstructs every public row at every recorded checkpoint",
       async () => {
         await fc.assert(
-          fc.asyncProperty(workloadCommands(8, dialect), async (commands) => {
+          fc.asyncProperty(workloadCommands(8), async (commands) => {
             await checkWorkload({
               dialect,
               history: true,
@@ -164,7 +164,7 @@ it(
   "reports a shrunk workload when replay changes a recorded label",
   async () => {
     const result = await fc.check(
-      fc.asyncProperty(workloadCommands(2, "sqlite"), async (commands) => {
+      fc.asyncProperty(workloadCommands(2), async (commands) => {
         await checkWorkload(
           {
             dialect: "sqlite",

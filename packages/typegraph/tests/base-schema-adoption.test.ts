@@ -52,6 +52,7 @@ import {
 import { requireDefined } from "../src/utils/presence";
 import { isSqliteMissingEdgeMatchIdentityColumnError } from "../src/utils/sql-errors";
 import { eraseRecordedHistory } from "./erase-recorded-history";
+import { NEXT_MAJOR_BASE_SCHEMA_VERSION } from "./oracles/base-schema/versions";
 
 const Person = defineNode("Person", {
   schema: z.object({ name: z.string() }),
@@ -1437,7 +1438,7 @@ describe("deployment-wide base-schema adoption", () => {
   it.each([
     ["missing", undefined],
     ["stale", 0],
-    ["newer", CURRENT_BASE_SCHEMA_VERSION + 1],
+    ["newer", NEXT_MAJOR_BASE_SCHEMA_VERSION],
   ] as const)(
     "createVerifiedStore refuses a %s base marker without DDL",
     async (reason, version) => {
@@ -1586,7 +1587,7 @@ describe("deployment-wide base-schema adoption", () => {
     const client = sqliteClient(db);
     try {
       await createStoreWithSchema(graph, backend);
-      const newerVersion = CURRENT_BASE_SCHEMA_VERSION + 1;
+      const newerVersion = NEXT_MAJOR_BASE_SCHEMA_VERSION;
       client.exec(
         `UPDATE typegraph_base_schema_versions SET version = ${String(newerVersion)} WHERE installation = 1`,
       );
@@ -1614,7 +1615,7 @@ describe("deployment-wide base-schema adoption", () => {
       );
 
       const prepare = client.prepare.bind(client);
-      const newerVersion = CURRENT_BASE_SCHEMA_VERSION + 1;
+      const newerVersion = NEXT_MAJOR_BASE_SCHEMA_VERSION;
       let publishedNewerMarker = false;
       vi.spyOn(client, "prepare").mockImplementation((source) => {
         if (!publishedNewerMarker && source.includes("CREATE TABLE")) {

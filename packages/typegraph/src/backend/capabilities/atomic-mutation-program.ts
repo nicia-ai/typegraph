@@ -1143,13 +1143,16 @@ export function carryAtomicMutationSessionRegistration<
     return derived;
   }
   const executeAtomicBatch = resolveRegisteredAtomicSqlBatchExecutor(base);
-  const profile = resolveAtomicMutationPrograms(base);
-  if (executeAtomicBatch === undefined || profile === undefined) return derived;
+  if (executeAtomicBatch === undefined) return derived;
   if (isBundledAtomicSqlProgram(base)) {
     registerBundledAtomicSqlProgram(derived, executeAtomicBatch);
   } else {
     registerAtomicSqlProgram(derived, executeAtomicBatch);
   }
+  // A session whose statements cannot carry the schema fence has the transport
+  // without any mutation program.
+  const profile = resolveAtomicMutationPrograms(base);
+  if (profile === undefined) return derived;
   if (isBundledAtomicMutationPrograms(base)) {
     registerBundledAtomicMutationPrograms(derived, profile);
   } else {

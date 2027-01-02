@@ -2,6 +2,7 @@
 export {
   computeClosuresFromOntology,
   createEmptyClosures,
+  expandEdgeKinds,
   KindRegistry,
 } from "./kind-registry";
 

@@ -14,6 +14,13 @@
  * pins the statements on PGlite, so the default lane catches a locking clause
  * reaching a `row` backend.
  *
+ * The batch update behind `bulkUpsertById` and the claim purge behind every
+ * edge hard delete lock the rows they write; those locks follow the same plan.
+ *
+ * *Mutation*: pass `operationStrategy.nodeRowLockClauses` instead of
+ * `writeRowLocks` to either builder in `operation-backend-core.ts`. Its `row`
+ * and caller-serialized cases fail on the locking clause.
+ *
  * *Mutation*: make `resolveNodeRowLockPlan` return `{ kind: "row-lock" }` for a
  * `row` plan. The `row` cases fail on the locking-clause and fence-key
  * assertions. Restore afterward.
@@ -24,6 +31,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
+  asEdgeId,
   asNodeId,
   createStore,
   defineEdge,
@@ -51,10 +59,15 @@ const Person = defineNode("Person", {
   schema: z.object({ name: z.string() }),
 });
 const knows = defineEdge("knows", { schema: z.object({}) });
+/** Bounds its source, so every edge holds a claim a hard delete purges. */
+const owns = defineEdge("owns", { schema: z.object({}) });
 const graph = defineGraph({
   id: GRAPH_ID,
   nodes: { Person: { type: Person, onDelete: "cascade" } },
-  edges: { knows: { type: knows, from: [Person], to: [Person] } },
+  edges: {
+    knows: { type: knows, from: [Person], to: [Person] },
+    owns: { type: owns, from: [Person], to: [Person], cardinality: "one" },
+  },
 });
 
 const alice = { kind: "Person", id: "alice" } as const;
@@ -135,6 +148,10 @@ type FenceCase = Readonly<{
   capabilities?: Partial<BackendCapabilities>;
   edgeCreate: LockObservation;
   nodeDelete: LockObservation;
+  /** The planning read, then the batch write that counts what it may update. */
+  nodeBatchUpdate: LockObservation;
+  /** The edge delete, then the purge of the claims those edges held. */
+  claimPurge: LockObservation;
 }>;
 
 const NO_LOCKS: LockObservation = {
@@ -148,6 +165,11 @@ const FENCE_CASES: readonly FenceCase[] = [
     name: "the bundled lock fence",
     edgeCreate: { ...NO_LOCKS, rowLocks: ["FOR KEY SHARE"] },
     nodeDelete: { ...NO_LOCKS, rowLocks: ["FOR UPDATE"] },
+    nodeBatchUpdate: {
+      ...NO_LOCKS,
+      rowLocks: ["FOR NO KEY UPDATE", "FOR NO KEY UPDATE"],
+    },
+    claimPurge: { ...NO_LOCKS, rowLocks: ["FOR UPDATE", "FOR UPDATE"] },
   },
   {
     name: "a declared row fence",
@@ -162,12 +184,26 @@ const FENCE_CASES: readonly FenceCase[] = [
       ],
     },
     nodeDelete: { ...NO_LOCKS, fenceKeys: [nodeFenceKey("Person", "bob")] },
+    // The batch's read takes both, then planning each row alone takes its key
+    // again: no batch statement, which could not hold both rows while it waits.
+    nodeBatchUpdate: {
+      ...NO_LOCKS,
+      fenceKeys: [
+        nodeFenceKey("Person", "alice"),
+        nodeFenceKey("Person", "bob"),
+        nodeFenceKey("Person", "alice"),
+        nodeFenceKey("Person", "bob"),
+      ],
+    },
+    claimPurge: NO_LOCKS,
   },
   {
     name: "a caller-serialized fence",
     capabilities: { writeFence: { mechanism: "caller-serialized" } },
     edgeCreate: NO_LOCKS,
     nodeDelete: NO_LOCKS,
+    nodeBatchUpdate: NO_LOCKS,
+    claimPurge: NO_LOCKS,
   },
 ];
 
@@ -286,5 +322,38 @@ describe.each(FENCE_CASES)("node-row locks under $name", (fence) => {
         text.includes('FROM "typegraph_edges"'),
       ),
     ).toEqual(fence.nodeDelete);
+  });
+
+  it("a batch update locks its nodes before it writes them", async () => {
+    const { store, statements } = await loggedStore(fence);
+
+    await store.nodes.Person.bulkUpsertById([
+      { id: alice.id, props: { name: "Alice 2" } },
+      { id: bob.id, props: { name: "Bob 2" } },
+    ]);
+
+    expect(
+      observeLocks(`${fence.name}, node batch update`, statements, (text) =>
+        text.includes('UPDATE "typegraph_nodes"'),
+      ),
+    ).toEqual(fence.nodeBatchUpdate);
+  });
+
+  it("a hard delete purges the claims its edges held", async () => {
+    const { store, statements } = await loggedStore(fence);
+    await store.edges.owns.create(alice, bob, {}, { id: "first" });
+    await store.edges.owns.create(bob, alice, {}, { id: "second" });
+    statements.length = 0;
+
+    await store.edges.owns.bulkHardDelete([
+      asEdgeId<typeof owns>("first"),
+      asEdgeId<typeof owns>("second"),
+    ]);
+
+    expect(
+      observeLocks(`${fence.name}, claim purge`, statements, (text) =>
+        text.includes('DELETE FROM "typegraph_edge_claims"'),
+      ),
+    ).toEqual(fence.claimPurge);
   });
 });

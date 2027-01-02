@@ -127,7 +127,7 @@ describe.each(["sqlite", "pglite"] as const)(
       "matches public writes and history=%s",
       async (history) => {
         await fc.assert(
-          fc.asyncProperty(workloadCommands(8, dialect), async (commands) => {
+          fc.asyncProperty(workloadCommands(8), async (commands) => {
             await checkWorkload({
               dialect,
               history,
@@ -260,7 +260,7 @@ it(
   "reports a shrunk workload when a model update omits the version advance",
   async () => {
     const result = await fc.check(
-      fc.asyncProperty(workloadCommands(2, "sqlite"), async (commands) => {
+      fc.asyncProperty(workloadCommands(2), async (commands) => {
         const workload: Workload = {
           dialect: "sqlite",
           history: true,

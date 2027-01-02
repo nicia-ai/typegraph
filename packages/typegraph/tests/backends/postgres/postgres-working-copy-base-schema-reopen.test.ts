@@ -19,6 +19,7 @@ import { BaseSchemaMigrationError } from "../../../src/errors-entry";
 import { branchDurable, reopenDurableBranch } from "../../../src/graph-merge";
 import { isOk, unwrap } from "../../../src/graph-merge/result";
 import { asBranchId } from "../../../src/graph-merge/types";
+import { NEXT_MAJOR_BASE_SCHEMA_VERSION } from "../../oracles/base-schema/versions";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 
 const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
@@ -161,7 +162,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
       await withSealedAllocation("base-schema-newer", async (allocation) => {
         const { pool, names, qualified } = allocation;
         await pool.query(
-          `UPDATE ${qualified(names.baseSchemaVersions)} SET version = ${String(CURRENT_BASE_SCHEMA_VERSION + 1)} WHERE installation = 1`,
+          `UPDATE ${qualified(names.baseSchemaVersions)} SET version = ${String(NEXT_MAJOR_BASE_SCHEMA_VERSION)} WHERE installation = 1`,
         );
 
         const outcome = await reopenDurableBranch(
@@ -176,7 +177,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         const refusal = causeOfType(outcome, BaseSchemaMigrationError);
         expect(refusal?.details).toMatchObject({
           reason: "newer",
-          installedVersion: CURRENT_BASE_SCHEMA_VERSION + 1,
+          installedVersion: NEXT_MAJOR_BASE_SCHEMA_VERSION,
         });
       });
     }, 120_000);

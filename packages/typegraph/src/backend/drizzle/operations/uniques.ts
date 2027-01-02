@@ -4,6 +4,10 @@ import {
   type ClaimOwnerColumnNames,
   claimOwnerMatchesSql,
 } from "../../../store/claims/axis";
+import {
+  statementFormsOf,
+  type StatementTarget,
+} from "../../capabilities/statement-forms";
 import type {
   CheckUniqueBatchParams,
   CheckUniqueParams,
@@ -244,9 +248,10 @@ export function buildInsertUnique(
  */
 export function buildInsertUniqueBatch(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   entries: readonly InsertUniqueParams[],
 ): SQL {
+  const { dialect } = statementFormsOf(target);
   const { uniques } = tables;
 
   const columns = sql.raw(
@@ -293,7 +298,7 @@ export function buildInsertUniqueBatch(
           undefined,
         ]),
     },
-    dialect,
+    target,
   );
   const rows =
     given ??

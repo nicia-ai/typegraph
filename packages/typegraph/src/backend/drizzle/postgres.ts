@@ -178,7 +178,11 @@ import {
   OPTIMISTIC_RETRY_ATTEMPTS,
   runRetriedUnit,
 } from "../capabilities/retried-unit";
-import { markSchemaFencedInsertEligibleUnderFence } from "../capabilities/schema-fenced-insert";
+import {
+  markSchemaFencedInsertEligibleUnderFence,
+  statementCarriesSchemaFence,
+} from "../capabilities/schema-fenced-insert";
+import { resolveStatementForms } from "../capabilities/statement-forms";
 import {
   fenceRowKey,
   isFirstPartyFactory,
@@ -403,7 +407,10 @@ import {
   runMarkedPostgresTransaction,
   toDrizzleSql,
 } from "./execution";
-import { postgresInstantiateGraphTemplateStatement } from "./graph-template-sql";
+import {
+  postgresInstantiateGraphTemplateStatement,
+  postgresInstantiateGraphTemplateStatements,
+} from "./graph-template-sql";
 import {
   buildMaterializationInsertValues,
   buildMaterializationOnConflictSet,
@@ -801,9 +808,8 @@ const CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED_SUGGESTION =
  * waiting engine (`conflict: "wait"`) and gives the loser a commit-time
  * conflict on an optimistic one (`conflict: "commit-time"`), matching what
  * the `FOR UPDATE`/`FOR SHARE` pair already does under `mechanism: "lock"`.
- * The fused managed-entity insert stays advisory-only under `row` (its own
- * `schemaFenceInsertLockClause` above never reads this namespace) — only
- * these two standalone statements take the fence row.
+ * No fused managed write is offered under `row`, because a fence row can not be
+ * taken inside another statement: only these two standalone statements take it.
  */
 const SCHEMA_COMMIT_FENCE_NAMESPACE = "typegraph:schema-commit";
 
@@ -1926,6 +1932,10 @@ function buildPostgresEngineProfileInternal(
     fulltextStrategy,
     vectorStrategy,
     compileStatement,
+    resolveStatementForms({
+      dialect: "postgres",
+      capabilities: declaredCapabilities,
+    }),
   );
 
   // Whether `tableName` currently exists, via the same catalog probe `clear()`
@@ -2220,6 +2230,33 @@ function buildPostgresEngineProfileInternal(
   };
 
   /**
+   * The builders for the statement forms `capabilities` leaves this backend. A
+   * derived profile may declare other forms than this builder was given; its
+   * finalized declaration is the one that counts.
+   */
+  function operationStrategyFor(
+    capabilities: BackendCapabilities,
+  ): typeof operationStrategy {
+    const declared = resolveStatementForms({
+      dialect: "postgres",
+      capabilities: declaredCapabilities,
+    });
+    const forms = resolveStatementForms({ dialect: "postgres", capabilities });
+    return (
+        forms.writesInWith === declared.writesInWith &&
+          forms.rowsFromJson === declared.rowsFromJson
+      ) ?
+        operationStrategy
+      : createPostgresOperationStrategy(
+          tables,
+          fulltextStrategy,
+          vectorStrategy,
+          compileStatement,
+          forms,
+        );
+  }
+
+  /**
    * Builds this profile's top-level `InternalOperationBackend`, deferred
    * until `createSqlBackend` has resolved the assembled pipeline's
    * capabilities, fence target, and contribution materializer (`ctx` — its
@@ -2231,6 +2268,7 @@ function buildPostgresEngineProfileInternal(
   function buildOperations(
     ctx: EngineOperationsContext,
   ): InternalOperationBackend {
+    const operationStrategy = operationStrategyFor(ctx.capabilities);
     return createPostgresOperationBackend({
       db,
       executionAdapter,
@@ -2389,7 +2427,8 @@ function buildPostgresEngineProfileInternal(
       ),
     },
     async instantiateStatement(params, execute, fencePlan, fenceTarget) {
-      if (fencePlan.kind !== "row") {
+      const { writesInWith } = resolveStatementForms(fenceTarget);
+      if (fencePlan.kind !== "row" && writesInWith) {
         return execute<Record<string, unknown>>(
           asCompiledRowsSql(
             postgresInstantiateGraphTemplateStatement(params, fencePlan),
@@ -2401,10 +2440,15 @@ function buildPostgresEngineProfileInternal(
       // comes from taking the SAME fence row `acquireSchemaWriteFence`'s row
       // arm takes, as a preceding statement in an explicit transaction, so
       // the acquisition and the CTE commit or roll back together the way the
-      // single fused statement always has under `mechanism: "lock"`.
+      // single fused statement always has under `mechanism: "lock"`. An engine
+      // without writes inside a `WITH` needs the transaction for the marker
+      // copy, which is then a statement of its own.
       if (!declaredCapabilities.execution.interactiveTransactions) {
         throw new ConfigurationError(
-          "Graph-template instantiation under a row-mechanism write fence " +
+          "Graph-template instantiation " +
+            (fencePlan.kind === "row" ?
+              "under a row-mechanism write fence "
+            : "without writes inside WITH (capabilities.writesInWith: false) ") +
             "requires atomic transactions, but this Postgres backend does " +
             "not provide them. The drizzle-orm/neon-http driver communicates " +
             "over HTTP and cannot hold a session across statements; use " +
@@ -2423,17 +2467,30 @@ function buildPostgresEngineProfileInternal(
       const attempt = (): Promise<readonly Record<string, unknown>[]> =>
         openPostgresEngineTransaction(db, async (tx) => {
           const txAdapter = createTransactionHandleAdapter(tx, adapterOptions);
-          await txAdapter.execute(
-            fencePlan.sql.acquireKeyed(
-              SCHEMA_COMMIT_FENCE_NAMESPACE,
-              params.graphId,
-            ),
+          if (fencePlan.kind === "row") {
+            await txAdapter.execute(
+              fencePlan.sql.acquireKeyed(
+                SCHEMA_COMMIT_FENCE_NAMESPACE,
+                params.graphId,
+              ),
+            );
+          }
+          if (writesInWith) {
+            return txAdapter.execute<Record<string, unknown>>(
+              asCompiledRowsSql(
+                postgresInstantiateGraphTemplateStatement(params, fencePlan),
+              ),
+            );
+          }
+          const { insertSchema, copyMarkers } =
+            postgresInstantiateGraphTemplateStatements(params, fencePlan);
+          const rows = await txAdapter.execute<Record<string, unknown>>(
+            asCompiledRowsSql(insertSchema),
           );
-          return txAdapter.execute<Record<string, unknown>>(
-            asCompiledRowsSql(
-              postgresInstantiateGraphTemplateStatement(params, fencePlan),
-            ),
-          );
+          if (rows.length > 0) {
+            await txAdapter.execute(asCompiledRowsSql(copyMarkers));
+          }
+          return rows;
         });
       // Under `conflict: "commit-time"` (the `"optimistic-retry"` tier) two
       // concurrent instantiations can both acquire the fence row and only one
@@ -2482,8 +2539,8 @@ function buildPostgresEngineProfileInternal(
         };
       },
     },
-    // PostgreSQL's own statement already copies the template's
-    // contribution markers inside its CTE (see `graph-template-sql.ts`),
+    // `instantiateStatement` above copies the template's contribution markers
+    // itself, in its statement or its transaction (`graph-template-sql.ts`),
     // so this profile supplies no `copyContributionMarkers` dep.
   };
 
@@ -2683,6 +2740,7 @@ function buildPostgresEngineProfileInternal(
     // capabilities/fence-gated call below reads exactly as it did when this
     // dialect built its own (stale-prone) copies.
     const { capabilities, fencePlan, fenceTarget, isFirstParty } = ctx;
+    const operationStrategy = operationStrategyFor(capabilities);
 
     /**
      * The connection a transaction this backend opens runs on, when that
@@ -5411,28 +5469,20 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
   } = constants;
 
   /**
-   * The third consumer of the schema fence's `FOR SHARE`, and the
-   * writer-side half that managed entity inserts carry INSIDE their own
-   * statement rather than taking beforehand.
+   * The third consumer of the schema fence's `FOR SHARE`: the writer-side half
+   * that managed writes carry INSIDE their own statement rather than taking
+   * beforehand.
    *
    * `buildInsertNodeWithSchemaFence` (and its edge and projection siblings)
    * fold the fence into the INSERT as a subquery that both ASSERTS the
-   * expected active version and locks the row it matched. Only the lock
-   * needs the engine's cooperation: with an empty clause the subquery still
-   * yields no row when the expected version is no longer active, so the
-   * INSERT still writes nothing — which is exactly the posture SQLite has
-   * always run in, where this clause is `sql.raw("")`.
-   *
-   * So it resolves the SAME {@link resolveWriteFencePlan} the two fences
-   * above do — one `FOR UPDATE`/`FOR SHARE` contract, one decision, three
-   * consumers — but it is the ONE that may degrade, and the reason is
-   * structural: those two fence sequences that span statements, where
-   * dropping the lock opens a check-then-write window, while this predicate
-   * is evaluated INSIDE the INSERT that depends on it. One statement cannot
-   * race itself. With an
-   * empty clause the subquery still yields no row when the expected version
-   * is no longer active, so the INSERT still writes nothing — which is why
-   * SQLite has always run this path with `sql.raw("")`.
+   * expected active version and locks the row it matched. The assertion alone
+   * reads the statement's snapshot: a schema change that commits after that
+   * snapshot goes unseen. So the clause may be empty only where writers run one
+   * at a time. Where it can not carry the fence at all
+   * ({@link statementCarriesSchemaFence}), the operation layer below is given
+   * no clause and offers no fused managed write, and the store takes the
+   * schema fence as its own statement first. `upsertHeterogeneousNodes` has no
+   * portable form and takes the fence itself before its statement.
    *
    * It reads the plan directly rather than calling `requireWriteFence`
    * because it is a construction-time constant on a backend that may never
@@ -5440,22 +5490,16 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
    * earns is owed by the two fences above, at the moment such a store is
    * actually built.
    *
-   * `sql.raw("")` and not `undefined`: `undefined` means "this backend has
-   * no schema-fenced insert program at all", which sends the Store down the
-   * unfused fallback path. The fused program is still correct here; it is
-   * the lock inside it that is not available.
-   *
-   * The resolved plan is also what gates whether `fenceTarget.fenceSql` is
-   * threaded into `fusion` below (which is what lets the fused
-   * `lockSchemaVersionAndGraphWrite` command build at all): this factory
-   * keeps carrying `fenceSql` regardless of what the declared write fence
-   * resolves to, so gating fusion on `fenceSql`'s mere presence rather than
-   * on this SAME plan would let a resolved `caller-serialized`/`unfenced`
-   * backend still take the advisory lock the declaration says it does not
-   * need — the one decision this module makes, read twice, must read the
-   * same answer both times.
+   * The resolved plan also gates whether `fenceTarget.fenceSql` is threaded
+   * into `fusion` below (which is what lets the fused
+   * `lockSchemaVersionAndGraphWrite` command build at all): this factory keeps
+   * carrying `fenceSql` whatever the declared write fence resolves to, so
+   * gating fusion on its mere presence would let a `caller-serialized` or
+   * `unfenced` backend take the advisory lock its declaration says it does not
+   * need.
    */
   const schemaFenceFusionPlan = resolveWriteFencePlan(fenceTarget);
+  const { writesInWith } = resolveStatementForms(fenceTarget);
   const schemaFenceInsertLockClause: SQL =
     schemaFenceFusionPlan.kind === "lock" ? sql.raw("FOR SHARE") : sql.raw("");
 
@@ -5491,13 +5535,17 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
             toSchemaVersionRow,
             toUniqueRow,
           },
-          schemaFenceLockClause: schemaFenceInsertLockClause,
+          // Without it the operation layer offers no fused managed write.
+          schemaFenceLockClause:
+            statementCarriesSchemaFence(schemaFenceFusionPlan) ?
+              schemaFenceInsertLockClause
+            : undefined,
           nodeRowLocks: resolveNodeRowLockPlan(schemaFenceFusionPlan),
           getContributionMaterializer: () => contributionMaterializer,
           fusion: {
             atomicProgramsAtTransactionScope: true,
             nodeProjectionInsertFusion: true,
-            dynamicEdgeConvergence: true,
+            ...(writesInWith ? { dynamicEdgeConvergence: true } : {}),
             ...((
               schemaFenceFusionPlan.kind === "lock" &&
               fenceTarget.fenceSql !== undefined
@@ -5787,12 +5835,18 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
             }
             return executionAdapter.execute<T>(query);
           },
-          ...(transactionScoped ?
+          ...(transactionScoped && writesInWith ?
             {
               async upsertHeterogeneousNodes(
                 params: HeterogeneousNodeUpsertParams,
               ) {
                 if (params.entries.length === 0) return [];
+                // A direct caller has no Store in front of it that took the
+                // fence. The Store takes it before its graph-write lock, and
+                // taking it again in the same transaction waits for nothing.
+                if (!statementCarriesSchemaFence(schemaFenceFusionPlan)) {
+                  await lockSchemaVersionForWrite(params.schemaFence);
+                }
                 const timestamp = nowIso();
                 const storedLowerBound = resolveStampedValidityLowerBound(
                   undefined,
@@ -5816,7 +5870,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
                     WHERE graph_id = ${params.schemaFence.graphId}
                       AND version = ${params.schemaFence.expectedVersion}
                       AND is_active = TRUE
-                    FOR SHARE
+                    ${schemaFenceInsertLockClause}
                   ), "input_rows" (graph_id, kind, id, create_props, update_props, ord) AS (
                     VALUES ${inputRows}
                   ), "upserted" AS (
@@ -6245,6 +6299,11 @@ function createTransactionBackend(
 
   if (sessionAtomicBatchAdapter !== undefined) {
     registerBundledAtomicSqlProgram(backend, sessionAtomicBatchAdapter);
+  }
+  if (
+    sessionAtomicBatchAdapter !== undefined &&
+    statementCarriesSchemaFence(resolveWriteFencePlan(backend))
+  ) {
     const mutateNodes = requireDefined(
       readRawLazyMember(backend, "executeAtomicNodeResolvedMutationSet"),
     ) as AtomicNodeResolvedMutationSetExecutor;

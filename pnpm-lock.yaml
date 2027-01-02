@@ -258,8 +258,8 @@ importers:
         specifier: ^9.0.0
         version: 9.0.0(@microsoft/api-extractor@7.61.3(@types/node@24.13.6))(jiti@2.7.0)(postcss@8.5.35)(tsx@4.23.18)(typescript@5.9.3)(yaml@2.9.1)
       typegraph-previous:
-        specifier: npm:@nicia-ai/typegraph@0.76.0
-        version: '@nicia-ai/typegraph@0.76.0(@electric-sql/pglite-pgvector@0.2.0(@electric-sql/pglite@0.6.4))(@electric-sql/pglite@0.6.4)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.2)(better-sqlite3@13.2.0)(drizzle-orm@0.45.4(@cloudflare/workers-types@5.20261217.1)(@electric-sql/pglite@0.6.4)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.2)(@types/better-sqlite3@9.6.0)(@types/pg@8.23.1)(better-sqlite3@13.2.0)(pg@8.23.1)(postgres@4.4.0))(pg@8.23.1)(postgres@4.4.0)(zod@4.6.7)'
+        specifier: npm:@nicia-ai/typegraph@0.78.0
+        version: '@nicia-ai/typegraph@0.78.0(@electric-sql/pglite-pgvector@0.2.0(@electric-sql/pglite@0.6.4))(@electric-sql/pglite@0.6.4)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.2)(better-sqlite3@13.2.0)(drizzle-orm@0.45.4(@cloudflare/workers-types@5.20261217.1)(@electric-sql/pglite@0.6.4)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.2)(@types/better-sqlite3@9.6.0)(@types/pg@8.23.1)(better-sqlite3@13.2.0)(pg@8.23.1)(postgres@4.4.0))(pg@8.23.1)(postgres@4.4.0)(zod@4.6.7)'
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
@@ -2010,18 +2010,18 @@ packages:
     resolution: {integrity: sha512-Zkq+/V9o34IKntqe8c0JMjxQ+MLF/t695x4IXHMKchHk/rn8rqpC1oZ3qouh1UFMDr/nRlrCtSlcsaxTmeclJg==}
     engines: {node: '>=19.0.0'}
 
-  '@nicia-ai/typegraph@0.76.0':
-    resolution: {integrity: sha512-+vmDC4IiZQfS3vL1jr1Iun0HQPwy6pqUzFLAZSJo58Nu57pE4ThLVhN+llzD2Upc4MpI9wdF1+yHjUFEbnIuEw==}
+  '@nicia-ai/typegraph@0.78.0':
+    resolution: {integrity: sha512-S/6gNrQQ9W6mpJkTQ8Z7cUcW4isotdCvKqeh6z8WnfduXn8PLuBv3/nEDCmFkOBMuQL/T+WnHN9+z1YKWj4lCA==}
     engines: {node: '>=22'}
     peerDependencies:
-      '@electric-sql/pglite': '>=0.5.0 <0.6.0'
+      '@electric-sql/pglite': '>=0.5.0 <0.7.0'
       '@electric-sql/pglite-pgvector': '>=0.0.2 <1.0.0'
       '@libsql/client': '>=0.6.0'
       '@neondatabase/serverless': '>=0.9.0 <2.0.0'
       better-sqlite3: '>=9.0.0 <14.0.0'
       drizzle-orm: '>=0.35.0 <1.0.0'
       pg: '>=8.0.0 <9.0.0'
-      postgres: '>=3.4.0 <4.0.0'
+      postgres: '>=3.4.0 <5.0.0'
       zod: ^4.5.0
     peerDependenciesMeta:
       '@electric-sql/pglite':
@@ -8893,7 +8893,7 @@ snapshots:
 
   '@neondatabase/serverless@1.2.2': {}
 
-  '@nicia-ai/typegraph@0.76.0(@electric-sql/pglite-pgvector@0.2.0(@electric-sql/pglite@0.6.4))(@electric-sql/pglite@0.6.4)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.2)(better-sqlite3@13.2.0)(drizzle-orm@0.45.4(@cloudflare/workers-types@5.20261217.1)(@electric-sql/pglite@0.6.4)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.2)(@types/better-sqlite3@9.6.0)(@types/pg@8.23.1)(better-sqlite3@13.2.0)(pg@8.23.1)(postgres@4.4.0))(pg@8.23.1)(postgres@4.4.0)(zod@4.6.7)':
+  '@nicia-ai/typegraph@0.78.0(@electric-sql/pglite-pgvector@0.2.0(@electric-sql/pglite@0.6.4))(@electric-sql/pglite@0.6.4)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.2)(better-sqlite3@13.2.0)(drizzle-orm@0.45.4(@cloudflare/workers-types@5.20261217.1)(@electric-sql/pglite@0.6.4)(@libsql/client@0.18.0)(@neondatabase/serverless@1.2.2)(@types/better-sqlite3@9.6.0)(@types/pg@8.23.1)(better-sqlite3@13.2.0)(pg@8.23.1)(postgres@4.4.0))(pg@8.23.1)(postgres@4.4.0)(zod@4.6.7)':
     dependencies:
       nanoid: 6.0.2
       zod: 4.6.7

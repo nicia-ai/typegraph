@@ -260,26 +260,14 @@ class SeedSteps extends fc.Arbitrary<Step[]> {
  * Replay the resulting steps with runWorkload and a reference implementation,
  * then pass both observations to an Oracle. An assertion drives shrinking.
  */
-export function workloadCommands(
-  maxCommands: number,
-  dialect: Workload["dialect"],
-  target: "previous" | "current" = "current",
-) {
-  // Parity defect in 0.76.0: on single-connection
-  // PGlite, awaiting a root collection call or store.transaction inside a
-  // transaction callback never settles and wedges the store. SQLite throws
-  // ConfigurationError (SERIALIZED_QUEUE_REENTRANT_SUBMISSION). Exclude
-  // these calls on PGlite because the oracle cannot compare a hang.
+export function workloadCommands(maxCommands: number) {
   const transaction = fc.record({
     kind: fc.constant("transaction"),
     outcome: fc.constantFrom("commit", "rollback" as const),
-    steps: fc.array(
-      dialect === "pglite" && target === "previous" ? atomic : nested,
-      {
-        minLength: 1,
-        maxLength: 3,
-      },
-    ),
+    steps: fc.array(nested, {
+      minLength: 1,
+      maxLength: 3,
+    }),
   });
 
   return fc.tuple(

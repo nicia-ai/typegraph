@@ -24,6 +24,10 @@ import {
   type NodeRowLockTarget,
   sortUniqueNodeRowLockTargets,
 } from "../../capabilities/node-row-lock-plan";
+import {
+  statementFormsOf,
+  type StatementTarget,
+} from "../../capabilities/statement-forms";
 import type {
   CountEdgesAtEndpointParams,
   DeleteEdgesBatchParams,
@@ -40,7 +44,6 @@ import type {
 } from "../../types";
 import { rowPropsToJsonText } from "../../types";
 import {
-  DIALECT_WRITES_IN_CTE,
   fencedDeleteStatement,
   verifiedWriteStatement,
 } from "./fused-program-statements";
@@ -1240,7 +1243,7 @@ function edgeInsertValues(
 /** The rows of a plain batch insert, in the order of `edgeColumnList`. */
 function edgeRowsToInsert(
   edges: Tables["edges"],
-  dialect: SqlDialect,
+  target: StatementTarget,
   params: readonly InsertEdgeParams[],
   timestamp: string,
 ): SQL {
@@ -1268,7 +1271,7 @@ function edgeRowsToInsert(
           timestamp,
         ]),
     },
-    dialect,
+    target,
   );
   return (
     given ??
@@ -1281,7 +1284,7 @@ function edgeRowsToInsert(
  */
 export function buildInsertEdgesBatch(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   params: readonly InsertEdgeParams[],
   timestamp: string,
 ): SQL {
@@ -1290,7 +1293,7 @@ export function buildInsertEdgesBatch(
 
   return sql`
     INSERT INTO ${edges} (${columns})
-    ${edgeRowsToInsert(edges, dialect, params, timestamp)}
+    ${edgeRowsToInsert(edges, target, params, timestamp)}
   `;
 }
 
@@ -1299,7 +1302,7 @@ export function buildInsertEdgesBatch(
  */
 export function buildInsertEdgesBatchReturning(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   params: readonly InsertEdgeParams[],
   timestamp: string,
 ): SQL {
@@ -1308,7 +1311,7 @@ export function buildInsertEdgesBatchReturning(
 
   return sql`
     INSERT INTO ${edges} (${columns})
-    ${edgeRowsToInsert(edges, dialect, params, timestamp)}
+    ${edgeRowsToInsert(edges, target, params, timestamp)}
     RETURNING *
   `;
 }
@@ -1475,7 +1478,7 @@ export function buildLockEdgeBatchEndpointsWithSchemaFence(
 
 function buildInsertEdgesBatchWithSchemaFenceStatement(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   params: readonly InsertEdgeParams[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -1483,6 +1486,7 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
   endpointLock: RowLockClause,
   returning: boolean,
 ): SQL {
+  const { dialect } = statementFormsOf(target);
   const { edges } = tables;
   const inputColumns = edgeInputColumns(edges);
   const postimages = params.map((edgeParams) =>
@@ -1595,7 +1599,7 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
   });
   const pgInput = rowsOf(
     { table: edges, columns: pgInputColumns, rows: () => pgRows },
-    dialect,
+    target,
   );
   const pgRowSelect = sql.join(
     inputColumns.map(
@@ -1644,7 +1648,7 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
  */
 export function buildInsertEdgesBatchWithSchemaFence(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   params: readonly InsertEdgeParams[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -1653,7 +1657,7 @@ export function buildInsertEdgesBatchWithSchemaFence(
 ): SQL {
   return buildInsertEdgesBatchWithSchemaFenceStatement(
     tables,
-    dialect,
+    target,
     params,
     timestamp,
     schemaFence,
@@ -1666,7 +1670,7 @@ export function buildInsertEdgesBatchWithSchemaFence(
 /** Schema-fenced edge batch variant returning inserted edge rows. */
 export function buildInsertEdgesBatchReturningWithSchemaFence(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   params: readonly InsertEdgeParams[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -1675,7 +1679,7 @@ export function buildInsertEdgesBatchReturningWithSchemaFence(
 ): SQL {
   return buildInsertEdgesBatchWithSchemaFenceStatement(
     tables,
-    dialect,
+    target,
     params,
     timestamp,
     schemaFence,
@@ -1693,7 +1697,7 @@ export function buildInsertEdgesBatchReturningWithSchemaFence(
  */
 export function buildInsertEdgesDurableBatchReturning(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   params: readonly InsertEdgeParams[],
   timestamp: string,
 ): SQL {
@@ -1702,7 +1706,7 @@ export function buildInsertEdgesDurableBatchReturning(
 
   return sql`
     INSERT INTO ${edges} (${columns})
-    ${edgeRowsToInsert(edges, dialect, params, timestamp)}
+    ${edgeRowsToInsert(edges, target, params, timestamp)}
     ON CONFLICT (
       ${sql.identifier(edges.graphId.name)},
       ${sql.identifier(edges.kind.name)},
@@ -2385,14 +2389,15 @@ export function buildAssertAtomicEdgeMutationPostimages(
  */
 export function buildVerifiedEdgeResolvedUpdate(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   entries: readonly AtomicEdgeResolvedUpdateEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
   rowLock?: RowLockClause,
 ): SQL | undefined {
-  if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
+  const { dialect, writesInWith } = statementFormsOf(target);
+  if (!writesInWith) return undefined;
   const guarded = guardedEdgeUpdate(
     tables,
     dialect,
@@ -2549,13 +2554,14 @@ export function buildAtomicEdgeDeleteBatchWithSchemaFence(
  */
 export function buildFencedEdgeDelete(
   tables: Tables,
-  dialect: SqlDialect,
+  target: StatementTarget,
   input: AtomicEdgeDeleteBatchInput,
   timestamp: string,
   schemaLockClause: SQL,
   rowLock?: RowLockClause,
 ): SQL | undefined {
-  if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
+  const { dialect, writesInWith } = statementFormsOf(target);
+  if (!writesInWith) return undefined;
   return fencedDeleteStatement(
     tables,
     buildAtomicEdgeDeleteBatchWithSchemaFence(

@@ -32,12 +32,14 @@ import {
   nodeIdentityFromRow,
   type NodeIdentityKey,
   nodeIdentityKey,
+  orientedEdgeChunksFor,
   reduceExpandedWorkingSet,
   runIterativeGraphOperation,
   smallestSharedNode,
   supportsTemporaryIteration,
   withInlineIterativeGraphOperation,
 } from "./iterative-graph-operation";
+import { assertSemanticOptionsSupported } from "./semantic";
 import type {
   InternalWeightedShortestPathOptions,
   NodeIdentifier,
@@ -56,6 +58,9 @@ type WeightedTraversalOptions = InternalTraversalOptions &
 type WeightedState = Readonly<{
   frontierCount: number;
   workingTableSize: number;
+  hasTarget: boolean;
+  targets: readonly PathNode[];
+  targetKeys: ReadonlySet<NodeIdentityKey>;
   /**
    * Cheapest known distance to any node with the target id, tracked in JS
    * from each round's RETURNING rows so the next round can prune with a
@@ -64,7 +69,7 @@ type WeightedState = Readonly<{
   bestTargetDistance: number | undefined;
 }>;
 
-type SeededRow = Readonly<{ node_id: string }>;
+type SeededRow = Readonly<{ node_id: string; node_kind: string }>;
 type ImprovedRow = Readonly<{
   node_id: string;
   node_kind: string;
@@ -121,6 +126,7 @@ export async function executeWeightedShortestPath<G extends GraphDef>(
   to: NodeIdentifier,
   options: InternalWeightedShortestPathOptions<G>,
 ): Promise<WeightedShortestPathResult | undefined> {
+  assertSemanticOptionsSupported(ctx, options, WEIGHTED_ALGORITHM_NAME);
   assertEdgeKinds(ctx, options.edges);
   assertWeightOptions(
     WEIGHTED_ALGORITHM_NAME,
@@ -192,10 +198,50 @@ async function findWeightedShortestPathInWorkingTable(
       );
       // A target no visible node carries can never be reached; converge
       // immediately instead of relaxing the source's entire component.
+      if (context.operation.resolveIdentity) {
+        const targets = await fetchVisibleWorkingNodes(context.operation, [
+          target,
+        ]);
+        if (targets.length === 0) {
+          return {
+            frontierCount: 0,
+            workingTableSize: 0,
+            hasTarget: false,
+            targets: [],
+            targetKeys: new Set(),
+            bestTargetDistance: undefined,
+          };
+        }
+        const targetKeys = new Set(
+          targets.map((node) => nodeIdentityKey(node)),
+        );
+        await context.executeTemporary(sql`
+          CREATE INDEX ${frontierIndexIdentifier(context)}
+          ON ${context.workingTable} (graph_id, run_id, improved_round)
+        `);
+        const seeded = await seedDistances(context, source);
+        const sourceIsTarget = seeded.some((row) =>
+          targetKeys.has(
+            nodeIdentityKey({ id: row.node_id, kind: row.node_kind }),
+          ),
+        );
+        return {
+          frontierCount: sourceIsTarget ? 0 : seeded.length,
+          workingTableSize: seeded.length,
+          hasTarget: true,
+          targets,
+          targetKeys,
+          bestTargetDistance: sourceIsTarget ? 0 : undefined,
+        };
+      }
+
       if (!(await hasVisibleNode(context.operation, target))) {
         return {
           frontierCount: 0,
           workingTableSize: 0,
+          hasTarget: false,
+          targets: [],
+          targetKeys: new Set(),
           bestTargetDistance: undefined,
         };
       }
@@ -210,6 +256,9 @@ async function findWeightedShortestPathInWorkingTable(
       return {
         frontierCount: seeded.length,
         workingTableSize: seeded.length,
+        hasTarget: true,
+        targets: [],
+        targetKeys: new Set(),
         // No seed is a target: endpoints that can name the same node are
         // short-circuited before this plan runs.
         bestTargetDistance: undefined,
@@ -219,6 +268,7 @@ async function findWeightedShortestPathInWorkingTable(
       const round = await relaxFrontierRound(
         context,
         target,
+        state.targetKeys,
         iteration,
         state.bestTargetDistance,
       );
@@ -228,13 +278,17 @@ async function findWeightedShortestPathInWorkingTable(
         // updates); acceptable because the size only paces the substrate's
         // ANALYZE refresh, where too-early merely refreshes stats sooner.
         workingTableSize: state.workingTableSize + round.frontierCount,
+        hasTarget: state.hasTarget,
+        targets: state.targets,
+        targetKeys: state.targetKeys,
         bestTargetDistance: round.bestTargetDistance,
       };
     },
     hasConverged(state: WeightedState) {
       return state.frontierCount === 0;
     },
-    async extractResult(context) {
+    async extractResult(context, state) {
+      if (!state.hasTarget) return;
       // Selects rather than refuses: the working-table
       // path is gated on temp tables/RETURNING, not recursive traversal, so
       // an engine that can run every relaxation round but lacks the
@@ -244,8 +298,18 @@ async function findWeightedShortestPathInWorkingTable(
         ctx.backend.capabilities,
       );
       return recursiveTraversal.supported ?
-          extractPathFromWorkingTable(context, target, maxIterations)
-        : extractPathByPredecessorWalk(context, target, maxIterations);
+          extractPathFromWorkingTable(
+            context,
+            target,
+            state.targets,
+            maxIterations,
+          )
+        : extractPathByPredecessorWalk(
+            context,
+            target,
+            state.targets,
+            maxIterations,
+          );
     },
   });
 }
@@ -293,6 +357,30 @@ async function seedDistances(
   source: ResolvedNodeEndpoint,
 ): Promise<readonly SeededRow[]> {
   const { operation, workingTable, graphId, runId } = context;
+  if (operation.resolveIdentity) {
+    return context.backend.execute<SeededRow>(
+      asCompiledControlRowsSql(sql`
+        INSERT INTO ${workingTable}
+          (graph_id, run_id, node_id, node_kind, distance, hops,
+           predecessor_id, predecessor_kind, improved_round)
+        SELECT DISTINCT
+          ${graphId}, ${runId},
+          COALESCE(c.class_id, n.id),
+          COALESCE(c.class_kind, n.kind),
+          0, 0, NULL, NULL, 0
+        FROM ${operation.schema.nodesTable} n
+        LEFT JOIN ${operation.schema.identityClosureTable} c
+          ON c.graph_id = ${graphId}
+          AND c.member_kind = n.kind
+          AND c.member_id = n.id
+        WHERE n.graph_id = ${graphId}
+          AND ${compileEndpointFilter(source, sql`n.id`, sql`n.kind`)}
+          AND ${operation.nodeTemporalFilter}
+        ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
+        RETURNING node_id, node_kind
+      `),
+    );
+  }
   return context.backend.execute<SeededRow>(
     asCompiledControlRowsSql(sql`
       INSERT INTO ${workingTable}
@@ -329,6 +417,7 @@ async function seedDistances(
 async function relaxFrontierRound(
   context: IterativeGraphRunContext,
   target: ResolvedNodeEndpoint,
+  targetKeys: ReadonlySet<NodeIdentityKey>,
   iteration: number,
   roundBound: number | undefined,
 ): Promise<FrontierRound> {
@@ -336,7 +425,10 @@ async function relaxFrontierRound(
   const { dialect } = operation.ctx;
   let frontierCount = 0;
   let bestTargetDistance = roundBound;
-  for (const edgeKinds of operation.edgeKindChunks) {
+  for (const edgeChunk of orientedEdgeChunksFor(
+    operation,
+    operation.direction,
+  )) {
     const sourceFilter = sql`
       w.graph_id = ${graphId}
       AND w.run_id = ${runId}
@@ -347,7 +439,7 @@ async function relaxFrontierRound(
       workingTable,
       sourceFilter,
       operation.direction,
-      edgeKinds,
+      edgeChunk,
     );
     const rows = await context.backend.execute<ImprovedRow>(
       asCompiledControlRowsSql(sql`
@@ -399,7 +491,11 @@ async function relaxFrontierRound(
     frontierCount += rows.length;
     for (const row of rows) {
       const improved = { id: row.node_id, kind: row.node_kind };
-      if (!endpointNames(target, improved)) continue;
+      const matchesTarget =
+        operation.resolveIdentity ?
+          targetKeys.has(nodeIdentityKey(improved))
+        : endpointNames(target, improved);
+      if (!matchesTarget) continue;
       const distance = Number(row.distance);
       if (bestTargetDistance === undefined || distance < bestTargetDistance) {
         bestTargetDistance = distance;
@@ -421,6 +517,7 @@ async function relaxFrontierRound(
 async function extractPathFromWorkingTable(
   context: IterativeGraphRunContext,
   target: ResolvedNodeEndpoint,
+  targets: readonly PathNode[],
   maxIterations: number,
 ): Promise<WeightedShortestPathResult | undefined> {
   const { workingTable, graphId, runId } = context;
@@ -429,7 +526,7 @@ async function extractPathFromWorkingTable(
       WITH RECURSIVE chain AS (
         SELECT best.node_id, best.node_kind, best.distance, best.hops,
           best.predecessor_id, best.predecessor_kind, 0 AS position
-        FROM (${selectCheapestTargetRowSql(context, target)}) best
+        FROM (${selectCheapestTargetRowSql(context, target, targets)}) best
         UNION ALL
         SELECT w.node_id, w.node_kind, w.distance, w.hops,
           w.predecessor_id, w.predecessor_kind, c.position + 1
@@ -458,17 +555,37 @@ async function extractPathFromWorkingTable(
 
 /**
  * The one owner of the "cheapest row carrying the target id" decision (ties
- * broken by kind in binary collation, matching the id's fixed value): the
- * recursive extractor above and the predecessor-walk fallback below both
- * anchor on this fragment, so their tie-break cannot drift apart the way a
- * second inline copy of this `ORDER BY` would let it.
+ * broken by id then kind in binary collation): the recursive extractor above
+ * and the predecessor-walk fallback below both anchor on this fragment, so
+ * their tie-break cannot drift apart the way a second inline copy of this
+ * `ORDER BY` would let it.
  */
 function selectCheapestTargetRowSql(
   context: IterativeGraphRunContext,
   target: ResolvedNodeEndpoint,
+  targets: readonly PathNode[],
 ): SqlFragment {
   const { operation, workingTable, graphId, runId } = context;
   const { dialect } = operation.ctx;
+  if (operation.resolveIdentity) {
+    const targetFilter = sql`(${sql.join(
+      targets.map(
+        (resolvedTarget) =>
+          sql`(node_id = ${resolvedTarget.id} AND node_kind = ${resolvedTarget.kind})`,
+      ),
+      sql` OR `,
+    )})`;
+    return sql`
+      SELECT node_id, node_kind, distance, hops,
+        predecessor_id, predecessor_kind
+      FROM ${workingTable}
+      WHERE graph_id = ${graphId}
+        AND run_id = ${runId}
+        AND ${targetFilter}
+      ORDER BY distance ASC, ${dialect.binaryText(sql`node_id`)}, ${dialect.binaryText(sql`node_kind`)}
+      LIMIT 1
+    `;
+  }
   return sql`
     SELECT node_id, node_kind, distance, hops,
       predecessor_id, predecessor_kind
@@ -548,10 +665,11 @@ export async function collectPredecessorChain(
 async function extractPathByPredecessorWalk(
   context: IterativeGraphRunContext,
   target: ResolvedNodeEndpoint,
+  targets: readonly PathNode[],
   maxIterations: number,
 ): Promise<WeightedShortestPathResult | undefined> {
   const rows = await context.backend.execute<PredecessorChainRow>(
-    asCompiledReadRowsSql(selectCheapestTargetRowSql(context, target)),
+    asCompiledReadRowsSql(selectCheapestTargetRowSql(context, target, targets)),
   );
   const first = rows[0];
   if (first === undefined) return undefined;
@@ -602,11 +720,21 @@ async function findWeightedSelfPath(
       options.weightProperty,
       options.defaultWeight,
     );
-    const nodes = await fetchVisibleWorkingNodes(operation, [source, target]);
-    const node = smallestSharedNode(
-      nodes.filter((candidate) => endpointNames(source, candidate)),
-      nodes.filter((candidate) => endpointNames(target, candidate)),
-    );
+    let node: PathNode | undefined;
+    if (operation.resolveIdentity) {
+      const sources = await fetchVisibleWorkingNodes(operation, [source]);
+      const targets =
+        source.id === target.id && source.kind === target.kind ?
+          sources
+        : await fetchVisibleWorkingNodes(operation, [target]);
+      node = smallestSharedNode(sources, targets);
+    } else {
+      const nodes = await fetchVisibleWorkingNodes(operation, [source, target]);
+      node = smallestSharedNode(
+        nodes.filter((candidate) => endpointNames(source, candidate)),
+        nodes.filter((candidate) => endpointNames(target, candidate)),
+      );
+    }
     if (node === undefined) return;
     return { nodes: [node], depth: 0, totalWeight: 0 };
   });
@@ -629,18 +757,30 @@ async function findWeightedShortestPathInline(
       options.weightProperty,
       options.defaultWeight,
     );
-    const endpoints = await fetchVisibleWorkingNodes(operation, [
-      source,
-      target,
-    ]);
-    const sources = endpoints.filter((node) => endpointNames(source, node));
+    let sources: readonly PathNode[];
+    let targets: readonly PathNode[];
+    if (operation.resolveIdentity) {
+      sources = await fetchVisibleWorkingNodes(operation, [source]);
+      targets = await fetchVisibleWorkingNodes(operation, [target]);
+    } else {
+      const endpoints = await fetchVisibleWorkingNodes(operation, [
+        source,
+        target,
+      ]);
+      sources = endpoints.filter((node) => endpointNames(source, node));
+      targets = endpoints.filter((node) => endpointNames(target, node));
+    }
     // A target no visible node carries can never be reached; skip relaxing
     // the source's entire component.
-    if (
-      sources.length === 0 ||
-      !endpoints.some((node) => endpointNames(target, node))
-    ) {
+    if (sources.length === 0 || targets.length === 0) {
       return;
+    }
+    const targetKeys = new Set(targets.map((node) => nodeIdentityKey(node)));
+    const overlappingSource = sources.find((node) =>
+      targetKeys.has(nodeIdentityKey(node)),
+    );
+    if (overlappingSource !== undefined) {
+      return { nodes: [overlappingSource], depth: 0, totalWeight: 0 };
     }
 
     const settled = new Map<NodeIdentityKey, WeightedVisitedNode>(
@@ -705,7 +845,7 @@ async function findWeightedShortestPathInline(
         });
         improved.push({ id: candidate.id, kind: candidate.kind });
         if (
-          endpointNames(target, candidate) &&
+          targetKeys.has(candidateKey) &&
           (bestTargetDistance === undefined ||
             candidate.distance < bestTargetDistance)
         ) {
@@ -717,7 +857,7 @@ async function findWeightedShortestPathInline(
       );
     }
 
-    return buildWeightedPathResult(settled, target);
+    return buildWeightedPathResult(settled, targetKeys);
   });
 }
 
@@ -769,11 +909,11 @@ function reduceWeightedCandidate(
  */
 function buildWeightedPathResult(
   visited: ReadonlyMap<NodeIdentityKey, WeightedVisitedNode>,
-  target: ResolvedNodeEndpoint,
+  targetKeys: ReadonlySet<NodeIdentityKey>,
 ): WeightedShortestPathResult | undefined {
   let best: WeightedVisitedNode | undefined;
-  for (const node of visited.values()) {
-    if (!endpointNames(target, node)) continue;
+  for (const [key, node] of visited) {
+    if (!targetKeys.has(key)) continue;
     if (
       best === undefined ||
       node.distance < best.distance ||

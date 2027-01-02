@@ -21,6 +21,7 @@ import {
 import { isExternalIri } from "../ontology/external-iri";
 import { type OntologyRelation } from "../ontology/types";
 import { type NamedOntologyRelation } from "../ontology/validation";
+import type { TraversalExpansion } from "../query/ast";
 import { compareCodePoints } from "../utils/compare";
 import { requireDefined } from "../utils/presence";
 import { encodeTupleKey } from "../utils/tuple-key";
@@ -1662,4 +1663,109 @@ function computeEdgeInverses(
   }
 
   return result;
+}
+
+const TRAVERSAL_EXPANSION_SET: Readonly<Record<TraversalExpansion, true>> = {
+  none: true,
+  implying: true,
+  inverse: true,
+  all: true,
+};
+
+/**
+ * Exhaustive list of edge-traversal expansion modes, derived from
+ * {@link TraversalExpansion}.
+ */
+export const TRAVERSAL_EXPANSION_MODES: readonly TraversalExpansion[] =
+  Object.keys(TRAVERSAL_EXPANSION_SET) as readonly TraversalExpansion[];
+
+/**
+ * Single owner for checking whether a string is a supported edge-traversal
+ * expansion mode (`"none" | "implying" | "inverse" | "all"`).
+ */
+export function isValidTraversalExpansion(
+  value: string,
+): value is TraversalExpansion {
+  return Object.hasOwn(TRAVERSAL_EXPANSION_SET, value);
+}
+
+/**
+ * Computes the oriented edge-kind expansion for `requestedKinds` under one
+ * expansion mode. Single owner consumed by both `QueryBuilder.traverse()`
+ * and `store.algorithms.*`:
+ *
+ * - `"none"`: returns deduplicated `requestedKinds` with no inverses.
+ * - `"implying"`: adds edge kinds that transitively imply each requested kind
+ *   without flipping direction.
+ * - `"inverse"`: adds the declared inverse of each requested kind (single
+ *   inverse step, without `implies`).
+ * - `"all"`: repeats `implies` and `inverseOf` until fixpoint so chains like
+ *   `inverseOf(A, B), implies(C, B), inverseOf(C, D)` include `D` in
+ *   `edgeKinds` and `B`, `C` in `inverseEdgeKinds`.
+ */
+export function expandEdgeKinds(
+  registry: Pick<KindRegistry, "expandImplyingEdges" | "getInverseEdge">,
+  requestedKinds: readonly string[],
+  mode: TraversalExpansion,
+): Readonly<{
+  edgeKinds: readonly string[];
+  inverseEdgeKinds: readonly string[];
+}> {
+  if (mode === "none") {
+    return { edgeKinds: [...new Set(requestedKinds)], inverseEdgeKinds: [] };
+  }
+
+  if (mode === "implying") {
+    const direct = new Set<string>();
+    for (const kind of requestedKinds) {
+      for (const implying of registry.expandImplyingEdges(kind)) {
+        direct.add(implying);
+      }
+    }
+    return { edgeKinds: [...direct], inverseEdgeKinds: [] };
+  }
+
+  if (mode === "inverse") {
+    const direct = new Set<string>(requestedKinds);
+    const inverse = new Set<string>();
+    for (const kind of direct) {
+      const inverseKind = registry.getInverseEdge(kind);
+      if (inverseKind !== undefined) {
+        inverse.add(inverseKind);
+      }
+    }
+    return { edgeKinds: [...direct], inverseEdgeKinds: [...inverse] };
+  }
+
+  // mode === "all": fixpoint closure over implies and inverseOf.
+  const direct = new Set<string>();
+  const inverse = new Set<string>();
+  const queue: Readonly<{ edgeKind: string; reversed: boolean }>[] = [];
+
+  const enqueue = (edgeKind: string, reversed: boolean): void => {
+    const target = reversed ? inverse : direct;
+    if (target.has(edgeKind)) return;
+    target.add(edgeKind);
+    queue.push({ edgeKind, reversed });
+  };
+
+  for (const kind of requestedKinds) {
+    enqueue(kind, false);
+  }
+
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head];
+    head += 1;
+    if (current === undefined) continue;
+    for (const implying of registry.expandImplyingEdges(current.edgeKind)) {
+      enqueue(implying, current.reversed);
+    }
+    const inverseKind = registry.getInverseEdge(current.edgeKind);
+    if (inverseKind !== undefined) {
+      enqueue(inverseKind, !current.reversed);
+    }
+  }
+
+  return { edgeKinds: [...direct], inverseEdgeKinds: [...inverse] };
 }

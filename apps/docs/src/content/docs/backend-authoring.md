@@ -39,6 +39,11 @@ authoring entrypoints, `/backend` and `/adapters/drizzle/engine`, are not part
 of it. Using a first-party backend through the application API never depends
 on the authoring surface staying stable.
 
+While the package is below 1.0, semver puts breaking changes in minor releases:
+0.78 to 0.79 may break, 0.78.0 to 0.78.1 does not. Storage has its own version,
+which says whether releases can share a database during a deploy (see
+[Base-schema versions and rolling deploys](/backend-setup/#base-schema-versions-and-rolling-deploys)).
+
 ## What a profile is
 
 A `SqlEngineProfile` is the data and dialect closures one SQL engine
@@ -324,6 +329,12 @@ protocol supports reading it, rides the SAME acquisition statement — pass
 keep recorded capture and match-key convergence trusting a real fact instead
 of failing closed on an unknown one.
 
+Under `"row"`, no node, edge or claim write sends a row-locking clause (`FOR UPDATE`, `FOR NO
+KEY UPDATE`, `FOR KEY SHARE`, `FOR SHARE`): a fence row stands in for each, or
+the statement is written so that it needs none. An engine that parses those
+clauses but does not honor them is therefore safe under this declaration, and
+one that rejects them works.
+
 ### Declaring a `serializationFailure` classifier
 
 `isSerializationFailure` (the one predicate every retry owner consults)
@@ -376,6 +387,48 @@ trade for a one-off `serializationFailure` override; a backend meant to keep
 first-party standing declares `serializationFailure` inside the builder
 function that constructs `profile` in the first place, rather than spreading
 the finished object afterward.
+
+## Declining a statement form
+
+Some PostgreSQL-compatible engines lack a statement that the bundled
+PostgreSQL backend uses. Two capabilities decline one:
+
+| Capability | Declare `false` when the engine lacks | What TypeGraph sends instead |
+| --- | --- | --- |
+| `writesInWith` | `INSERT`, `UPDATE` or `DELETE` inside a `WITH` clause | The same writes as several statements of one transaction |
+| `rowsFromJson` | `json_populate_recordset` over a table's row type | One bound parameter per value, split by `maxBindParameters` |
+
+Two bundled PostgreSQL capabilities promise statements written in these forms,
+so you lower them at the same time:
+
+```typescript
+import { createPostgresBackend } from "@nicia-ai/typegraph/adapters/drizzle/postgres";
+
+const backend = createPostgresBackend(db, {
+  capabilities: {
+    writesInWith: false,
+    rowsFromJson: false,
+    recordedCommit: "atomic-clock", // or "per-step"
+    atomicNodeInsertClaims: false,
+  },
+});
+```
+
+`recordedCommit: "single-statement"` needs both forms, and
+`atomicNodeInsertClaims: true` needs `writesInWith`. A declaration that
+contradicts itself is refused when the backend is built, with
+`CAPABILITY_DECLARATION_CONTRADICTION` and every capability to change in
+`details.members`. Declaring `true` on SQLite is refused the same way.
+
+The stored data and the results are the same. Writes cost more round trips, and
+three things need an interactive transaction or are not available:
+
+- Instantiating a graph template takes two statements in one transaction, so it
+  is refused on a driver that cannot hold one.
+- `tx.writeNodeUpsertBatch()` is a single statement by contract. It throws
+  `UnsupportedBackendCapabilityError` without `writesInWith`.
+- A create whose search projections would ride in its own statement writes them
+  in a transaction instead.
 
 ## Removing `fenceSql`
 
@@ -509,6 +562,7 @@ contract.
 
 | Code | When |
 | --- | --- |
+| `CAPABILITY_DECLARATION_CONTRADICTION` | The declared capabilities contradict each other, for example `writesInWith: false` beside the inherited `recordedCommit: "single-statement"`. `details.members` names what to change (see [Declining a statement form](#declining-a-statement-form)). |
 | `ENGINE_PROFILE_REQUIRES_WRITE_FENCE_DECLARATION` | The profile's resolved capabilities omit `writeFence` — `createSqlBackend` has no write-fence decision to resolve and refuses outright, naming the one capabilities line to add. |
 | `WRITE_FENCE_SQL_UNAVAILABLE` | The resolved capabilities declare `mechanism: "advisory"` but the profile's `fenceSql` is missing the member that mechanism/drain combination needs; or `mechanism: "row"` with `drain: "table-lock"` but no `fenceSql.lockTables`. A `"row"` target missing `tableNames.fences` is NOT refused here — it refuses the first time a keyed site actually acquires the fence row. |
 | `WRITE_FENCE_DECLARATION_INVALID` | The declared `writeFence` carries an unrecognized `mechanism`, `drain`, or `conflict` string; a `drain` key on a mechanism other than `"advisory"` / `"row"`; a `conflict` key on anything but `"row"`; or `conflict: "commit-time"` on a target whose own `capabilities.execution.interactiveTransactions` is `false` — that value is honored only by the `"optimistic-retry"` execution tier, which never derives without an interactive transaction to replay inside, so accepting it there would silently drop it rather than apply it. `resolveWriteFencePlan` validates the raw value (a plain-JavaScript author is not held to the discriminated-union type) before shaping a plan from it. |
@@ -679,7 +733,7 @@ contracts before upgrading.
 | `insertNodesBatch` | Optional | Insert many node rows, returning nothing. | Absent: one `insertNodeNoReturn` (or `insertNode`) per row, in input order. |
 | `insertNodesBatchReturning` | Optional | Insert many node rows and return them. | Rows are matched by `(kind, id)`, so order does not matter. A missing row is an error. Absent: one `insertNode` per row. |
 | `updateNode` | Required | Update the `(kind, id)` row and return its after-image. Apply `expectedValidFrom`, `expectedVersion` (`version = expectedVersion`) and `expectedProps` (`props = expectedProps`, compared as the column's type compares: text on SQLite, `jsonb` on PostgreSQL) when they are present: a mismatch matches no row. | The returned row is the after-image the store syncs sidecars from. A miss must be the `no_row_returned` error above. The store states `expectedVersion` and `expectedProps` on every node update, and takes node updates only through a backend that declares `capabilities.nodeUpdatePrecondition` — `"version-and-props"` when the predicate is the only fence, `"held-read"` when the backend also holds the update's planning read to its write (`lockNodes` with `"update"` inside a transaction, or a writer slot taken before the read); without it they are refused with `NODE_UPDATE_PRECONDITION_UNSUPPORTED` before the update writes anything. A declaring backend whose returned row's `version` is not exactly one past `expectedVersion` is refused with a `ConfigurationError` once the write's claims are settled. |
-| `updateResolvedNodesBatch` | Optional | Update a resolved set all-or-nothing behind its gate: every entry's `expectedVersion` and `expectedProps`. Return every updated row, or `[]` when the gate refused. | Rows are matched by id and checked against the entries. `[]` makes the store recover row by row through `updateNode`; a partial count is a `ConfigurationError`. Absent: the per-row path. |
+| `updateResolvedNodesBatch` | Optional | Update a resolved set all-or-nothing behind its gate: every entry's `expectedVersion` and `expectedProps`. Return every updated row, or `[]` when the gate refused. | Rows are matched by id and checked against the entries. `[]` makes the store recover row by row through `updateNode`; a partial count is a `ConfigurationError`. Absent: the per-row path. Omit it where a row can change while the statement waits for another and no row lock holds it; the bundled factories do so under a `"row"` fence. |
 | `updateNodeSet`, `compareAndSetNode` | Optional | Apply one set-based update. Return `{ affectedCount, rows }`, with `rows` holding the after-image of every affected row. | `rows` drive validation and the sidecar and claim rebuild; `affectedCount` is returned to the caller. Absent: `updateWhere()` and compare-and-set refuse with `SET_UPDATE_UNSUPPORTED` / `COMPARE_AND_SET_UNSUPPORTED`. They also need interactive transactions. |
 | `upsertHeterogeneousNodes` | Optional | Upsert plain caller-id nodes across kinds behind the stated schema fence. Return one row per entry, in entry order. | Read positionally. A row count different from the entry count is `HETEROGENEOUS_NODE_BATCH_STALE_SCHEMA`. Absent: `tx.writeNodeUpsertBatch()` refuses with `UnsupportedBackendCapabilityError`. |
 | `deleteNode` | Required | Tombstone one node row, returning nothing. | The store then releases the node's uniqueness and `disjointWith` entries through `releaseUniquesByOwner`, and removes its embeddings and fulltext row, through the sidecar members below. |

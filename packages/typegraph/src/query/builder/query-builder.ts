@@ -39,6 +39,7 @@ import {
   type CompositionViaRef,
   partitionCompositionEdgeKindsByDirection,
 } from "../../registry/composition-relation";
+import { expandEdgeKinds } from "../../registry/kind-registry";
 import { isInteropProbeKey } from "../../utils/object";
 import {
   type AggregateExpr,
@@ -2691,49 +2692,7 @@ export class QueryBuilder<
     edgeKinds: readonly string[];
     inverseEdgeKinds: readonly string[];
   }> {
-    const includeImplyingEdges =
-      expansion === "implying" || expansion === "all";
-    const includeInverseEdges = expansion === "inverse" || expansion === "all";
-    const directKinds =
-      includeImplyingEdges ?
-        requestedKinds.flatMap((kind) =>
-          this.#config.registry.expandImplyingEdges(kind),
-        )
-      : requestedKinds;
-    const edgeKinds = [...new Set(directKinds)];
-    const inverseEdgeKinds =
-      includeInverseEdges ?
-        this.#expandInverseTraversalEdgeKinds(edgeKinds, includeImplyingEdges)
-      : [];
-    return { edgeKinds, inverseEdgeKinds };
-  }
-
-  #expandInverseTraversalEdgeKinds(
-    edgeKinds: readonly string[],
-    includeImplyingEdges: boolean,
-  ): readonly string[] {
-    const inverseKinds = new Set<string>();
-
-    for (const kind of edgeKinds) {
-      const inverseKind = this.#config.registry.getInverseEdge(kind);
-      if (inverseKind === undefined) {
-        continue;
-      }
-
-      inverseKinds.add(inverseKind);
-
-      if (!includeImplyingEdges) {
-        continue;
-      }
-
-      for (const implyingKind of this.#config.registry.expandImplyingEdges(
-        inverseKind,
-      )) {
-        inverseKinds.add(implyingKind);
-      }
-    }
-
-    return [...inverseKinds];
+    return expandEdgeKinds(this.#config.registry, requestedKinds, expansion);
   }
 
   /**

@@ -35,6 +35,7 @@ import type { ConstraintFenceViolation } from "../store/claims/verify";
 // a value cycle.
 import type { MaterializeIndexesResult } from "../store/materialize-indexes";
 import type { CompositionCascadedPart } from "../store/types";
+import { formatBaseSchemaVersion } from "../utils/base-schema-version";
 
 // ============================================================
 // Types
@@ -2515,8 +2516,17 @@ export class MigrationError extends TypeGraphError {
 }
 
 export type BaseSchemaMigrationErrorDetails = Readonly<{
+  /**
+   * The version the database holds. Versions after 10 are stored as
+   * `major * 1000 + minor`: 10001 is 10.1.
+   */
   installedVersion: number | undefined;
+  /** The version this release was built for, stored the same way. */
   requiredVersion: number;
+  /**
+   * `"newer"` only for a later major version. A release opens a database whose
+   * minor version is later than its own.
+   */
   reason: "missing" | "stale" | "newer";
 }>;
 
@@ -2538,11 +2548,11 @@ export class BaseSchemaMigrationError extends TypeGraphError {
     const installed =
       details.installedVersion === undefined ?
         "no installation marker"
-      : `base schema version ${String(details.installedVersion)}`;
+      : `base schema version ${formatBaseSchemaVersion(details.installedVersion)}`;
     super(
       details.reason === "newer" ?
-        `The database has ${installed}, which is newer than this TypeGraph release supports (version ${String(details.requiredVersion)}).`
-      : `The database has ${installed}; this TypeGraph release requires base schema version ${String(details.requiredVersion)}.`,
+        `The database has ${installed}, which is newer than this TypeGraph release supports (version ${formatBaseSchemaVersion(details.requiredVersion)}).`
+      : `The database has ${installed}; this TypeGraph release requires base schema version ${formatBaseSchemaVersion(details.requiredVersion)}.`,
       "BASE_SCHEMA_MIGRATION_REQUIRED",
       {
         category: "system",
