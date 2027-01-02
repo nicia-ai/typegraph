@@ -1504,9 +1504,15 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       },
     );
 
-    it.runIf(context.serverLaneConcurrency).each([true, false])(
-      "passes on a statement refused (25P02) by another transaction as the callback's own error (handle read: %s)",
-      async (readsHandle) => {
+    it
+      .runIf(context.serverLaneConcurrency)
+      .each([
+        { rejects: "the callback, handle unread" },
+        { rejects: "the callback, handle read" },
+        { rejects: "a nested transaction of the handle" },
+      ])(
+      "passes on a statement refused (25P02) by another transaction as the callback's own error (rejects: $rejects)",
+      async ({ rejects }) => {
         const store = await context.createStore(outcomeGraph);
         const other = await context.createSerializedBackend();
         try {
@@ -1514,11 +1520,15 @@ export function registerTransactionCommitOutcomeIntegrationTests(
             FOREIGN_FAILURES["a statement refused (25P02) by"],
           )(other.backend);
           expect(engineCodeOf(refusal)).toBe("25P02");
+          const reject = () => Promise.reject(refusal as Error);
 
           const rejection = await failureOf(
             store.transaction((tx) => {
-              if (readsHandle) nativeHandleOf(tx);
-              return Promise.reject(refusal as Error);
+              if (rejects === "the callback, handle unread") return reject();
+              const native = nativeHandleOf(tx) as NativeStatementRunner;
+              if (rejects === "the callback, handle read") return reject();
+              // The savepoint opens, so the refusal is not this transaction's.
+              return requireDefined(native.transaction?.(reject));
             }),
           );
 

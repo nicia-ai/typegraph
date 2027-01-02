@@ -336,8 +336,11 @@ type StatementObserver = Readonly<{
   sent: () => void;
   succeeded: () => void;
   failed: (error: unknown) => void;
-  /** A nested scope of the driver was opened and returned `result`. */
-  scope: (result: unknown) => void;
+  /**
+   * A nested scope of the driver was opened and returned `result`. `entered`
+   * tells whether the scope's callback has been called.
+   */
+  scope: (result: unknown, entered: () => boolean) => void;
   /** A statement was handed to the driver client and returned `result`. */
   handed: (statement: unknown, result: unknown) => void;
   /** The arguments a statement member is called with, in place of `args`. */
@@ -406,7 +409,7 @@ function createStatementObserver(
       if (evidence.commitReply.armed || evidence.concluded) return;
       evidence.abortedBy = undefined;
     },
-    scope(result) {
+    scope(result, entered) {
       if (!(result instanceof Promise)) return;
       // The driver sends the scope's savepoint statements itself, out of
       // sight. Once the scope ends, the transaction is as it was before it.
@@ -416,8 +419,12 @@ function createStatementObserver(
       };
       result.then(restore, (error: unknown) => {
         restore();
-        // An aborted transaction refuses the savepoint itself.
+        // An aborted transaction refuses the savepoint itself. The driver calls
+        // the callback only once the savepoint is open: from then on, this
+        // transaction's refusals are seen on the scope's own client, and any
+        // other one is an error the callback brought from elsewhere.
         if (
+          !entered() &&
           typeof error === "object" &&
           error !== null &&
           isPostgresFailedTransactionError(error)
@@ -682,13 +689,15 @@ function observeClient(
       if (property === SCOPED_CLIENT_MEMBER) {
         // The scope's statements run on the client handed to its callback.
         return (...args: unknown[]): unknown => {
+          let entered = false;
           const result: unknown = Reflect.apply(
             value,
             target,
             args.map((argument) =>
               typeof argument === "function" ?
-                (scoped: unknown, ...rest: unknown[]): unknown =>
-                  Reflect.apply(argument, undefined, [
+                (scoped: unknown, ...rest: unknown[]): unknown => {
+                  entered = true;
+                  return Reflect.apply(argument, undefined, [
                     (
                       (typeof scoped === "object" && scoped !== null) ||
                       typeof scoped === "function"
@@ -696,11 +705,12 @@ function observeClient(
                       observeClient(scoped, observer, gate)
                     : scoped,
                     ...rest,
-                  ])
+                  ]);
+                }
               : argument,
             ),
           );
-          observer.scope(result);
+          observer.scope(result, () => entered);
           return result;
         };
       }
