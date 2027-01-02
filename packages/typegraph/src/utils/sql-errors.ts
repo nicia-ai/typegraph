@@ -1108,6 +1108,8 @@ export function carrySerializationFailureClassifier(
   }
 }
 
+/** `TransactionConflictError`'s code. */
+const TRANSACTION_CONFLICT_CODE = "TRANSACTION_CONFLICT";
 /** `TransactionRolledBackError`'s code. */
 const TRANSACTION_ROLLED_BACK_CODE = "TRANSACTION_ROLLED_BACK";
 /** `TransactionOutcomeUnknownError`'s code. */
@@ -1160,6 +1162,39 @@ export function isRetryableConflictError(error: unknown): boolean {
 function typeGraphErrorCode(link: unknown): unknown {
   if (!(link instanceof Error)) return undefined;
   return Reflect.get(link, "code");
+}
+
+/** Cross-copy symbol marking the cause of a request for a fresh transaction. */
+const REPLAY_REQUEST_MARKER: unique symbol = typeGraphGlobalSymbol(
+  "transaction-replay-request-v1",
+);
+
+/**
+ * Marks `cause` as TypeGraph's reason to ask for a fresh transaction; the
+ * request is the `TransactionConflictError` that carries it.
+ *
+ * @internal
+ */
+export function markReplayRequest(cause: Error): Error {
+  Object.defineProperty(cause, REPLAY_REQUEST_MARKER, { value: true });
+  return cause;
+}
+
+/**
+ * Whether `error` itself asks for a fresh transaction. Unlike
+ * {@link markRetryableConflictError}'s mark, this one counts nowhere deeper in
+ * a cause chain: a callback that catches the request and returns has taken the
+ * retry out of TypeGraph's hands, and its transaction rejects with the
+ * `TransactionDoomedError` that names the request as its cause.
+ *
+ * @internal
+ */
+export function isReplayRequest(error: unknown): boolean {
+  if (typeGraphErrorCode(error) !== TRANSACTION_CONFLICT_CODE) return false;
+  const cause: unknown = Reflect.get(error as object, "cause");
+  return (
+    canReadProperty(cause) && Reflect.get(cause, REPLAY_REQUEST_MARKER) === true
+  );
 }
 
 /**

@@ -17,8 +17,10 @@
 import { ConfigurationError, TransactionConflictError } from "../../errors";
 import { delay } from "../../utils/delay";
 import {
+  isReplayRequest,
   isRetryableConflictError,
   isSerializationFailure,
+  markReplayRequest,
   markRetryableConflictError,
 } from "../../utils/sql-errors";
 import {
@@ -32,18 +34,17 @@ import { type BackendCapabilities } from "../types";
  * replay from a fresh transaction under the same explicit retry budget it
  * uses for database conflicts. No driver SQLSTATE is invented.
  *
- * It carries the mark every copy of this package recognizes: the Store raises
- * it, and an adapter loaded from another copy has to know it for what it is.
+ * Its cause carries a mark every copy of this package recognizes: the Store
+ * raises it, and an adapter loaded from another copy has to know it for what it
+ * is. Only the request itself is replayed ({@link isReplayRequest}).
  */
 export function transactionReplayRequired(
   operation: string,
   message: string,
 ): TransactionConflictError {
-  return markRetryableConflictError(
-    new TransactionConflictError(
-      { operation, attempts: 1 },
-      { cause: new Error(message) },
-    ),
+  return new TransactionConflictError(
+    { operation, attempts: 1 },
+    { cause: markReplayRequest(new Error(message)) },
   );
 }
 
@@ -197,6 +198,7 @@ export function __restoreRetriedUnitAsyncContextForTesting(): void {
  */
 export function isReplayableFailure(error: unknown, target?: object): boolean {
   return (
+    isReplayRequest(error) ||
     isSerializationFailure(unwrapNestedConflict(error), target) ||
     isSerializationFailure(error, target)
   );

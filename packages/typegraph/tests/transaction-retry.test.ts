@@ -22,10 +22,12 @@ import {
   __restoreRetriedUnitAsyncContextForTesting,
   __setRetriedUnitAsyncContextForTesting,
   runRetriedUnit,
+  transactionReplayRequired,
 } from "../src/backend/capabilities/retried-unit";
 import {
   ConfigurationError,
   TransactionConflictError,
+  TransactionDoomedError,
   TransactionOutcomeUnknownError,
 } from "../src/errors";
 import {
@@ -303,6 +305,45 @@ describe("runRetriedUnit", () => {
       }),
     ).rejects.toBe(unknownOutcome);
     expect(unknownOutcomeAttempts).toBe(1);
+  });
+});
+
+async function attemptsOf(failure: unknown, attempts: number) {
+  let ran = 0;
+  const rejection: unknown = await runRetriedUnit(
+    { operation: "store.transaction()", attempts },
+    async () => {
+      await Promise.resolve();
+      ran += 1;
+      throw failure;
+    },
+  ).catch((error: unknown) => error);
+  return { ran, rejection };
+}
+
+describe("a request for a fresh transaction", () => {
+  it("runs the unit again, and keeps the reason as the cause once the attempts are spent", async () => {
+    const request = transactionReplayRequired("batch", "a row came back");
+
+    const { ran, rejection } = await attemptsOf(request, 2);
+
+    expect(ran).toBe(2);
+    expect(rejection).toMatchObject({
+      name: "TransactionConflictError",
+      details: { operation: "store.transaction()", attempts: 2 },
+      cause: request.cause,
+    });
+    // An enclosing owner that cannot tell it is nested still sees a request.
+    const enclosing = await attemptsOf(rejection, 2);
+    expect(enclosing.ran).toBe(2);
+  });
+
+  it("does not when the callback caught it: the doomed transaction rejects as itself", async () => {
+    const doomed = new TransactionDoomedError({
+      cause: transactionReplayRequired("batch", "a row came back"),
+    });
+
+    expect(await attemptsOf(doomed, 3)).toEqual({ ran: 1, rejection: doomed });
   });
 });
 
