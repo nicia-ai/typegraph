@@ -3087,6 +3087,7 @@ export type HardDeleteUniquesByNodeIdsParams = Readonly<{
     graphId: string;
     concreteKind: string;
     nodeIds: readonly string[];
+    liveOnly?: boolean;
 }>;
 
 // @public
@@ -3975,6 +3976,10 @@ export type ResolvedNodeUpdateBatchEntry = Readonly<{
     props: Readonly<Record<string, unknown>>;
     expectedVersion: number;
     expectedProps: string;
+    restoredWindow?: Readonly<{
+        validFrom: string | undefined;
+        validTo: string | undefined;
+    }>;
 }>;
 
 // @public

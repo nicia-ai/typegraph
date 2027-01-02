@@ -1,0 +1,463 @@
+/**
+ * `bulkUpsertById` restores many soft-deleted nodes with one row write, on
+ * every backend. The batch is an optimization of writing one node at a time, so
+ * its oracle is the same store over a backend without
+ * `updateResolvedNodesBatch`, which does exactly that.
+ *
+ * Both stores take the same generated sequence of deletes and upserts, each in
+ * a graph of its own, and their outcomes (results, or the refusal with its
+ * details), rows, live claims, full-text rows and history are compared after
+ * every step. The generated sets mix creates, live updates and restores; the
+ * kinds cover no claim, own-kind claims, a claim shared by subclasses, a
+ * disjointness claim beside live holders of the disjoint kind, and a
+ * composition part. Windows are stated on some entries.
+ *
+ * MUTATION CHECK, each of which a test here reports:
+ * - `restoredColumns` (operations/nodes.ts) keeping the stored `valid_from`;
+ * - `holdsExpectedLiveness` admitting any row: the batch writes a row that is
+ *   not in the state its entry states;
+ * - `keepsEveryNodeClaim` answering `true` for a restore of a kind with no
+ *   unique constraint: its disjointness claim is missing;
+ * - `nodeUpdateSetReader` seeding every key as free: a taken key is missed;
+ * - the same for every disjoint id: the claim write still refuses, but after
+ *   the rows are written, and the caller's transaction is lost.
+ */
+import fc from "fast-check";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+
+import {
+  asNodeId,
+  createStoreWithSchema,
+  defineEdge,
+  defineGraph,
+  defineNode,
+  DisjointError,
+  disjointWith,
+  partOf,
+  searchable,
+  subClassOf,
+  UniquenessError,
+} from "../../../src";
+import { deriveBackend } from "../../../src/backend/derive-backend";
+import type { GraphBackend } from "../../../src/backend/types";
+import { createSqlSchema } from "../../../src/query/compiler/schema";
+import { sql } from "../../../src/query/sql-fragment";
+import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import { requireDefined } from "../../../src/utils/presence";
+import {
+  withoutMember,
+  withTransactions,
+} from "../../helpers/narrowed-transactions";
+import { propertyRuns } from "../../property/run-budget";
+import { settledOutcome } from "../../recorded-autocommit-paths";
+import { type IntegrationTestContext } from "./test-context";
+
+const schema = z.object({
+  key: z.string(),
+  alias: z.string().optional(),
+  note: searchable({ language: "english" }).optional(),
+});
+/** Two claims of its own kind. */
+const NrbAccount = defineNode("NrbAccount", { schema });
+/** One claim shared with its subclass. */
+const NrbParty = defineNode("NrbParty", { schema });
+const NrbCompany = defineNode("NrbCompany", { schema });
+/** No unique constraint, and disjoint with a kind that is never deleted. */
+const NrbGhost = defineNode("NrbGhost", { schema });
+const NrbSpirit = defineNode("NrbSpirit", { schema });
+/** A part that needs no whole, with no claim of its own. */
+const NrbPage = defineNode("NrbPage", { schema });
+const NrbBook = defineNode("NrbBook", { schema });
+const nrbPageOf = defineEdge("nrbPageOf", { schema: z.object({}) });
+
+const PARTY_KEY = {
+  name: "nrb_party_key",
+  fields: ["key"],
+  scope: "kindWithSubClasses",
+  collation: "binary",
+} as const;
+
+function buildGraph(id: string) {
+  return defineGraph({
+    id,
+    nodes: {
+      NrbAccount: {
+        type: NrbAccount,
+        unique: [
+          {
+            name: "nrb_account_key",
+            fields: ["key"],
+            scope: "kind",
+            collation: "binary",
+          },
+          {
+            name: "nrb_account_alias",
+            fields: ["alias"],
+            scope: "kind",
+            collation: "caseInsensitive",
+            where: (props) => requireDefined(props["alias"]).isNotNull(),
+          },
+        ],
+      },
+      NrbParty: { type: NrbParty, unique: [PARTY_KEY] },
+      NrbCompany: { type: NrbCompany, unique: [PARTY_KEY] },
+      NrbGhost: { type: NrbGhost },
+      NrbSpirit: { type: NrbSpirit },
+      NrbPage: { type: NrbPage },
+      NrbBook: { type: NrbBook },
+    },
+    edges: {
+      nrbPageOf: {
+        type: nrbPageOf,
+        from: [NrbPage],
+        to: [NrbBook],
+        cardinality: "oneActive",
+      },
+    },
+    ontology: [
+      subClassOf(NrbCompany, NrbParty),
+      disjointWith(NrbGhost, NrbSpirit),
+      partOf(NrbPage, NrbBook, { via: nrbPageOf, existence: "optional" }),
+    ],
+  });
+}
+
+const KINDS = [
+  "NrbAccount",
+  "NrbParty",
+  "NrbCompany",
+  "NrbGhost",
+  "NrbPage",
+] as const;
+type RestoredKind = (typeof KINDS)[number];
+
+const NODE_IDS = ["n0", "n1", "n2", "n3", "n4", "n5"] as const;
+/** A deleted ghost's, since taken by a live spirit: the ghost may not return. */
+const SPIRIT_ID = "n5";
+const TIME = new Date("2026-01-02T03:04:05.000Z");
+
+async function openStore(
+  backend: GraphBackend,
+  graphId: string,
+  history: boolean,
+) {
+  const [store] = await createStoreWithSchema(buildGraph(graphId), backend, {
+    history,
+  });
+  await store.nodes.NrbGhost.create({ key: "ghost" }, { id: SPIRIT_ID });
+  await store.nodes.NrbGhost.delete(asNodeId(SPIRIT_ID));
+  await store.nodes.NrbSpirit.create({ key: "spirit" }, { id: SPIRIT_ID });
+  return store;
+}
+type RestoreStore = Awaited<ReturnType<typeof openStore>>;
+
+const keyArb = fc.constantFrom(
+  ...Array.from({ length: 30 }, (_, index) => `k${index}`),
+);
+const entryArb = fc.record({
+  id: fc.constantFrom(...NODE_IDS),
+  props: fc.record(
+    {
+      key: keyArb,
+      alias: fc.option(fc.constantFrom("a0", "A0", "a1", "a2", "a3", "a4"), {
+        nil: undefined,
+        freq: 1,
+      }),
+      note: fc.constantFrom("red fox", "blue fish"),
+    },
+    { requiredKeys: ["key"] },
+  ),
+  // Few, because a window stated on a live row takes the set off the batch.
+  window: fc.oneof(
+    { weight: 12, arbitrary: fc.constant({}) },
+    {
+      weight: 1,
+      arbitrary: fc.constantFrom(
+        { validFrom: "2025-01-01T00:00:00.000Z" },
+        { validTo: "2025-06-01T00:00:00.000Z" },
+        { validTo: "2030-01-01T00:00:00.000Z" },
+        {
+          validFrom: "2025-01-01T00:00:00.000Z",
+          validTo: "2030-01-01T00:00:00.000Z",
+        },
+      ),
+    },
+  ),
+});
+const stepArb = fc.record({
+  kind: fc.constantFrom(...KINDS),
+  deleted: fc.subarray([...NODE_IDS], { minLength: 2 }),
+  entries: fc.uniqueArray(entryArb, {
+    selector: ({ id }) => id,
+    minLength: 1,
+    maxLength: NODE_IDS.length,
+  }),
+});
+type Step = typeof stepArb extends fc.Arbitrary<infer Value> ? Value : never;
+
+function upsert(
+  store: RestoreStore,
+  kind: RestoredKind,
+  entries: Step["entries"],
+) {
+  return store.nodes[kind].bulkUpsertById(
+    entries.map(({ id, props, window }) => ({ id, props, ...window })),
+  );
+}
+
+/** What a graph stores, without its own id and without generated ones. */
+async function stored(
+  backend: GraphBackend,
+  graphId: string,
+  history: boolean,
+) {
+  const tables = createSqlSchema(backend.tableNames);
+  const read = async (relation: ReturnType<typeof sql>) => {
+    const rows = await backend.execute<Record<string, unknown>>(
+      asCompiledRowsSql(
+        sql`SELECT * FROM ${relation} WHERE graph_id = ${graphId}`,
+      ),
+    );
+    return rows
+      .map((row) =>
+        JSON.stringify({
+          ...row,
+          graph_id: undefined,
+          history_id: undefined,
+          tsv: undefined,
+        }),
+      )
+      .toSorted();
+  };
+  const claims = await read(sql`${sql.identifier("typegraph_node_uniques")}`);
+  return {
+    nodes: await read(sql`${tables.nodesTable}`),
+    // A claim given back is inert, and the two paths leave different ones.
+    claims: claims.filter((claim) => claim.includes('"deleted_at":null')),
+    fulltext: await read(sql`${tables.fulltextTable}`),
+    history: history ? await read(sql`${tables.recordedNodesTable}`) : [],
+  };
+}
+
+function withoutGraphId(value: unknown, graphId: string): unknown {
+  return JSON.parse(JSON.stringify(value).replaceAll(graphId, "graph"));
+}
+
+let graphCount = 0;
+function nextGraphId(): string {
+  graphCount += 1;
+  return `node_restore_batch_${graphCount}`;
+}
+
+export function registerNodeRestoreBatchIntegrationTests(
+  context: IntegrationTestContext,
+): void {
+  describe("restoring many nodes by bulkUpsertById", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it.each([false, true])(
+      "stores what one restore per node stores (history: %s)",
+      async (history) => {
+        vi.useFakeTimers({ now: TIME, toFake: ["Date"] });
+        const root = context.getBackend();
+        let restoringBatches = 0;
+        const batched = withTransactions(root, (target) =>
+          deriveBackend(target, {
+            // Restates what replacing the member withdraws.
+            capabilities: target.capabilities,
+            updateResolvedNodesBatch: (params) => {
+              if (
+                params.entries.some(
+                  (entry) => entry.restoredWindow !== undefined,
+                )
+              ) {
+                restoringBatches += 1;
+              }
+              return requireDefined(target.updateResolvedNodesBatch)(params);
+            },
+          }),
+        );
+        const single = withoutMember(root, "updateResolvedNodesBatch");
+        const [batchId, singleId] = [nextGraphId(), nextGraphId()];
+        const stores = [
+          await openStore(batched, batchId, history),
+          await openStore(single, singleId, history),
+        ] as const;
+        let steps = 0;
+        let refusals = 0;
+
+        await fc.assert(
+          fc.asyncProperty(stepArb, async ({ kind, deleted, entries }) => {
+            steps += 1;
+            const outcomes: unknown[] = [];
+            for (const [index, store] of stores.entries()) {
+              const graphId = requireDefined([batchId, singleId][index]);
+              vi.setSystemTime(TIME.getTime() + steps * 1000);
+              await store.nodes[kind].bulkDelete(
+                deleted.map((id) => asNodeId<never>(id)),
+              );
+              vi.setSystemTime(TIME.getTime() + steps * 1000 + 500);
+              const outcome = await settledOutcome(() =>
+                upsert(store, kind, entries),
+              );
+              if (index === 0 && !Array.isArray(outcome)) refusals += 1;
+              outcomes.push(withoutGraphId(outcome, graphId));
+            }
+            expect(outcomes[0]).toEqual(outcomes[1]);
+            expect(await stored(root, batchId, history)).toEqual(
+              await stored(root, singleId, history),
+            );
+          }),
+          {
+            numRuns: propertyRuns({ ci: 80, local: 40 }),
+            endOnFailure: true,
+          },
+        );
+        expect(restoringBatches).toBeGreaterThan(steps / 5);
+        expect(refusals).toBeGreaterThan(0);
+      },
+      60_000,
+    );
+
+    it("refuses a taken key as one restore per node does, with nothing written", async () => {
+      const root = context.getBackend();
+      const graphId = nextGraphId();
+      const store = await openStore(root, graphId, false);
+      const ids = ["n0", "n1", "n2"] as const;
+      await store.nodes.NrbAccount.bulkCreate(
+        ids.map((id) => ({ id, props: { key: id } })),
+      );
+      await store.nodes.NrbAccount.bulkDelete(ids.map((id) => asNodeId(id)));
+      await store.nodes.NrbAccount.create({ key: "n1" }, { id: "holder" });
+      const before = await stored(root, graphId, false);
+
+      await store.transaction(async (tx) => {
+        await expect(
+          tx.nodes.NrbAccount.bulkUpsertById(
+            ids.map((id) => ({ id, props: { key: id } })),
+          ),
+        ).rejects.toMatchObject({
+          name: UniquenessError.name,
+          details: { existingId: "holder", newId: "n1", fields: ["key"] },
+        });
+      });
+
+      expect(await stored(root, graphId, false)).toEqual(before);
+    });
+
+    it("refuses an id held by a disjoint kind before it writes, so the transaction can go on", async () => {
+      const root = context.getBackend();
+      const graphId = nextGraphId();
+      const store = await openStore(root, graphId, false);
+      await store.nodes.NrbGhost.create({ key: "other" }, { id: "n0" });
+      await store.nodes.NrbGhost.delete(asNodeId("n0"));
+      const before = await stored(root, graphId, false);
+
+      await store.transaction(async (tx) => {
+        await expect(
+          tx.nodes.NrbGhost.bulkUpsertById(
+            ["n0", SPIRIT_ID].map((id) => ({ id, props: { key: "back" } })),
+          ),
+        ).rejects.toBeInstanceOf(DisjointError);
+      });
+
+      expect(await stored(root, graphId, false)).toEqual(before);
+    });
+
+    it("lets a restored node take a key that an earlier update gives up, and not a later one", async () => {
+      const root = context.getBackend();
+      const store = await openStore(root, nextGraphId(), false);
+      await store.nodes.NrbAccount.bulkCreate([
+        { id: "live", props: { key: "wanted" } },
+        { id: "gone", props: { key: "old" } },
+      ]);
+      await store.nodes.NrbAccount.delete(asNodeId("gone"));
+      const release = { id: "live", props: { key: "moved" } };
+      const restore = { id: "gone", props: { key: "wanted" } };
+
+      await expect(
+        store.nodes.NrbAccount.bulkUpsertById([restore, release]),
+      ).rejects.toBeInstanceOf(UniquenessError);
+      await expect(
+        store.nodes.NrbAccount.bulkUpsertById([release, restore]),
+      ).resolves.toMatchObject([{ key: "moved" }, { key: "wanted" }]);
+      await expect(
+        store.nodes.NrbAccount.create({ key: "wanted" }),
+      ).rejects.toMatchObject({ details: { existingId: "gone" } });
+    });
+
+    it("writes nothing when a row is not in the state its entry states", async () => {
+      const root = context.getBackend();
+      const graphId = nextGraphId();
+      const store = await openStore(root, graphId, false);
+      const ids = ["deleted", "live"] as const;
+      await store.nodes.NrbPage.bulkCreate(
+        ids.map((id) => ({ id, props: { key: id } })),
+      );
+      await store.nodes.NrbPage.delete(asNodeId("deleted"));
+      const entry = (id: string, restores: boolean) => ({
+        graphId,
+        kind: "NrbPage",
+        id,
+        props: { key: "written" },
+        expectedVersion: 1,
+        expectedProps: JSON.stringify({ key: id }),
+        ...(restores ?
+          { restoredWindow: { validFrom: undefined, validTo: undefined } }
+        : {}),
+      });
+      const write = (entries: readonly ReturnType<typeof entry>[]) =>
+        root.transaction((target) =>
+          requireDefined(target.updateResolvedNodesBatch)({ entries }),
+        );
+      const before = await stored(root, graphId, false);
+
+      for (const entries of [
+        [entry("deleted", false)],
+        [entry("live", true)],
+        [entry("deleted", true), entry("live", true)],
+      ]) {
+        await expect(write(entries)).resolves.toEqual([]);
+      }
+      expect(await stored(root, graphId, false)).toEqual(before);
+
+      await expect(
+        write([entry("deleted", true), entry("live", false)]),
+      ).resolves.toHaveLength(2);
+    });
+
+    it("restores one node at a time on a port whose batch cannot restore", async () => {
+      const root = context.getBackend();
+      let refused = 0;
+      const port = withTransactions(root, (target) =>
+        deriveBackend(target, {
+          capabilities: target.capabilities,
+          // A port that matches live rows alone matches none of these.
+          updateResolvedNodesBatch: () => {
+            refused += 1;
+            return Promise.resolve([]);
+          },
+        }),
+      );
+      const graphId = nextGraphId();
+      const store = await openStore(port, graphId, false);
+      const inputs = ["n0", "n1"].map((id) => ({ id, props: { key: id } }));
+      await store.nodes.NrbAccount.bulkCreate(inputs);
+      await store.nodes.NrbAccount.bulkDelete([asNodeId("n0"), asNodeId("n1")]);
+
+      await expect(
+        store.nodes.NrbAccount.bulkUpsertById(inputs),
+      ).resolves.toMatchObject([
+        { id: "n0", meta: { version: 2 } },
+        { id: "n1", meta: { version: 2 } },
+      ]);
+      expect(refused).toBe(1);
+      const { claims } = await stored(root, graphId, false);
+      // Each node's key, and no alias; the spirit's disjointness claim.
+      expect(claims).toHaveLength(3);
+    });
+  });
+}

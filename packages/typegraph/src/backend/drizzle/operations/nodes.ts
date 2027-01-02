@@ -26,6 +26,7 @@ import type {
   HardDeleteNodeParams,
   HardDeleteNodesBatchParams,
   InsertNodeParams,
+  ResolvedNodeUpdateBatchEntry,
   ResolvedNodeUpdateBatchParams,
   SchemaWriteFenceParams,
   SqlDialect,
@@ -1062,6 +1063,11 @@ type NodeUpdateInput = SetUpdateInput &
     props: SQL;
     /** What the member's row held when the update was planned. */
     preimage: Readonly<{ version: SQL; props: SQL }>;
+    /**
+     * Stated when any member restores a soft-deleted row: whether this one
+     * does (1 or 0), and the window its row then gets.
+     */
+    restore?: Readonly<{ restores: SQL; validFrom: SQL; validTo: SQL }>;
   }>;
 
 /**
@@ -1073,20 +1079,45 @@ function nodeUpdateInput(
   name: string,
   target: Readonly<{ graphId: string; kind: string }>,
   entries: readonly Pick<
-    AtomicNodeResolvedUpdateEntry,
-    "id" | "props" | "expectedVersion" | "expectedProps"
+    ResolvedNodeUpdateBatchEntry,
+    "id" | "props" | "expectedVersion" | "expectedProps" | "restoredWindow"
   >[],
 ): NodeUpdateInput {
+  const restoresRows = entries.some(
+    (entry) => entry.restoredWindow !== undefined,
+  );
   const input = setUpdateInput(
     nodes,
     name,
     target,
-    ["id", "props", "expected_version", "expected_props"],
+    [
+      "id",
+      "props",
+      "expected_version",
+      "expected_props",
+      ...(restoresRows ? ["restores", "valid_from", "valid_to"] : []),
+    ],
     entries.map((entry) => [
       castBoundValueForColumn(nodes.id, entry.id),
       castBoundValueForColumn(nodes.props, JSON.stringify(entry.props)),
       castBoundValueForColumn(nodes.version, entry.expectedVersion),
       castBoundValueForColumn(nodes.props, entry.expectedProps),
+      ...(restoresRows ?
+        [
+          castBoundValueForColumn(
+            nodes.version,
+            entry.restoredWindow === undefined ? 0 : 1,
+          ),
+          castBoundValueForColumn(
+            nodes.validFrom,
+            sqlNull(entry.restoredWindow?.validFrom),
+          ),
+          castBoundValueForColumn(
+            nodes.validTo,
+            sqlNull(entry.restoredWindow?.validTo),
+          ),
+        ]
+      : []),
     ]),
   );
   return {
@@ -1097,13 +1128,52 @@ function nodeUpdateInput(
       version: input.column("expected_version"),
       props: input.column("expected_props"),
     },
+    ...(restoresRows ?
+      {
+        restore: {
+          restores: input.column("restores"),
+          validFrom: input.column("valid_from"),
+          validTo: input.column("valid_to"),
+        },
+      }
+    : {}),
   };
 }
 
 /**
- * Writes the members of `input` that are live and still hold their preimage.
- * The preimage is compared on the UPDATE's own target row, so a row the
- * statement waited for is compared again when the wait ends.
+ * Whether the row is in the state its member is written from: deleted for a
+ * member that restores it, live for every other. The comparison is made on each
+ * row found by key; PostgreSQL has no estimate of it that could lead it to
+ * another index.
+ */
+function holdsExpectedLiveness(
+  nodes: Tables["nodes"],
+  input: NodeUpdateInput,
+): SQL {
+  return input.restore === undefined ?
+      sql`${nodes.deletedAt} IS NULL`
+    : sql`CASE WHEN ${nodes.deletedAt} IS NULL THEN 0 ELSE 1 END = ${input.restore.restores}`;
+}
+
+/** What a restoring update also sets: the window, and the row live again. */
+function restoredColumns(
+  nodes: Tables["nodes"],
+  { restore }: NodeUpdateInput,
+): SQL {
+  if (restore === undefined) return sql.empty();
+  return sql`
+    ,
+            ${quotedColumn(nodes.validFrom)} = CASE WHEN ${restore.restores} = 1 THEN ${restore.validFrom} ELSE ${nodes.validFrom} END,
+            ${quotedColumn(nodes.validTo)} = CASE WHEN ${restore.restores} = 1 THEN ${restore.validTo} ELSE ${nodes.validTo} END,
+            ${quotedColumn(nodes.deletedAt)} = NULL
+  `;
+}
+
+/**
+ * Writes the members of `input` whose rows are live, or deleted where the
+ * member restores it, and still hold their preimage. Both are compared on the
+ * UPDATE's own target row, so a row the statement waited for is compared again
+ * when the wait ends.
  */
 function updateNodesFromInput(
   nodes: Tables["nodes"],
@@ -1115,10 +1185,10 @@ function updateNodesFromInput(
     UPDATE ${nodes}
     SET ${quotedColumn(nodes.props)} = ${input.props},
         ${quotedColumn(nodes.updatedAt)} = ${timestamp},
-        ${quotedColumn(nodes.version)} = ${nodes.version} + ${sql.raw(String(NODE_VERSION_INCREMENT))}
+        ${quotedColumn(nodes.version)} = ${nodes.version} + ${sql.raw(String(NODE_VERSION_INCREMENT))}${restoredColumns(nodes, input)}
     FROM ${input.relation}
     WHERE ${input.matchesRow}
-      AND ${nodes.deletedAt} IS NULL
+      AND ${holdsExpectedLiveness(nodes, input)}
       AND ${nodePreimagePredicate(nodeRowPreimageOperands(nodes), input.preimage)}
       AND ${admitted}
     RETURNING ${everyColumn(nodes)}
@@ -1308,7 +1378,7 @@ export function buildResolvedNodeUpdateBatch(
       JOIN ${input.relation}
         ON ${input.matchesRow}
        AND ${nodePreimagePredicate(nodeRowPreimageOperands(nodes), input.preimage)}
-      WHERE ${nodes.deletedAt} IS NULL
+      WHERE ${holdsExpectedLiveness(nodes, input)}
       ORDER BY ${nodes.id}
       ${rowLockClause}
     )

@@ -1119,6 +1119,7 @@ export async function hardDeleteClaimsByNodeIds(
   ctx: UniquenessContext,
   concreteKind: string,
   nodeIds: readonly string[],
+  options: Readonly<{ liveOnly?: boolean }> = {},
 ): Promise<void> {
   await requireDefined(
     bindExtraIfReachable(
@@ -1130,6 +1131,7 @@ export async function hardDeleteClaimsByNodeIds(
     graphId: ctx.graphId,
     concreteKind,
     nodeIds,
+    ...options,
   });
 }
 
@@ -1238,11 +1240,21 @@ export type LiveNodeClaimTransition = Extract<
   Readonly<{ restores: false }>
 >;
 
-/** Whether a write leaves every claim of its row as it is. */
+/**
+ * Whether a write leaves every claim of its row as it is. A restored row holds
+ * none and owes a create's, a disjointness claim included, so it keeps them
+ * only where its kind has no claim site.
+ */
 export function keepsEveryNodeClaim(
   registry: KindRegistry,
   transition: NodeClaimTransition,
 ): boolean {
+  if (transition.restores) {
+    const { kind, constraints } = transition;
+    return (
+      nodeClaimSites(registry, kind, constraints, "resurrect").length === 0
+    );
+  }
   return transitionConstraints(registry, transition).length === 0;
 }
 

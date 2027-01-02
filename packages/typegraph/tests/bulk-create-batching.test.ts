@@ -401,6 +401,112 @@ describe("resolved bulk update batching", () => {
     }
   });
 
+  it("gives restored nodes their new embeddings and full text through the batch sync", async () => {
+    const { backend: raw } = createLocalSqliteBackend();
+    try {
+      const { backend, counts } = withCallCounts(raw);
+      const [store] = await createStoreWithSchema(buildGraph(), backend);
+      const documents = (word: string, offset: number) =>
+        Array.from({ length: BATCH_SIZE }, (_, index) => ({
+          id: `restored-doc-${index}`,
+          props: {
+            title: `${word} ${index}`,
+            body: `${word} body ${index}`,
+            embedding: [index + offset, 10, 0, 0],
+          },
+        }));
+      await store.nodes.Doc.bulkCreate(documents("before", 0));
+      await store.nodes.Doc.bulkDelete(
+        documents("before", 0).map(({ id }) => asNodeId(id)),
+      );
+      resetCounts(counts);
+
+      await store.nodes.Doc.bulkUpsertById(documents("after", 100));
+
+      expect(counts["updateNode"]).toBe(0);
+      expect(counts["upsertEmbedding"]).toBe(0);
+      expect(counts["upsertEmbeddingBatch"]).toBe(1);
+      const nearest = await store.search.vector("Doc", {
+        fieldPath: "embedding",
+        queryEmbedding: [107, 10, 0, 0],
+        limit: BATCH_SIZE * 2,
+      });
+      expect(nearest).toHaveLength(BATCH_SIZE);
+      expect(nearest[0]?.node.id).toBe("restored-doc-7");
+      const search = (query: string) =>
+        store.search.fulltext("Doc", { query, limit: BATCH_SIZE * 2 });
+      await expect(search("after")).resolves.toHaveLength(BATCH_SIZE);
+      await expect(search("before")).resolves.toEqual([]);
+    } finally {
+      await raw.close();
+    }
+  });
+
+  // 40 restores bind 284 values, so a budget of 100 takes four statements of at
+  // most 13. The second run loses the third statement to a moved row; the
+  // nodes it left over are then restored one at a time.
+  it.each([
+    { misses: false, statements: 4, single: 0 },
+    { misses: true, statements: 3, single: BATCH_SIZE - 26 },
+  ])(
+    "splits restores over statements that fit the bind budget (third misses: $misses)",
+    async ({ misses, statements, single }) => {
+      const { backend: raw } = createLocalSqliteBackend({
+        capabilities: { maxBindParameters: 100 },
+      });
+      try {
+        let calls = 0;
+        const port = deriveBackend(raw, {
+          transaction: (fn, options) =>
+            raw.transaction(
+              (target) =>
+                fn(
+                  deriveBackend(target, {
+                    capabilities: target.capabilities,
+                    updateResolvedNodesBatch: (params) => {
+                      calls += 1;
+                      return misses && calls === 3 ?
+                          Promise.resolve([])
+                        : requireDefined(target.updateResolvedNodesBatch)(
+                            params,
+                          );
+                    },
+                  }),
+                ),
+              options,
+            ),
+        });
+        const { backend, counts } = withCallCounts(port);
+        const [store] = await createStoreWithSchema(buildGraph(), backend, {
+          history: true,
+        });
+        const inputs = personInputs().map((input, index) => ({
+          ...input,
+          id: `restored-${index}`,
+        }));
+        await store.nodes.Person.bulkCreate(inputs);
+        await store.nodes.Person.bulkDelete(
+          inputs.map(({ id }) => asNodeId(id)),
+        );
+        resetCounts(counts);
+
+        const restored = await store.nodes.Person.bulkUpsertById(inputs);
+
+        expect(restored.map(({ id }) => id)).toEqual(
+          inputs.map(({ id }) => id),
+        );
+        expect(restored.every(({ meta }) => meta.version === 2)).toBe(true);
+        expect(counts["updateResolvedNodesBatch"]).toBe(statements);
+        expect(counts["updateNode"]).toBe(single);
+        await expect(
+          store.nodes.Person.bulkCreate(personInputs()),
+        ).rejects.toBeInstanceOf(UniquenessError);
+      } finally {
+        await raw.close();
+      }
+    },
+  );
+
   it("falls back before row mutation when a transaction port lacks a required unique sidecar", async () => {
     const { backend: raw } = createLocalSqliteBackend();
     try {

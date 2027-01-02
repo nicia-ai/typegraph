@@ -1,0 +1,9 @@
+---
+"@nicia-ai/typegraph": patch
+---
+
+`bulkUpsertById()` now restores soft-deleted nodes as a batch. Before, a restored node with a unique constraint took about five statements of its own, so restoring 500 of them sent about 2,500. The same call now sends about ten statements, plus more only when a batch is too large for the database's bind-parameter limit. Results, errors, validity windows and history rows are unchanged.
+
+If a concurrent writer takes one of the unique keys while such a batch is being written, the enclosing transaction can no longer commit. Updates of live nodes through the same call already behaved this way.
+
+Custom backends: entries passed to `updateResolvedNodesBatch` may now carry `restoredWindow`, which asks for a deleted row to become live. A backend that does not support it must return `[]` for such a set; the store then restores the nodes one at a time. `hardDeleteUniquesByNodeIds` takes an optional `liveOnly`, which a backend may ignore.

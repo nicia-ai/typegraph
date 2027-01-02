@@ -130,6 +130,7 @@ import {
   registerNativeTransactionHandleProbeTests,
   registerNodeBulkHardDeleteIntegrationTests,
   registerNodeHardDeleteClaimReleaseIntegrationTests,
+  registerNodeRestoreBatchIntegrationTests,
   registerNumberBooleanIndexIntegrationTests,
   registerOntologyEquivalenceIntegrationTests,
   registerOntologyTighteningIntegrationTests,
@@ -433,6 +434,7 @@ export const INTEGRATION_REGISTRATIONS: readonly IntegrationRegistration[] = [
   { register: registerEdgeCreateRefusalMatrixIntegrationTests, weight: 8 },
   { register: registerEdgeEndpointRefusalOrderIntegrationTests, weight: 8 },
   { register: registerBatchWriteVerdictIntegrationTests, weight: 10 },
+  { register: registerNodeRestoreBatchIntegrationTests, weight: 6 },
   {
     register: registerEdgeTargetCardinalityTemporalIntegrationTests,
     weight: 13,

@@ -85,6 +85,7 @@ export const PGLITE_TEST_FILES = [
   "tests/node-hard-delete-claimless-backend.test.ts",
   "tests/node-postimage-assertion-pglite.test.ts",
   "tests/node-replacement-lock-order-pglite.test.ts",
+  "tests/node-restore-batch-statements.test.ts",
   "tests/node-row-lock-plan.test.ts",
   "tests/node-upsert-batch-oracle-pglite.test.ts",
   "tests/node-vector-write-fusion.test.ts",

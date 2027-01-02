@@ -417,6 +417,8 @@ type ResolvedNodeUpdateBatchWork = Readonly<{
   uniqueConstraints: readonly UniqueConstraint[];
   /** The entries whose uniqueness claims move, by id: see `movedClaimOwners`. */
   claimMovers: ReadonlySet<string>;
+  /** Whether the caller has already judged every claim the set takes. */
+  claimsJudged?: boolean;
   entries: readonly ResolvedNodeUpdateBatchEntry[];
 }>;
 

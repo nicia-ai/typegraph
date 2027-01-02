@@ -6381,6 +6381,9 @@ export function createCommonOperationFamilies(
             !resolvedNodeUpdateBatchFitsBindBudget(
               params.entries.length,
               maxBindParameters,
+              params.entries.some(
+                (entry) => entry.restoredWindow !== undefined,
+              ),
             )
           ) {
             throw new ConfigurationError(

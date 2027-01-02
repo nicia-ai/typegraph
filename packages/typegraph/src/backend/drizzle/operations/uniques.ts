@@ -568,7 +568,8 @@ export function buildHardDeleteUniquesByNode(
 }
 
 /**
- * Builds a hard DELETE for every uniqueness entry owned by concrete nodes.
+ * Builds a hard DELETE for every uniqueness entry owned by concrete nodes, or
+ * for the live ones alone.
  */
 export function buildHardDeleteUniquesByNodeIds(
   tables: Tables,
@@ -583,7 +584,7 @@ export function buildHardDeleteUniquesByNodeIds(
       AND ${uniques.nodeId} IN (${sql.join(
         params.nodeIds.map((nodeId) => sql`${nodeId}`),
         sql`, `,
-      )})
+      )})${params.liveOnly === true ? sql` AND ${uniques.deletedAt} IS NULL` : sql.empty()}
   `;
 }
 

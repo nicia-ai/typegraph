@@ -1132,12 +1132,25 @@ export type ResolvedNodeUpdateBatchEntry = Readonly<{
    * for every member: see {@link UpdateNodeParams.expectedProps}.
    */
   expectedProps: string;
+  /**
+   * Present when the entry restores a soft-deleted row: the entry then matches
+   * only a deleted row, clears its `deleted_at`, and stores this whole window,
+   * an absent bound as NULL. Absent: the entry matches only a live row and
+   * leaves its window as it is. A backend that cannot restore rows in a batch
+   * must match nothing for a batch that holds such an entry; the store then
+   * restores one row at a time.
+   */
+  restoredWindow?: Readonly<{
+    validFrom: string | undefined;
+    validTo: string | undefined;
+  }>;
 }>;
 
 /**
- * Replaces several distinct live rows in one statement and returns their
- * after-images. The all-or-nothing version gate makes this safe to use before
- * rebuilding shared sidecars in a portable transaction.
+ * Replaces several distinct rows, live ones and soft-deleted ones to restore
+ * ({@link ResolvedNodeUpdateBatchEntry.restoredWindow}), in one statement and
+ * returns their after-images. The all-or-nothing version gate makes this safe
+ * to use before rebuilding shared sidecars in a portable transaction.
  */
 export type ResolvedNodeUpdateBatchParams = Readonly<{
   entries: readonly ResolvedNodeUpdateBatchEntry[];
@@ -5080,6 +5093,13 @@ export type HardDeleteUniquesByNodeIdsParams = Readonly<{
   graphId: string;
   concreteKind: string;
   nodeIds: readonly string[];
+  /**
+   * Leaves the entries that are already released. The write that follows may
+   * take one over, and then locks it in the order every claim write uses; a
+   * purge that locked it first, in the order it finds entries, could deadlock
+   * with another writer of the same keys.
+   */
+  liveOnly?: boolean;
 }>;
 
 /** Parameters for permanently clearing every uniqueness claim a kind owns. */
