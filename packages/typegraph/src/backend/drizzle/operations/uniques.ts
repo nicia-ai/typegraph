@@ -13,6 +13,7 @@ import type {
   CheckUniqueParams,
   DeleteUniqueParams,
   FindUniqueHoldersParams,
+  HardDeleteUniquesByConstraintsParams,
   HardDeleteUniquesByNodeIdsParams,
   InsertUniqueParams,
   OwnerClaimKeysParams,
@@ -573,7 +574,8 @@ export function buildHardDeleteUniquesByNode(
 }
 
 /**
- * Builds a hard DELETE for every uniqueness entry owned by concrete nodes.
+ * Builds a hard DELETE for every uniqueness entry owned by concrete nodes, or
+ * for the live ones alone.
  */
 export function buildHardDeleteUniquesByNodeIds(
   tables: Tables,
@@ -588,7 +590,28 @@ export function buildHardDeleteUniquesByNodeIds(
       AND ${uniques.nodeId} IN (${sql.join(
         params.nodeIds.map((nodeId) => sql`${nodeId}`),
         sql`, `,
-      )})
+      )})${params.liveOnly === true ? sql` AND ${uniques.deletedAt} IS NULL` : sql.empty()}
+  `;
+}
+
+/** Builds the hard DELETE of the live entries nodes hold under some constraints. */
+export function buildHardDeleteUniquesByConstraints(
+  tables: Tables,
+  params: HardDeleteUniquesByConstraintsParams,
+): SQL {
+  const { uniques } = tables;
+  const list = (values: readonly string[]): SQL =>
+    sql.join(
+      values.map((value) => sql`${value}`),
+      sql`, `,
+    );
+  return sql`
+    DELETE FROM ${uniques}
+    WHERE ${uniques.graphId} = ${params.graphId}
+      AND ${uniques.concreteKind} = ${params.concreteKind}
+      AND ${uniques.nodeId} IN (${list(params.nodeIds)})
+      AND ${uniques.constraintName} IN (${list(params.constraintNames)})
+      AND ${uniques.deletedAt} IS NULL
   `;
 }
 

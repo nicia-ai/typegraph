@@ -58,6 +58,20 @@ function readsUnlocked(target: WriteFenceTarget, lock: NodeRowLock): boolean {
 }
 
 /**
+ * Whether another writer can wait for this one: the transaction keeps what it
+ * locks until it ends, beside others that do the same. Only then does the
+ * order a frame takes its locks in matter.
+ */
+export function writersWaitForEachOther(
+  target: WriteFenceTarget & Pick<GraphBackend, "capabilities">,
+): boolean {
+  return (
+    target.capabilities.execution.interactiveTransactions &&
+    rowLockPlanFor(target).kind !== "none"
+  );
+}
+
+/**
  * Reads one kind's rows by id — live and tombstoned alike — locked for `lock`
  * until the surrounding transaction ends.
  *

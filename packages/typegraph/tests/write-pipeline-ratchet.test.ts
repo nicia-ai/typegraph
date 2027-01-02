@@ -129,8 +129,10 @@ const UNFENCED_TARGET_ESCAPE_INVENTORY = [
  * recomputed key.
  * `updateEdgePropsBatch` (146→147) is `updateEdge` for a set of edges that only
  * get new props.
+ * `hardDeleteUniquesByConstraints` (147→148) is the sidecar write that gives up
+ * the claims a set of nodes moves while each keeps others.
  */
-const MEMBER_COUNT = 147;
+const MEMBER_COUNT = 148;
 
 type Violation = Readonly<{ file: string; member: string; line: number }>;
 

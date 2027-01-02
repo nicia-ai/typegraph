@@ -37,10 +37,11 @@ import {
   alreadyAppliedRowWrite,
   createUniquenessContext,
   isUniquenessClaimEntry,
-  keepsEveryNodeClaim,
   type LiveNodeClaimTransition,
   type NodeClaimContext,
   nodeClaimEntries,
+  type NodeClaimMove,
+  nodeClaimMove,
   nodeClaimsToAcquire,
   type UniquenessClaimEntry,
   type UniquenessContext,
@@ -88,7 +89,7 @@ function resolvedNodeUniquenessOperationsRefusal(): ConfigurationError {
  * both required: a derived transaction port can legitimately narrow a member
  * that was available when the Store resolved its root verdict.
  */
-export function resolvedNodeUniqueSidecarBatchIsReachable(
+function resolvedNodeUniqueSidecarBatchIsReachable(
   ctx: Readonly<{
     backend: Readonly<
       Partial<
@@ -124,7 +125,27 @@ export function resolvedNodeUniqueSidecarBatchIsReachable(
 }
 
 /**
- * Which nodes of a set of live-row updates move a uniqueness claim, or
+ * THE admission of a resolved row batch by its claims: whoever chooses the
+ * batch asks it, and the batch itself asks it again before its first
+ * statement. A set of a kind with unique constraints needs the batch members
+ * whether or not it moves a claim; any other needs them for the disjointness
+ * claims it moves.
+ */
+export function resolvedNodeBatchCanMoveClaims(
+  ctx: Parameters<typeof resolvedNodeUniqueSidecarBatchIsReachable>[0],
+  batch: Readonly<{
+    uniqueConstraints: readonly UniqueConstraint[];
+    claimMoves: ReadonlyMap<string, NodeClaimMove>;
+  }>,
+): boolean {
+  return (
+    (batch.uniqueConstraints.length === 0 && batch.claimMoves.size === 0) ||
+    resolvedNodeUniqueSidecarBatchIsReachable(ctx)
+  );
+}
+
+/**
+ * The claims each node of a set of live-row updates moves, by id, or
  * `undefined` when the updates' order decides what the set stores.
  *
  * A set of updates is sequential by contract. Order matters only where a node
@@ -132,13 +153,17 @@ export function resolvedNodeUniqueSidecarBatchIsReachable(
  * release and is refused before it. Every other set stores the same rows and
  * claims in any order, so it can be written as a whole.
  */
-export function movedClaimOwners(
+export function liveNodeClaimMoves(
   registry: UniquenessContext["registry"],
   updates: readonly LiveNodeClaimTransition[],
-): ReadonlySet<string> | undefined {
-  const moved = updates.filter(
-    (update) => !keepsEveryNodeClaim(registry, update),
+): ReadonlyMap<string, NodeClaimMove> | undefined {
+  const moves = new Map(
+    updates.flatMap((update) => {
+      const move = nodeClaimMove(registry, update);
+      return move === undefined ? [] : [[update.id, move] as const];
+    }),
   );
+  const moved = updates.filter(({ id }) => moves.has(id));
   const claimRowKeys = (
     { kind, id, constraints }: LiveNodeClaimTransition,
     props: Record<string, unknown>,
@@ -159,7 +184,7 @@ export function movedClaimOwners(
       return holder !== undefined && holder !== update.id;
     }),
   );
-  return takesAnothersKey ? undefined : new Set(moved.map(({ id }) => id));
+  return takesAnothersKey ? undefined : moves;
 }
 
 /** The claim rows two proposals share a competition for. */

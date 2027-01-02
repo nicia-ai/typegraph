@@ -1147,12 +1147,25 @@ export type ResolvedNodeUpdateBatchEntry = Readonly<{
    * for every member: see {@link UpdateNodeParams.expectedProps}.
    */
   expectedProps: string;
+  /**
+   * Present when the entry restores a soft-deleted row: the entry then matches
+   * only a deleted row, clears its `deleted_at`, and stores this whole window,
+   * an absent bound as NULL. Absent: the entry matches only a live row and
+   * leaves its window as it is. A backend that cannot restore rows in a batch
+   * must match nothing for a batch that holds such an entry; the store then
+   * restores one row at a time.
+   */
+  restoredWindow?: Readonly<{
+    validFrom: string | undefined;
+    validTo: string | undefined;
+  }>;
 }>;
 
 /**
- * Replaces several distinct live rows in one statement and returns their
- * after-images. The all-or-nothing version gate makes this safe to use before
- * rebuilding shared sidecars in a portable transaction.
+ * Replaces several distinct rows, live ones and soft-deleted ones to restore
+ * ({@link ResolvedNodeUpdateBatchEntry.restoredWindow}), in one statement and
+ * returns their after-images. The all-or-nothing version gate makes this safe
+ * to use before rebuilding shared sidecars in a portable transaction.
  */
 export type ResolvedNodeUpdateBatchParams = Readonly<{
   entries: readonly ResolvedNodeUpdateBatchEntry[];
@@ -3091,6 +3104,16 @@ export type GraphBackend = Readonly<{
     params: HardDeleteUniquesByNodeIdsParams,
   ) => Promise<void>;
   /**
+   * Permanently removes the live uniqueness entries the specified concrete
+   * nodes hold under the specified constraints, at every axis, and no others.
+   * Optional capability used by a batch whose nodes move some of their claims
+   * and keep the rest; without it each node's are released on their own.
+   */
+  hardDeleteUniquesByConstraints?: (
+    this: void,
+    params: HardDeleteUniquesByConstraintsParams,
+  ) => Promise<void>;
+  /**
    * Permanently removes every uniqueness claim owned by nodes of one concrete
    * kind, at whatever axis each claim sits on. THE definition of "the claims
    * this kind owns" — kind removal reaps through it so it can neither leak a
@@ -4418,6 +4441,7 @@ export type UniqueConstraintBackend = Pick<
   | "deleteUnique"
   | "releaseUniquesByOwner"
   | "hardDeleteUniquesByNodeIds"
+  | "hardDeleteUniquesByConstraints"
   | "hardDeleteUniquesByConcreteKind"
   | "checkUnique"
   | "checkUniqueBatch"
@@ -5095,6 +5119,21 @@ export type HardDeleteUniquesByNodeIdsParams = Readonly<{
   graphId: string;
   concreteKind: string;
   nodeIds: readonly string[];
+  /**
+   * Leaves the entries that are already released. The write that follows may
+   * take one over, and then locks it in the order every claim write uses; a
+   * purge that locked it first, in the order it finds entries, could deadlock
+   * with another writer of the same keys.
+   */
+  liveOnly?: boolean;
+}>;
+
+/** Parameters for clearing the live claims nodes hold under some constraints. */
+export type HardDeleteUniquesByConstraintsParams = Readonly<{
+  graphId: string;
+  concreteKind: string;
+  nodeIds: readonly string[];
+  constraintNames: readonly string[];
 }>;
 
 /** Parameters for permanently clearing every uniqueness claim a kind owns. */

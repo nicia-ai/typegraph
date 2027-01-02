@@ -157,6 +157,7 @@ export const SIDECAR_WRITE_MEMBERS = [
   "deleteUnique",
   "releaseUniquesByOwner",
   "hardDeleteUniquesByNodeIds",
+  "hardDeleteUniquesByConstraints",
   "hardDeleteUniquesByConcreteKind",
   "claimEdgeCardinality",
   "claimEdgeCardinalityGuarded",

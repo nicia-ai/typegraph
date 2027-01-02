@@ -289,6 +289,14 @@ export const UNIQUE_SIDECAR_BATCH = {
         code: "UNIQUE_REAP_BY_NODE_IDS_UNSUPPORTED",
       },
     },
+    {
+      id: "hardDeleteUniquesByConstraints",
+      members: ["hardDeleteUniquesByConstraints"],
+      disposition: {
+        kind: "fallback",
+        fallback: "releaseUniquesByOwner per node",
+      },
+    },
   ],
   operations: [
     {
@@ -341,6 +349,20 @@ export const UNIQUE_SIDECAR_BATCH = {
         {
           file: "store/claims/node-claims.ts",
           member: "hardDeleteUniquesByNodeIds",
+        },
+      ],
+    },
+    {
+      operation: "unique reap by constraints",
+      disposition: {
+        kind: "fallback",
+        fallback: "releaseUniquesByOwner per node",
+      },
+      requires: ["hardDeleteUniquesByConstraints"],
+      sites: [
+        {
+          file: "store/claims/node-claims.ts",
+          member: "hardDeleteUniquesByConstraints",
         },
       ],
     },

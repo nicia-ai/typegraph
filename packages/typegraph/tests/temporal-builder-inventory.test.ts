@@ -120,6 +120,14 @@ const LEAK_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
     // selects it from them.
     '["valid_from", stored.lowerBound],',
     "node.valid_from, node.valid_to, node.created_at, node.updated_at",
+    // The resolved batch forwards a restored row's bound, which the Store
+    // resolved through the stamping owner (prepareNodeUpdate); a live row keeps
+    // its own.
+    "restore?: Readonly<{ restores: SQL; validFrom: SQL; validTo: SQL }>;",
+    '...(restoresRows ? ["restores", "valid_from", "valid_to"] : []),',
+    "sqlNull(entry.restoredWindow?.validFrom),",
+    'validFrom: input.column("valid_from"),',
+    "${quotedColumn(nodes.validFrom)} = CASE WHEN ${restore.restores} = 1 THEN ${restore.validFrom} ELSE ${nodes.validFrom} END,",
   ],
   "drizzle/operations/edges.ts": [
     // The gate that makes the stated bound a pass-through: the window is

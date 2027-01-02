@@ -54,9 +54,9 @@ import {
 import { constraintFenceRefusal } from "../operations/write-transaction";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import {
+  type ClaimAcquisition,
   type ClaimOwner,
-  type ClaimTarget,
-  compareClaimTargets,
+  compareClaimAcquisitions,
   isSameClaimOwner,
   uniquenessProbeKinds,
 } from "./axis";
@@ -645,7 +645,31 @@ export type NodeClaimItem = Readonly<{
   id: string;
   props: Record<string, unknown>;
   constraints: readonly UniqueConstraint[];
+  /** What the write does to the row, when that is not creating it. */
+  operation?: NodeClaimOperation;
 }>;
+
+/**
+ * One claim a node is about to take, named without the row it belongs to: what
+ * a frame that writes several nodes acquires ahead of their row writes. A
+ * write that follows finds the claim its node's own and keeps it
+ * ({@link planNodeClaimTransition}).
+ */
+export type NodeClaimReservation = Readonly<{
+  owner: Readonly<{ kind: string; id: string }>;
+  entry: NodeClaimEntry;
+}>;
+
+/** The claims the create of `item` owes, to be taken ahead of its write. */
+export function nodeCreateClaimReservations(
+  ctx: Pick<NodeClaimContext, "graph" | "graphId" | "registry">,
+  created: NodeClaimItem,
+): readonly NodeClaimReservation[] {
+  return placedNodeCreateClaims(ctx, [created]).map(({ item, entry }) => ({
+    owner: { kind: item.kind, id: item.id },
+    entry,
+  }));
+}
 
 /**
  * The ownership verdict metadata a planned claim would have produced if the
@@ -680,11 +704,11 @@ function isNodeCreateUniquenessVerdict(
 }
 
 /** One row's claim, with the owner it will be written under. */
-type PlacedClaim = Readonly<{
-  item: NodeClaimItem;
-  entry: NodeClaimEntry;
-  target: ClaimTarget;
-}>;
+type PlacedClaim = ClaimAcquisition &
+  Readonly<{
+    item: Pick<NodeClaimItem, "kind" | "id">;
+    entry: NodeClaimEntry;
+  }>;
 
 /** The complete, canonically ordered claim portion of one node insert plan. */
 export type NodeCreateClaimPlan = Readonly<{
@@ -707,13 +731,19 @@ type ClaimIssuer = (
   onIssued?: (issued: readonly PlacedClaim[]) => void,
 ) => Promise<void>;
 
-function claimTarget(graphId: string, entry: NodeClaimEntry): ClaimTarget {
+function claimAcquisition(
+  graphId: string,
+  entry: NodeClaimEntry,
+): ClaimAcquisition {
   return {
-    relation: "uniques",
-    graphId,
-    axis: entry.axis,
-    constraintName: entry.constraintName,
-    key: entry.key,
+    sharedAxis: entry.refusalReason !== "nodeUniquenessClaim",
+    target: {
+      relation: "uniques",
+      graphId,
+      axis: entry.axis,
+      constraintName: entry.constraintName,
+      key: entry.key,
+    },
   };
 }
 
@@ -742,11 +772,11 @@ function placedNodeCreateClaims(
       item.id,
       item.props,
       item.constraints,
-      "create",
+      item.operation ?? "create",
     ).map((entry) => ({
       item,
       entry,
-      target: claimTarget(ctx.graphId, entry),
+      ...claimAcquisition(ctx.graphId, entry),
     })),
   );
 }
@@ -768,12 +798,9 @@ export function planNodeCreateClaims(
 ): NodeCreateClaimPlan {
   const placed = placedNodeCreateClaims(ctx, [item]);
   if (placed.length === 0) return NO_CREATE_CLAIMS;
-  const ordered = placed.toSorted((left, right) => {
-    if (left.entry.placement !== right.entry.placement) {
-      return left.entry.placement === "pre-insert" ? -1 : 1;
-    }
-    return compareClaimTargets(left.target, right.target);
-  });
+  const ordered = placed.toSorted((left, right) =>
+    compareClaimAcquisitions(left, right),
+  );
   const verdicts = ordered.map((claim) => {
     const baseClaim = {
       axis: claim.entry.axis,
@@ -921,8 +948,9 @@ async function claimGroupThenWrite<T>(
  * Issues a create's claims on the two sides of the row write they gate, and
  * compensates the PRE-INSERT ones away if that write does not land.
  *
- * The entries are partitioned by their {@link ClaimPlacement} and the two
- * groups are issued around `gatedInsert`:
+ * The entries are partitioned by whether kinds share their axis, which is what
+ * places a create's claim ({@link ClaimPlacement}), and the two groups are
+ * issued around `gatedInsert`:
  *
  *  1. the `pre-insert` group — the create path's twin of
  *     {@link withNodeClaimTransition}, with the same claim → gated write →
@@ -936,10 +964,16 @@ async function claimGroupThenWrite<T>(
  *     compensates it, because the row it belongs to is already written and
  *     visible.
  *
- * Each group is sorted by {@link compareClaimTargets} and the pre-insert group
- * is always issued first, so every writer of a given row computes the same
- * acquisition order. A row owing claims in both groups therefore emits two
- * claim statements where one placement alone emits one.
+ * Each group is sorted by {@link compareClaimAcquisitions} and the pre-insert
+ * group, which is exactly the shared-axis one, is always issued first, so a
+ * create acquires its claims in the order every other node write does. A row
+ * owing claims in both groups therefore emits two claim statements where one
+ * placement alone emits one.
+ *
+ * `reserved` are the claims of other nodes the same transaction writes after
+ * these. They join the two groups, so that the transaction takes the claims of
+ * all its nodes in that one order rather than one node's after another's
+ * (`specs/LockOrder.tla`, `NodeCreateAndRestore`).
  */
 async function withNodeCreateClaimsIssuedBy<T>(
   ctx: NodeClaimContext,
@@ -947,8 +981,16 @@ async function withNodeCreateClaimsIssuedBy<T>(
   backend: StatementBackend,
   issue: ClaimIssuer,
   gatedInsert: () => Promise<T>,
+  reserved: readonly NodeClaimReservation[],
 ): Promise<T> {
-  const claims = placedNodeCreateClaims(ctx, items);
+  const claims: readonly PlacedClaim[] = [
+    ...placedNodeCreateClaims(ctx, items),
+    ...reserved.map(({ owner, entry }) => ({
+      item: owner,
+      entry,
+      ...claimAcquisition(ctx.graphId, entry),
+    })),
+  ];
   // Re-evaluate claims at dispatch, including after a command refusal. When
   // there are none, there is no fence, compensation or post-insert group.
   if (claims.length === 0) return gatedInsert();
@@ -961,21 +1003,19 @@ async function withNodeCreateClaimsIssuedBy<T>(
   );
   if (refusal !== undefined) throw refusal;
 
-  const inPlacement = (placement: ClaimPlacement): readonly PlacedClaim[] =>
+  const onAxis = (shared: boolean): readonly PlacedClaim[] =>
     claims
-      .filter((claim) => claim.entry.placement === placement)
-      .toSorted((left, right) =>
-        compareClaimTargets(left.target, right.target),
-      );
+      .filter((claim) => claim.sharedAxis === shared)
+      .toSorted((left, right) => compareClaimAcquisitions(left, right));
 
   const result = await claimGroupThenWrite(
     claimContext,
     ctx.operation,
     issue,
-    inPlacement("pre-insert"),
+    onAxis(true),
     gatedInsert,
   );
-  await issue(claimContext, inPlacement("post-insert"));
+  await issue(claimContext, onAxis(false));
   return result;
 }
 
@@ -995,6 +1035,7 @@ export function withNodeCreateClaims<T>(
     backend,
     issueClaimsIndividually,
     gatedInsert,
+    [],
   );
 }
 
@@ -1007,6 +1048,7 @@ export function withNodeCreateClaimsBatch<T>(
   items: readonly NodeClaimItem[],
   backend: StatementBackend,
   gatedInsert: () => Promise<T>,
+  reserved: readonly NodeClaimReservation[] = [],
 ): Promise<T> {
   return withNodeCreateClaimsIssuedBy(
     ctx,
@@ -1014,6 +1056,7 @@ export function withNodeCreateClaimsBatch<T>(
     backend,
     issueClaimsBatched,
     gatedInsert,
+    reserved,
   );
 }
 
@@ -1119,6 +1162,7 @@ export async function hardDeleteClaimsByNodeIds(
   ctx: UniquenessContext,
   concreteKind: string,
   nodeIds: readonly string[],
+  options: Readonly<{ liveOnly?: boolean }> = {},
 ): Promise<void> {
   await requireDefined(
     bindExtraIfReachable(
@@ -1130,6 +1174,7 @@ export async function hardDeleteClaimsByNodeIds(
     graphId: ctx.graphId,
     concreteKind,
     nodeIds,
+    ...options,
   });
 }
 
@@ -1238,12 +1283,142 @@ export type LiveNodeClaimTransition = Extract<
   Readonly<{ restores: false }>
 >;
 
-/** Whether a write leaves every claim of its row as it is. */
+/**
+ * Whether a write leaves every claim of its row as it is. A restored row holds
+ * none and owes a create's, a disjointness claim included, so it keeps them
+ * only where its kind has no claim site.
+ */
 export function keepsEveryNodeClaim(
   registry: KindRegistry,
   transition: NodeClaimTransition,
 ): boolean {
+  if (transition.restores) {
+    const { kind, constraints } = transition;
+    return (
+      nodeClaimSites(registry, kind, constraints, "resurrect").length === 0
+    );
+  }
   return transitionConstraints(registry, transition).length === 0;
+}
+
+/**
+ * The claims one node of a resolved batch moves. `whole` says that the node
+ * keeps none it holds: it is restored, or every claim a live node holds moves.
+ * Otherwise the rest stay as they are stored. A claim that does not move is
+ * never written again, because its key may have been formed by another rule
+ * than the props it is about to hold would form it by.
+ */
+export type NodeClaimMove = Readonly<{
+  constraints: readonly UniqueConstraint[];
+  whole: boolean;
+}>;
+
+/** What a transition moves, or `undefined` when it keeps every claim. */
+export function nodeClaimMove(
+  registry: KindRegistry,
+  transition: NodeClaimTransition,
+): NodeClaimMove | undefined {
+  if (keepsEveryNodeClaim(registry, transition)) return undefined;
+  const moving = transitionConstraints(registry, transition);
+  const kept = transition.constraints.filter(
+    (constraint) => !moving.includes(constraint),
+  );
+  const { kind, id, props } = transition;
+  const keptClaims = nodeClaimEntries(
+    registry,
+    kind,
+    id,
+    props,
+    kept,
+    "update",
+  );
+  return keptClaims.length === 0 ?
+      { constraints: transition.constraints, whole: true }
+    : { constraints: moving, whole: false };
+}
+
+/**
+ * Gives up what nodes hold under the constraints each of them moves: one
+ * statement for the nodes that move the same constraints, or one per node on a
+ * backend without the batch member.
+ */
+async function releaseMovedConstraints(
+  ctx: UniquenessContext,
+  kind: string,
+  moved: readonly Readonly<{ id: string; move: NodeClaimMove }>[],
+): Promise<void> {
+  const nodeIdsByConstraints = new Map<
+    string,
+    Readonly<{ constraintNames: readonly string[]; nodeIds: string[] }>
+  >();
+  for (const { id, move } of moved) {
+    const constraintNames = move.constraints.map(({ name }) => name);
+    const key = encodeTupleKey(constraintNames);
+    const group = nodeIdsByConstraints.get(key);
+    if (group === undefined)
+      nodeIdsByConstraints.set(key, { constraintNames, nodeIds: [id] });
+    else group.nodeIds.push(id);
+  }
+  const bound = bindExtraIfReachable(
+    ctx.backend,
+    ctx.uniqueSidecarBatch.extras.hardDeleteUniquesByConstraints,
+    UNIQUE_SIDECAR_BATCH.id,
+  );
+  for (const { constraintNames, nodeIds } of nodeIdsByConstraints.values()) {
+    if (bound !== undefined) {
+      await bound.hardDeleteUniquesByConstraints({
+        graphId: ctx.graphId,
+        concreteKind: kind,
+        nodeIds,
+        constraintNames,
+      });
+      continue;
+    }
+    for (const id of nodeIds)
+      await releaseOwnerClaims(ctx, kind, id, { constraintNames, keep: [] });
+  }
+}
+
+/**
+ * Moves the claims of nodes of one kind whose rows a batch has written: gives
+ * up what each move replaces, then takes the new claims of all of them in one
+ * canonical order.
+ */
+export async function moveNodeClaimsBatch(
+  ctx: NodeClaimContext,
+  kind: string,
+  moved: readonly Readonly<{
+    id: string;
+    props: Record<string, unknown>;
+    move: NodeClaimMove;
+  }>[],
+  backend: StatementBackend,
+): Promise<void> {
+  if (moved.length === 0) return;
+  const claimContext = createUniquenessContext(ctx, backend);
+  const wholeIds = moved.flatMap(({ id, move }) => (move.whole ? [id] : []));
+  if (wholeIds.length > 0) {
+    await hardDeleteClaimsByNodeIds(claimContext, kind, wholeIds, {
+      liveOnly: true,
+    });
+  }
+  await releaseMovedConstraints(
+    claimContext,
+    kind,
+    moved.filter(({ move }) => !move.whole),
+  );
+  await withNodeCreateClaimsBatch(
+    ctx,
+    moved.map(({ id, props, move }) => ({
+      kind,
+      id,
+      props,
+      constraints: move.constraints,
+      operation: move.whole ? "create" : "update",
+    })),
+    backend,
+    alreadyAppliedRowWrite,
+  );
 }
 
 /**
@@ -1314,13 +1489,19 @@ export async function planNodeClaimTransition(
  * {@link releaseOwnerClaims} performs it: a claim the owner gives up reads as
  * free whatever key it holds.
  *
+ * Returns, for each transition, the claims it can take before the first row of
+ * the set is written. A claim that an earlier row gives up, or takes first, is
+ * not among them: its claim row is held through that earlier row.
+ *
  * @throws UniquenessError when a row would hold a key that a node outside the
  *   set, or an earlier row of it, holds
  */
 export async function assertNodeClaimTransitionsAvailable(
   ctx: UniquenessProbeContext,
   transitions: readonly NodeClaimTransition[],
-): Promise<void> {
+): Promise<readonly (readonly NodeClaimReservation[])[]> {
+  const reservations: (readonly NodeClaimReservation[])[] = [];
+  const takenOrGivenUp = new Set<string>();
   // Per (constraint, owner) given up by an earlier row: the keys it keeps.
   const released = new Map<string, ReadonlySet<string>>();
   const claimed = new Map<string, UniqueRow>();
@@ -1344,7 +1525,11 @@ export async function assertNodeClaimTransitionsAvailable(
         if (pending !== undefined) return pending;
         const stored = await ctx.backend.checkUnique(params);
         if (stored === undefined) return;
-        return releasedByOwner(stored) ? undefined : stored;
+        if (!releasedByOwner(stored)) return stored;
+        takenOrGivenUp.add(
+          encodeTupleKey([params.nodeKind, params.constraintName, params.key]),
+        );
+        return;
       },
     },
   };
@@ -1354,6 +1539,7 @@ export async function assertNodeClaimTransitionsAvailable(
     const plan = await planNodeClaimTransition(pendingContext, transition);
     // A disjointness claim's key is this row's own id at its pair's axis:
     // registered like any other, it can only ever answer this row.
+    const reserved: NodeClaimReservation[] = [];
     for (const claim of plan.claims) {
       const row: UniqueRow = {
         graph_id: ctx.graphId,
@@ -1369,12 +1555,17 @@ export async function assertNodeClaimTransitionsAvailable(
         claim.constraintName,
         claim.key,
       ]);
+      if (!takenOrGivenUp.has(target)) {
+        takenOrGivenUp.add(target);
+        reserved.push({ owner: { kind, id }, entry: claim });
+      }
       claimed.set(target, row);
       const owned = claimedByOwner.get(ownerKey(row));
       if (owned === undefined)
         claimedByOwner.set(ownerKey(row), new Set([target]));
       else owned.add(target);
     }
+    reservations.push(reserved);
     const keptByConstraint = new Map<string, Set<string>>();
     for (const entry of plan.release.keep) {
       const keys = keptByConstraint.get(entry.constraintName);
@@ -1403,6 +1594,59 @@ export async function assertNodeClaimTransitionsAvailable(
       }
     }
   }
+  return reservations;
+}
+
+/** One node's claims under one constraint. */
+function ownedConstraintKey(
+  owner: Readonly<{ kind: string; id: string }>,
+  constraintName: string,
+): string {
+  return encodeTupleKey([owner.kind, owner.id, constraintName]);
+}
+
+/**
+ * Of the claims `reserved` ahead of a set's writes, those the nodes do not hold
+ * once `written`, the transitions as they were made, in order, are done.
+ *
+ * What a node holds under a constraint is what the last write that moved the
+ * constraint claimed. It is not derived from the node's final props: a write
+ * that leaves the constraint alone may have read the value back in another form
+ * (a `Date` as text), which renders another key. Under a constraint no write
+ * moved, a node holds what it held before the set, and that was never reserved
+ * ({@link assertNodeClaimTransitionsAvailable} returns only claims to take). A
+ * disjointness claim is keyed by the node, which the set leaves live, and stays.
+ */
+export function reservationsNotOwed(
+  registry: KindRegistry,
+  written: readonly NodeClaimTransition[],
+  reserved: readonly NodeClaimReservation[],
+): readonly NodeClaimReservation[] {
+  const owed = new Map<string, ReadonlySet<string>>();
+  for (const transition of written) {
+    const { kind, id, props } = transition;
+    for (const constraint of transitionConstraints(registry, transition)) {
+      const claims = nodeClaimEntries(
+        registry,
+        kind,
+        id,
+        props,
+        [constraint],
+        "update",
+      );
+      owed.set(
+        ownedConstraintKey(transition, constraint.name),
+        new Set(claims.map((claim) => claimIdentity(claim))),
+      );
+    }
+  }
+  return reserved.filter(
+    ({ owner, entry }) =>
+      isUniquenessClaimEntry(entry) &&
+      owed
+        .get(ownedConstraintKey(owner, entry.constraintName))
+        ?.has(claimIdentity(entry)) !== true,
+  );
 }
 
 /** A reservation a write took, with the axis it was written at. */
@@ -1438,6 +1682,15 @@ async function releaseClaimedUniqueKeys(
       nodeId: id,
     });
   }
+}
+
+/** Gives back reservations, each named in full and only if its node holds it. */
+export async function releaseReservedNodeClaims(
+  ctx: UniquenessContext,
+  reserved: readonly NodeClaimReservation[],
+): Promise<void> {
+  for (const { owner, entry } of reserved)
+    await releaseClaimedUniqueKeys(ctx, owner.kind, owner.id, [entry]);
 }
 
 /**
@@ -1495,8 +1748,16 @@ async function claimUniqueKeysThen<T>(
   heldByRow: ClaimsTheRowHolds | undefined,
 ): Promise<T> {
   const claimed: ClaimedKey[] = [];
+  // The plan probed its keys in declaration order, which decides the refusal a
+  // caller sees. They are acquired in the one order every node write takes.
+  const claims = plan.claims.toSorted((left, right) =>
+    compareClaimAcquisitions(
+      claimAcquisition(ctx.graphId, left),
+      claimAcquisition(ctx.graphId, right),
+    ),
+  );
   try {
-    for (const claim of plan.claims) {
+    for (const claim of claims) {
       await issuingClaims([claim], () =>
         ctx.backend.insertUnique({
           graphId: ctx.graphId,

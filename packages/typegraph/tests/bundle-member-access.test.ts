@@ -107,7 +107,9 @@ const REASONED_FLOOR = 138;
 // the cached template and a fresh compile: 218 -> 222 live, 250 -> 254 declared.
 // `updateEdgePropsBatch` is read by the edge write pipeline and the recorded
 // overlays, declared at its live count: 222 -> 226 live, 254 -> 258 declared.
-const DEFERRED_LIVE_TOTAL = 226;
+// A restoring node batch asks for `updateResolvedNodesBatch` before it is
+// chosen: 226 -> 227 live.
+const DEFERRED_LIVE_TOTAL = 227;
 const DEFERRED_DECLARED_TOTAL = 258;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
@@ -124,7 +126,8 @@ const EXCLUDED_COUNT = 5;
 // `lockEdges` once: 370 -> 371. `updateEdgePropsBatch` adds four: 371 -> 375.
 // The too-long index row translation reads the table names once: 375 -> 376.
 // The managed DoltLite factory bootstraps or asserts the base schema: 376 -> 378.
-const TOTAL_ROW_COUNT = 378;
+// A restoring node batch asks for `updateResolvedNodesBatch` first: 378 -> 379.
+const TOTAL_ROW_COUNT = 379;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",

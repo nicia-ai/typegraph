@@ -297,6 +297,7 @@ const ROOT_MEMBERS: Readonly<Record<string, Disposition>> = {
   deleteUnique: CALL,
   releaseUniquesByOwner: CALL,
   hardDeleteUniquesByNodeIds: CALL,
+  hardDeleteUniquesByConstraints: CALL,
   hardDeleteUniquesByConcreteKind: CALL,
   claimEdgeCardinality: CALL,
   claimEdgeCardinalityGuarded: CALL,
