@@ -1326,7 +1326,7 @@ exports[`compile-golden: metadata, dates, fragments, recursive outputs, aliases 
     cte_p AS NOT MATERIALIZED (
       SELECT id AS p_id, kind AS p_kind, props AS p_props, version AS p_version, valid_from AS p_valid_from, valid_to AS p_valid_to, created_at AS p_created_at, updated_at AS p_updated_at, deleted_at AS p_deleted_at
       FROM "typegraph_nodes"
-      WHERE graph_id = $1 AND kind = $2 AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $3) AND (valid_to IS NULL OR valid_to > $4) AND props #>> ARRAY['name'] ILIKE $5 ESCAPE '\\'
+      WHERE graph_id = $1 AND kind = $2 AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $3) AND (valid_to IS NULL OR valid_to > $4) AND props #>> ARRAY['name'] ILIKE $5
     )
   , 
       cte_o AS NOT MATERIALIZED (
@@ -1422,7 +1422,7 @@ exports[`compile-golden: metadata, dates, fragments, recursive outputs, aliases 
     cte_p AS NOT MATERIALIZED (
       SELECT id AS p_id, kind AS p_kind, props AS p_props, version AS p_version, valid_from AS p_valid_from, valid_to AS p_valid_to, created_at AS p_created_at, updated_at AS p_updated_at, deleted_at AS p_deleted_at
       FROM "typegraph_recorded_nodes"
-      WHERE graph_id = $1 AND kind = $2 AND (deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $3) AND (valid_to IS NULL OR valid_to > $4)) AND recorded_from <= $5 AND $6 < recorded_to AND props #>> ARRAY['name'] ILIKE $7 ESCAPE '\\'
+      WHERE graph_id = $1 AND kind = $2 AND (deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $3) AND (valid_to IS NULL OR valid_to > $4)) AND recorded_from <= $5 AND $6 < recorded_to AND props #>> ARRAY['name'] ILIKE $7
     )
   , 
       cte_o AS NOT MATERIALIZED (
@@ -1518,7 +1518,7 @@ exports[`compile-golden: metadata, dates, fragments, recursive outputs, aliases 
     cte_p AS NOT MATERIALIZED (
       SELECT id AS p_id, kind AS p_kind, props AS p_props, version AS p_version, valid_from AS p_valid_from, valid_to AS p_valid_to, created_at AS p_created_at, updated_at AS p_updated_at, deleted_at AS p_deleted_at
       FROM "typegraph_nodes"
-      WHERE graph_id = $1 AND kind = $2 AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $3) AND (valid_to IS NULL OR valid_to > $4) AND props #>> ARRAY['name'] ILIKE $5 ESCAPE '\\'
+      WHERE graph_id = $1 AND kind = $2 AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $3) AND (valid_to IS NULL OR valid_to > $4) AND props #>> ARRAY['name'] ILIKE $5
     )
   , 
       cte_o AS NOT MATERIALIZED (
@@ -1614,7 +1614,7 @@ exports[`compile-golden: metadata, dates, fragments, recursive outputs, aliases 
     cte_p AS NOT MATERIALIZED (
       SELECT id AS p_id, kind AS p_kind, props AS p_props, version AS p_version, valid_from AS p_valid_from, valid_to AS p_valid_to, created_at AS p_created_at, updated_at AS p_updated_at, deleted_at AS p_deleted_at
       FROM "typegraph_recorded_nodes"
-      WHERE graph_id = $1 AND kind = $2 AND (deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $3) AND (valid_to IS NULL OR valid_to > $4)) AND recorded_from <= $5 AND $6 < recorded_to AND props #>> ARRAY['name'] ILIKE $7 ESCAPE '\\'
+      WHERE graph_id = $1 AND kind = $2 AND (deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= $3) AND (valid_to IS NULL OR valid_to > $4)) AND recorded_from <= $5 AND $6 < recorded_to AND props #>> ARRAY['name'] ILIKE $7
     )
   , 
       cte_o AS NOT MATERIALIZED (
@@ -1704,7 +1704,7 @@ exports[`compile-golden: metadata, dates, fragments, recursive outputs, aliases 
     cte_p AS NOT MATERIALIZED (
       SELECT id AS p_id, kind AS p_kind, props AS p_props, version AS p_version, valid_from AS p_valid_from, valid_to AS p_valid_to, created_at AS p_created_at, updated_at AS p_updated_at, deleted_at AS p_deleted_at
       FROM "typegraph_nodes"
-      WHERE graph_id = $1 AND kind = $2 AND deleted_at IS NULL AND props #>> ARRAY['name'] ILIKE $3 ESCAPE '\\'
+      WHERE graph_id = $1 AND kind = $2 AND deleted_at IS NULL AND props #>> ARRAY['name'] ILIKE $3
     )
   , 
       cte_o AS NOT MATERIALIZED (
@@ -1788,7 +1788,7 @@ exports[`compile-golden: metadata, dates, fragments, recursive outputs, aliases 
     cte_p AS NOT MATERIALIZED (
       SELECT id AS p_id, kind AS p_kind, props AS p_props, version AS p_version, valid_from AS p_valid_from, valid_to AS p_valid_to, created_at AS p_created_at, updated_at AS p_updated_at, deleted_at AS p_deleted_at
       FROM "typegraph_recorded_nodes"
-      WHERE graph_id = $1 AND kind = $2 AND (deleted_at IS NULL) AND recorded_from <= $3 AND $4 < recorded_to AND props #>> ARRAY['name'] ILIKE $5 ESCAPE '\\'
+      WHERE graph_id = $1 AND kind = $2 AND (deleted_at IS NULL) AND recorded_from <= $3 AND $4 < recorded_to AND props #>> ARRAY['name'] ILIKE $5
     )
   , 
       cte_o AS NOT MATERIALIZED (
@@ -1872,7 +1872,7 @@ exports[`compile-golden: metadata, dates, fragments, recursive outputs, aliases 
     cte_p AS NOT MATERIALIZED (
       SELECT id AS p_id, kind AS p_kind, props AS p_props, version AS p_version, valid_from AS p_valid_from, valid_to AS p_valid_to, created_at AS p_created_at, updated_at AS p_updated_at, deleted_at AS p_deleted_at
       FROM "typegraph_nodes"
-      WHERE graph_id = $1 AND kind = $2 AND 1=1 AND props #>> ARRAY['name'] ILIKE $3 ESCAPE '\\'
+      WHERE graph_id = $1 AND kind = $2 AND 1=1 AND props #>> ARRAY['name'] ILIKE $3
     )
   , 
       cte_o AS NOT MATERIALIZED (
@@ -1956,7 +1956,7 @@ exports[`compile-golden: metadata, dates, fragments, recursive outputs, aliases 
     cte_p AS NOT MATERIALIZED (
       SELECT id AS p_id, kind AS p_kind, props AS p_props, version AS p_version, valid_from AS p_valid_from, valid_to AS p_valid_to, created_at AS p_created_at, updated_at AS p_updated_at, deleted_at AS p_deleted_at
       FROM "typegraph_recorded_nodes"
-      WHERE graph_id = $1 AND kind = $2 AND (1=1) AND recorded_from <= $3 AND $4 < recorded_to AND props #>> ARRAY['name'] ILIKE $5 ESCAPE '\\'
+      WHERE graph_id = $1 AND kind = $2 AND (1=1) AND recorded_from <= $3 AND $4 < recorded_to AND props #>> ARRAY['name'] ILIKE $5
     )
   , 
       cte_o AS NOT MATERIALIZED (

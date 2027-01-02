@@ -19,6 +19,10 @@ import type {
   AtomicNodeReplacementEntry,
   AtomicNodeResolvedUpdateEntry,
 } from "../../capabilities/atomic-mutation-program";
+import {
+  DIALECT_STATEMENT_FORMS,
+  type StatementForms,
+} from "../../capabilities/statement-forms";
 import type { FenceSql } from "../../capabilities/write-fence";
 import { nowIso } from "../../row-mappers";
 import type {
@@ -478,6 +482,7 @@ export type CommonOperationStrategy = Readonly<{
   buildResolvedNodeUpdateBatch: (
     params: ResolvedNodeUpdateBatchParams,
     timestamp: string,
+    rowLock?: RowLockClause,
   ) => SQL;
   buildDeleteNode: (params: DeleteNodeParams, timestamp: string) => SQL;
   buildAtomicNodeDeleteBatchWithSchemaFence: (
@@ -796,18 +801,23 @@ export type CommonOperationStrategy = Readonly<{
     params: ClaimEdgeCardinalityParams,
     timestamp: string,
   ) => SQL;
-  buildPurgeEdgeClaims: (params: PurgeEdgeClaimsParams) => SQL;
+  /** `rowLock` where this backend locks the rows a statement writes. */
+  buildPurgeEdgeClaims: (
+    params: PurgeEdgeClaimsParams,
+    rowLock?: RowLockClause,
+  ) => SQL;
   /**
-   * Present only on a dialect whose purge takes row locks: the two halves of
-   * the global lock order a purge spanning several statements needs (see
-   * `buildLockEdgeClaimTargets`). An engine that admits one writer at a time
-   * has no lock order to keep and pays no statement for one.
+   * The two halves of the global lock order a purge spanning several
+   * statements needs where it takes row locks (see
+   * `buildLockEdgeClaimTargets`). A backend that takes none has no order to
+   * keep and sends neither.
    */
   claimPurgeLockOrder?: Readonly<{
     buildReadEdgeClaimTargets: (params: PurgeEdgeClaimsParams) => SQL;
     buildLockEdgeClaimTargets: (
       graphId: string,
       targets: readonly Readonly<{ axis: string; key: string }>[],
+      rowLock: RowLockClause,
     ) => SQL;
   }>;
   /**
@@ -924,7 +934,7 @@ type TableOperationBuilder = (tables: Tables, ...args: never[]) => SQL;
 
 type DialectOperationBuilder = (
   tables: Tables,
-  dialect: SqlDialect,
+  forms: StatementForms,
   ...args: never[]
 ) => SQL;
 
@@ -932,7 +942,7 @@ type BoundDialectOperationBuilderMap<
   TBuilders extends Readonly<Record<string, DialectOperationBuilder>>,
 > = Readonly<{
   [K in keyof TBuilders]: TBuilders[K] extends (
-    (tables: Tables, dialect: SqlDialect, ...args: infer TArguments) => SQL
+    (tables: Tables, forms: StatementForms, ...args: infer TArguments) => SQL
   ) ?
     (...args: TArguments) => SQL
   : never;
@@ -942,14 +952,14 @@ function bindDialectOperationBuilders<
   TBuilders extends Readonly<Record<string, DialectOperationBuilder>>,
 >(
   tables: Tables,
-  dialect: SqlDialect,
+  forms: StatementForms,
   builders: TBuilders,
 ): BoundDialectOperationBuilderMap<TBuilders> {
   const boundEntries = Object.entries(builders).map(
     ([name, builder]) =>
       [
         name,
-        (...args: never[]): SQL => builder(tables, dialect, ...args),
+        (...args: never[]): SQL => builder(tables, forms, ...args),
       ] as const,
   );
   return Object.fromEntries(
@@ -985,7 +995,7 @@ function bindTableOperationBuilders<TBuilders extends TableOperationBuilderMap>(
   ) as BoundTableOperationBuilderMap<TBuilders>;
 }
 
-/** The builders whose statement binds its rows or ids as the dialect takes them. */
+/** The builders whose statement binds its rows or ids in a form the target has. */
 const DIALECT_OPERATION_BUILDERS = {
   buildInsertNodesBatch,
   buildInsertNodesBatchReturning,
@@ -1073,37 +1083,6 @@ const TABLE_EXISTS_QUERIES = {
   sqlite: (tableName: string): SQL =>
     sql`SELECT name AS table_name FROM sqlite_master WHERE type IN ('table', 'view') AND name = ${tableName}`,
 } satisfies Record<SqlDialect, (tableName: string) => SQL>;
-
-/**
- * PostgreSQL must lock the complete version-eligible set before the outer
- * count gate can admit any update. SQLite owns its single writer before this
- * statement runs, so its token is deliberately empty.
- */
-const RESOLVED_NODE_UPDATE_LOCK_CLAUSES = {
-  // `NO KEY UPDATE`, not `UPDATE`: the batch rewrites only props and the
-  // version, and the stronger lock would conflict with the `FOR KEY SHARE` an
-  // edge write holds on its endpoints, so a batch update and an edge write
-  // locking each other's rows in opposite orders deadlocked. It still
-  // conflicts with every other writer of the row, delete included.
-  postgres: sql`FOR NO KEY UPDATE`,
-  sqlite: sql.empty(),
-} satisfies Record<SqlDialect, SQL>;
-
-/**
- * The lock a claim purge takes on the rows it is about to delete, in
- * claim-target order (see `buildPurgeEdgeClaims`). SQLite owns its single
- * writer before the statement runs, so its token is deliberately empty.
- */
-const CLAIM_PURGE_LOCK_CLAUSES = {
-  postgres: sql`FOR UPDATE`,
-  sqlite: sql.empty(),
-} satisfies Record<SqlDialect, SQL>;
-
-/** Whether a claim purge locks rows at all, and so has a lock order to keep. */
-const CLAIM_PURGE_LOCKS_ROWS = {
-  postgres: true,
-  sqlite: false,
-} satisfies Record<SqlDialect, boolean>;
 
 function postgresRowLock(
   strength: "FOR KEY SHARE" | "FOR NO KEY UPDATE" | "FOR UPDATE",
@@ -1219,7 +1198,7 @@ export function resolveNodeInsertBuilders(
 
 function createCommonOperationStrategy(
   tables: Tables,
-  dialect: SqlDialect,
+  forms: StatementForms,
   fulltextStrategy: FulltextStrategy | undefined,
   vectorStrategy: VectorStrategy | undefined,
   compileNodeWriteSql?: NodeWriteSqlCompiler,
@@ -1227,13 +1206,14 @@ function createCommonOperationStrategy(
   strategy: BundledOperationStrategy;
   precompiledNodeWrite: ReturnType<typeof createPrecompiledNodeWriteStatements>;
 }> {
+  const { dialect } = forms;
   const tableOperations = bindTableOperationBuilders(
     tables,
     COMMON_TABLE_OPERATION_BUILDERS,
   );
   const dialectOperations = bindDialectOperationBuilders(
     tables,
-    dialect,
+    forms,
     DIALECT_OPERATION_BUILDERS,
   );
   const compileStatement: StatementCompiler =
@@ -1502,7 +1482,7 @@ function createCommonOperationStrategy(
     ) =>
       buildInsertEdgesBatchWithSchemaFence(
         tables,
-        dialect,
+        forms,
         params,
         timestamp,
         schemaFence,
@@ -1518,7 +1498,7 @@ function createCommonOperationStrategy(
     ) =>
       buildInsertEdgesBatchReturningWithSchemaFence(
         tables,
-        dialect,
+        forms,
         params,
         timestamp,
         schemaFence,
@@ -1576,9 +1556,9 @@ function createCommonOperationStrategy(
     buildAtomicEdgeDeleteBatchWithSchemaFence: (...args) =>
       buildAtomicEdgeDeleteBatchWithSchemaFence(tables, dialect, ...args),
     buildVerifiedEdgeResolvedUpdate: (...args) =>
-      buildVerifiedEdgeResolvedUpdate(tables, dialect, ...args),
+      buildVerifiedEdgeResolvedUpdate(tables, forms, ...args),
     buildFencedEdgeDelete: (...args) =>
-      buildFencedEdgeDelete(tables, dialect, ...args),
+      buildFencedEdgeDelete(tables, forms, ...args),
     buildVerifiedNodeResolvedUpdate: (
       entries,
       timestamp,
@@ -1587,7 +1567,7 @@ function createCommonOperationStrategy(
     ) =>
       buildVerifiedNodeResolvedUpdate(
         tables,
-        dialect,
+        forms,
         entries,
         timestamp,
         schemaFence,
@@ -1608,7 +1588,7 @@ function createCommonOperationStrategy(
       buildCompletion: (input, timestamp, schemaLockClause) =>
         buildNodeDeleteCompletion(
           tables,
-          dialect,
+          forms,
           input,
           timestamp,
           schemaLockClause,
@@ -1700,18 +1680,10 @@ function createCommonOperationStrategy(
       dialect,
       compileStatement,
     ),
-    buildResolvedNodeUpdateBatch(params, timestamp): SQL {
-      return buildResolvedNodeUpdateBatch(
-        tables,
-        params,
-        timestamp,
-        RESOLVED_NODE_UPDATE_LOCK_CLAUSES[dialect],
-      );
-    },
     buildDeleteContributionMaterialization,
     buildInsertContributionMaterialization,
     buildInsertUniqueBatch(entries: readonly InsertUniqueParams[]): SQL {
-      return buildInsertUniqueBatch(tables, dialect, entries);
+      return buildInsertUniqueBatch(tables, forms, entries);
     },
     buildAtomicNodeClaimUpsertWithSchemaFence(
       entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
@@ -1724,7 +1696,7 @@ function createCommonOperationStrategy(
     ): SQL {
       return buildAtomicNodeClaimUpsertWithSchemaFence(
         tables,
-        dialect,
+        forms,
         entries,
         schemaFence,
         schemaLockClause,
@@ -1774,7 +1746,7 @@ function createCommonOperationStrategy(
       const { ownerRowLock, ...owners } = input;
       return buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
         tables,
-        dialect,
+        forms,
         {
           ...owners,
           kept: [],
@@ -1808,7 +1780,7 @@ function createCommonOperationStrategy(
     ): SQL {
       return buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
         tables,
-        dialect,
+        forms,
         input,
         schemaFence,
         schemaLockClause,
@@ -1845,33 +1817,14 @@ function createCommonOperationStrategy(
     ): SQL {
       return buildTakeOverEdgeClaimGuarded(tables, params, timestamp);
     },
-    buildPurgeEdgeClaims(params: PurgeEdgeClaimsParams): SQL {
-      return buildPurgeEdgeClaims(
-        tables,
-        params,
-        dialect,
-        CLAIM_PURGE_LOCK_CLAUSES[dialect],
-      );
+    buildPurgeEdgeClaims: (...args) =>
+      buildPurgeEdgeClaims(tables, dialect, ...args),
+    claimPurgeLockOrder: {
+      buildReadEdgeClaimTargets: (params) =>
+        buildReadEdgeClaimTargets(tables, params),
+      buildLockEdgeClaimTargets: (...args) =>
+        buildLockEdgeClaimTargets(tables, dialect, ...args),
     },
-    ...(CLAIM_PURGE_LOCKS_ROWS[dialect] ?
-      {
-        claimPurgeLockOrder: {
-          buildReadEdgeClaimTargets: (params: PurgeEdgeClaimsParams): SQL =>
-            buildReadEdgeClaimTargets(tables, params),
-          buildLockEdgeClaimTargets: (
-            graphId: string,
-            targets: readonly Readonly<{ axis: string; key: string }>[],
-          ): SQL =>
-            buildLockEdgeClaimTargets(
-              tables,
-              graphId,
-              targets,
-              dialect,
-              CLAIM_PURGE_LOCK_CLAUSES[dialect],
-            ),
-        },
-      }
-    : {}),
     buildContendedUniqueRowAudit(
       graphId: string,
       constraintNames: readonly string[],
@@ -2008,7 +1961,7 @@ export function createSqliteOperationStrategy(
 ): SqliteOperationStrategy {
   const { strategy, precompiledNodeWrite } = createCommonOperationStrategy(
     tables,
-    "sqlite",
+    DIALECT_STATEMENT_FORMS.sqlite,
     fulltextStrategy,
     vectorStrategy,
     compileNodeWriteSql,
@@ -2017,12 +1970,17 @@ export function createSqliteOperationStrategy(
   return strategy;
 }
 
-function createPostgresNodeProjectionBuilders(
+/** The builders whose statement is several writes, all but one inside a `WITH`. */
+function createPostgresFusedWriteBuilders(
   tables: PostgresTables,
-  dialect: SqlDialect,
   fulltextStrategy: FulltextStrategy | undefined,
   vectorStrategy: VectorStrategy | undefined,
-): Pick<CommonOperationStrategy, "buildInsertNodeWithProjections"> {
+): Pick<
+  PostgresOperationStrategy,
+  | "buildInsertNodeWithProjections"
+  | "buildInsertEdgeIfEndpointsLiveWithCardinalityClaim"
+  | "buildLockSchemaVersionAndGraphWrite"
+> {
   const fulltextTable = tables.fulltextTableName;
   return {
     buildInsertNodeWithProjections(params, plan, timestamp, schemaLockClause) {
@@ -2031,37 +1989,13 @@ function createPostgresNodeProjectionBuilders(
         params,
         plan,
         timestamp,
-        dialect,
+        "postgres",
         fulltextTable,
         fulltextStrategy,
         vectorStrategy,
         schemaLockClause,
       );
     },
-  };
-}
-
-export function createPostgresOperationStrategy(
-  tables: PostgresTables,
-  fulltextStrategy: FulltextStrategy | undefined,
-  vectorStrategy?: VectorStrategy,
-  compileNodeWriteSql?: NodeWriteSqlCompiler,
-): PostgresOperationStrategy {
-  const { strategy, precompiledNodeWrite } = createCommonOperationStrategy(
-    tables,
-    "postgres",
-    fulltextStrategy,
-    vectorStrategy,
-    compileNodeWriteSql,
-  );
-  const postgresStrategy: PostgresOperationStrategy = {
-    ...strategy,
-    ...createPostgresNodeProjectionBuilders(
-      tables,
-      "postgres",
-      fulltextStrategy,
-      vectorStrategy,
-    ),
     buildInsertEdgeIfEndpointsLiveWithCardinalityClaim: (
       params,
       claim,
@@ -2086,6 +2020,28 @@ export function createPostgresOperationStrategy(
         advisoryLockNamespace,
         fenceSql,
       ),
+  };
+}
+
+export function createPostgresOperationStrategy(
+  tables: PostgresTables,
+  fulltextStrategy: FulltextStrategy | undefined,
+  vectorStrategy?: VectorStrategy,
+  compileNodeWriteSql?: NodeWriteSqlCompiler,
+  forms: StatementForms = DIALECT_STATEMENT_FORMS.postgres,
+): PostgresOperationStrategy {
+  const { strategy, precompiledNodeWrite } = createCommonOperationStrategy(
+    tables,
+    forms,
+    fulltextStrategy,
+    vectorStrategy,
+    compileNodeWriteSql,
+  );
+  const postgresStrategy: PostgresOperationStrategy = {
+    ...strategy,
+    ...(forms.writesInWith ?
+      createPostgresFusedWriteBuilders(tables, fulltextStrategy, vectorStrategy)
+    : {}),
   };
   registerNodeInsertBuilders(postgresStrategy, precompiledNodeWrite);
   return postgresStrategy;

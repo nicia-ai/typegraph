@@ -174,6 +174,8 @@ type BackendCapabilities = Readonly<{
     recordedAnchorLookup?: boolean;
     recordedAnchorPruning?: boolean;
     recordedCommit?: RecordedCommitExecution;
+    writesInWith?: boolean;
+    rowsFromJson?: boolean;
     durableStoreOperations?: boolean;
     execution: Readonly<{
         interactiveTransactions: boolean;
@@ -455,7 +457,7 @@ type CommonOperationStrategy = Readonly<{
     buildAssertAtomicNodeProjectionEvidence: (timestamp: string, evidence: readonly AtomicContributionEvidence[]) => SQL;
     buildReadAtomicNodeMutationPostimages: (graphId: string, kind: string, ids: readonly string[], schemaFence: SchemaWriteFenceParams) => SQL;
     buildUpdateNodeSet: (params: CompareAndSetNodeParams | UpdateNodeSetParams, timestamp: string) => SQL;
-    buildResolvedNodeUpdateBatch: (params: ResolvedNodeUpdateBatchParams, timestamp: string) => SQL;
+    buildResolvedNodeUpdateBatch: (params: ResolvedNodeUpdateBatchParams, timestamp: string, rowLock?: RowLockClause) => SQL;
     buildDeleteNode: (params: DeleteNodeParams, timestamp: string) => SQL;
     buildAtomicNodeDeleteBatchWithSchemaFence: (input: AtomicNodeDeleteBatchInput, timestamp: string, schemaLockClause: SQL) => SQL;
     lockedNodeDelete?: Readonly<{
@@ -542,13 +544,13 @@ type CommonOperationStrategy = Readonly<{
     buildLockEdgeClaimGuarded: (params: ClaimEdgeCardinalityParams, timestamp: string) => SQL;
     buildTakeOverEdgeClaim: (params: ClaimEdgeCardinalityParams, timestamp: string) => SQL;
     buildTakeOverEdgeClaimGuarded: (params: ClaimEdgeCardinalityParams, timestamp: string) => SQL;
-    buildPurgeEdgeClaims: (params: PurgeEdgeClaimsParams) => SQL;
+    buildPurgeEdgeClaims: (params: PurgeEdgeClaimsParams, rowLock?: RowLockClause) => SQL;
     claimPurgeLockOrder?: Readonly<{
         buildReadEdgeClaimTargets: (params: PurgeEdgeClaimsParams) => SQL;
         buildLockEdgeClaimTargets: (graphId: string, targets: readonly Readonly<{
             axis: string;
             key: string;
-        }>[]) => SQL;
+        }>[], rowLock: RowLockClause) => SQL;
     }>;
     buildContendedUniqueRowAudit: (graphId: string, constraintNames: readonly string[]) => SQL;
     buildContendedEdgeRowAudit: (graphId: string, ref: EdgeCardinalityAxisRef, edgeKinds: readonly string[]) => SQL;

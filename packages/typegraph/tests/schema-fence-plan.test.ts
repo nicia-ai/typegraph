@@ -11,10 +11,10 @@
  * `FOR SHARE` across the writes it guards. Dropping either lock leaves a
  * check-then-write window, not a slower-but-correct path.
  *
- * `schemaFenceInsertLockClause` is the one that degrades, because its
- * predicate is evaluated INSIDE the insert that depends on it. One statement
- * cannot race itself, so an empty clause is correct at any isolation level —
- * which is the posture SQLite has always run in.
+ * `schemaFenceInsertLockClause` is checked INSIDE the write that depends on it.
+ * The check reads the statement's snapshot, so an empty clause is correct only
+ * where writers run one at a time, as on SQLite. Under a `row` fence no clause
+ * can take the fence, and the store takes it as its own statement first.
  *
  * There is no `unfenced` row here: both consumers read a `fenceTarget`
  * `createSqlBackend` closes over once at construction, from the SAME

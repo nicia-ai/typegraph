@@ -408,7 +408,7 @@ export function compileStringPattern(op: string, pattern: string): string {
   // Escape the escape character first so the wildcards we prefix below aren't
   // double-escaped, then neutralize the LIKE wildcards. Mirrors
   // escapeLikePatternParameter for the parameterized path. The emitted
-  // LIKE/ILIKE declares this same character as its ESCAPE (see likeEscapeClause).
+  // LIKE/ILIKE treats this same character as its escape (see like-escape.ts).
   const escaped = pattern
     .replaceAll(
       LIKE_ESCAPE_CHARACTER,
