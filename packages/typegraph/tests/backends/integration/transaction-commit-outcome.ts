@@ -344,15 +344,16 @@ function rolledBack(engineCode: string): Outcome {
 function outcomeUnknown(
   reason: TransactionOutcomeUnknownError["details"]["reason"],
   engineCode?: string,
+  // Only an attempt that failed by itself can be reported as a conflict: one
+  // the callback ended through the handle may have saved its writes.
+  conflict = reason === "native-handle-released" && engineCode === "40001",
 ): Outcome {
   return {
     kind: "rejected",
     errorName: TransactionOutcomeUnknownError.name,
     engineCode,
     reason,
-    // Only an attempt that failed by itself can be reported as a conflict: one
-    // the callback ended through the handle may have saved its writes.
-    conflict: reason === "native-handle-released" && engineCode === "40001",
+    conflict,
   };
 }
 
@@ -944,13 +945,15 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       );
 
       expect(attempts).toBe(1);
+      // The conflict ended the attempt, so `details.conflict` reports it even
+      // though the recovered failure came first and is the cause.
       expect(outcome).toEqual(
         marked ?
-          outcomeUnknown("native-handle-released", "42P01")
+          outcomeUnknown("native-handle-released", "42P01", true)
         : { kind: "committed", value: 1 },
       );
-      // The conflict is in the attempt's evidence, yet the outcome is never
-      // classified as one: the handle was read.
+      // The error itself is never classified as a conflict, which would make it
+      // one to retry automatically: the handle was read.
       expect(isSerializationFailure(rejection)).toBe(false);
     });
 
