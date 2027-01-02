@@ -98,6 +98,7 @@ describe.each(DESIGNS)("conflict advice, planted at %s", (design) => {
     { mutant: "cleanup-failure-rolled-back", invariant: "KnownOutcome" },
     { mutant: "cleanup-failure-rolled-back", invariant: "LostIsUnknown" },
     { mutant: "cleanup-advises", invariant: "AdviceIsSafe" },
+    { mutant: "foreign-report-passes", invariant: "ReplayIsSafe" },
   ])("$invariant rejects $mutant", ({ mutant, invariant }) => {
     const changed = CONFIGS[design]
       .replace('"none"', JSON.stringify(mutant))
@@ -159,9 +160,10 @@ type Schedule = Readonly<{
   lateTurns: number | undefined;
   /**
    * How the callback ends: with an error of its own, or with the refusal of one
-   * more statement when the transaction is aborted.
+   * more statement when the transaction is aborted, or with the report of another
+   * transaction, on a connection of its own, that a conflict rolled back.
    */
-  rejects: false | "own" | "refusal";
+  rejects: false | "own" | "refusal" | "foreign";
 }>;
 
 type Clients =
@@ -227,8 +229,10 @@ function textOf(statement: unknown): string {
   return (text as string).trim();
 }
 
-function outcomeOf(failure: unknown): string {
+function outcomeOf(failure: unknown, foreignReport: unknown): string {
   if (failure === undefined) return "success";
+  // Passed on as it is, to a retry loop that acts on what it says.
+  if (failure === foreignReport) return "replayable";
   // Before the raw handle is out, the driver's own error says what happened.
   if (
     failure instanceof TransactionOutcomeUnknownError ||
@@ -321,6 +325,24 @@ function openPool(
   return pool;
 }
 
+/** What a transaction of its own connection reports after a caught conflict. */
+async function reportOfAnotherTransaction(): Promise<unknown> {
+  const pool = new Pool({ connectionString: TEST_DATABASE_URL, max: 1 });
+  try {
+    const report: unknown = await createPostgresBackend(drizzle(pool))
+      .transaction(async (target) => {
+        await target
+          .execute(asCompiledRowsSql(sql.raw(FAILURES.conflict)))
+          .catch(ignored);
+      })
+      .catch((error: unknown) => error);
+    expect(report).toBeInstanceOf(TransactionRolledBackError);
+    return report;
+  } finally {
+    await pool.end();
+  }
+}
+
 async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
   const admin = new Client({ connectionString: TEST_DATABASE_URL });
   await admin.connect();
@@ -328,7 +350,8 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
 
   const trace: Observation[] = [];
   function settle(
-    action: "Settle" | "LoseReply" | "Reject" | "RejectRefused",
+    action:
+      "Settle" | "LoseReply" | "Reject" | "RejectRefused" | "RejectForeign",
   ): void {
     settled = true;
     trace.push({ action });
@@ -337,6 +360,7 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
   let aborted: "conflict" | "other" | undefined;
   let recoverable = false;
   let refused = false;
+  let foreignReport: unknown;
   let settled = false;
   let opened = 0;
   let openRow: string | undefined;
@@ -416,7 +440,8 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
       settle(
         markerRead ? "Settle"
         : refused ? "RejectRefused"
-        : "Reject",
+        : foreignReport === undefined ? "Reject"
+        : "RejectForeign",
       );
     }
   }
@@ -439,6 +464,10 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
     attempt: (text: string) => Promise<unknown>,
   ): Promise<void> {
     if (schedule.rejects === "own") throw CALLER_REJECTION;
+    if (schedule.rejects === "foreign") {
+      foreignReport = await reportOfAnotherTransaction();
+      throw foreignReport as Error;
+    }
     if (schedule.rejects !== "refusal") return;
     try {
       await attempt(PROBE);
@@ -544,7 +573,7 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
   );
   await admin.end();
   const durable = rows.map(({ row }) => row);
-  const outcome = outcomeOf(failure);
+  const outcome = outcomeOf(failure, foreignReport);
   const kind = settledRow?.startsWith("original") ? "original" : "replacement";
   const committed =
     settledRow !== undefined && durable.includes(settledRow) ? kind : "none";
@@ -671,6 +700,20 @@ const NAMED: readonly Readonly<{
   {
     name: "says that a conflict ended it when the callback rejects with a later refusal",
     schedule: { ...COMPLIANT, moves: ["conflict"], rejects: "refusal" },
+    outcome: "unknown",
+    advice: true,
+    durable: [],
+  },
+  {
+    name: "passes on another transaction's report while no raw handle was handed out",
+    schedule: { ...COMPLIANT, route: "none", rejects: "foreign" },
+    outcome: "replayable",
+    advice: true,
+    durable: [],
+  },
+  {
+    name: "keeps another transaction's report from the retry loop once it was",
+    schedule: { ...COMPLIANT, rejects: "foreign" },
     outcome: "unknown",
     advice: true,
     durable: [],
@@ -827,6 +870,7 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
               false,
               "own",
               "refusal",
+              "foreign",
             ),
           }),
           async (schedule) => {
@@ -896,6 +940,31 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         expect(rowCount).toBe(0);
       } finally {
         await admin.end();
+      }
+    });
+
+    it("makes one report of an attempt whose failure nobody saw", async () => {
+      // The separate check is refused, and that refusal is all there is to name.
+      const pool = openPool("opaque", ignored);
+      try {
+        const report: unknown = await createPostgresBackend(drizzle(pool))
+          .transactionWithNative(async (_target, native) => {
+            await native
+              .execute(nativeSql.raw(`${UNREAD} ${FAILURES.fail}`))
+              .catch(ignored);
+          })
+          .catch((error: unknown) => error);
+
+        expect(report).toBeInstanceOf(TransactionOutcomeUnknownError);
+        expect((report as Error).cause).not.toBeInstanceOf(
+          TransactionOutcomeUnknownError,
+        );
+        expect(report).toMatchObject({
+          details: { reason: "native-handle-released", conflict: false },
+          cause: { cause: { code: "25P02" } },
+        });
+      } finally {
+        await pool.end();
       }
     });
 

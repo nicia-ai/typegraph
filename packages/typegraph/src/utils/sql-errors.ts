@@ -1052,9 +1052,14 @@ export function isRefusedStatementError(error: unknown): boolean {
  * Raw string links are never candidates either — a bare string cannot carry
  * a `code` of its own, so treating it as message evidence would recognize
  * strings the SQLSTATE pass could never corroborate.
+ *
+ * The text has to begin the message, after the error name that printing an error
+ * puts there (`PostgresError: `). Further in it is quoted: a
+ * `DrizzleQueryError` repeats the statement's parameters, and TypeGraph's own
+ * messages name rows by the ids a caller chose.
  */
 const SERIALIZATION_FAILURE_MESSAGE_PATTERN =
-  /could not serialize access|deadlock detected/i;
+  /^(?:\w*error: )*(?:could not serialize access|deadlock detected)/i;
 
 /**
  * Per-backend serialization-failure classifiers a profile registers through
@@ -1191,9 +1196,13 @@ export function markReplayRequest(cause: Error): Error {
  */
 export function isReplayRequest(error: unknown): boolean {
   if (typeGraphErrorCode(error) !== TRANSACTION_CONFLICT_CODE) return false;
-  const cause: unknown = Reflect.get(error as object, "cause");
+  return isReplayRequestCause(Reflect.get(error as object, "cause"));
+}
+
+/** Whether `link` is the marked cause of a request for a fresh transaction. */
+function isReplayRequestCause(link: unknown): boolean {
   return (
-    canReadProperty(cause) && Reflect.get(cause, REPLAY_REQUEST_MARKER) === true
+    canReadProperty(link) && Reflect.get(link, REPLAY_REQUEST_MARKER) === true
   );
 }
 
@@ -1209,14 +1218,6 @@ export function isDriverRollbackReport(error: unknown): boolean {
     Reflect.get(error, "code") === TRANSACTION_ROLLED_BACK_CODE &&
     Reflect.get(error, "details") === undefined
   );
-}
-
-/**
- * Whether `error` is a `TransactionOutcomeUnknownError`, from whichever copy
- * of this package raised it.
- */
-export function isTransactionOutcomeUnknown(error: unknown): boolean {
-  return typeGraphErrorCode(error) === TRANSACTION_OUTCOME_UNKNOWN_CODE;
 }
 
 /**
@@ -1301,7 +1302,8 @@ export function isSerializationFailure(
   // retried conflict.
   if (sawOtherSqlState) return false;
   for (const link of uncodedLinks) {
-    if (typeof link === "string") continue;
+    // A request for a fresh transaction counts by its mark alone.
+    if (typeof link === "string" || isReplayRequestCause(link)) continue;
     const message = messageProperty(link);
     if (
       typeof message === "string" &&

@@ -345,6 +345,23 @@ describe("a request for a fresh transaction", () => {
 
     expect(await attemptsOf(doomed, 3)).toEqual({ ran: 1, rejection: doomed });
   });
+
+  it.each([
+    'A Person row reappeared below held row "z-deadlock detected".',
+    "deadlock detected",
+  ])(
+    "does not either when its message reads like a conflict: %s",
+    async (message) => {
+      const doomed = new TransactionDoomedError({
+        cause: transactionReplayRequired("batch", message),
+      });
+
+      expect(await attemptsOf(doomed, 3)).toEqual({
+        ran: 1,
+        rejection: doomed,
+      });
+    },
+  );
 });
 
 describe("runRetriedUnit nesting", () => {

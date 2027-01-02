@@ -2855,7 +2855,9 @@ callback could repeat writes that were already committed. A transaction that
 reads `tx.sql` and then hits a conflict therefore rejects on its first attempt
 with this error, `details.reason` `"native-handle-released"`,
 `details.conflict` `true`, and the conflict (SQLSTATE `40001` or `40P01`, or
-TypeGraph's own `TransactionConflictError`) as its `cause`. A handler that
+TypeGraph's own `TransactionConflictError`) as its `cause`. The `cause` can also
+be a conflict that the callback met in another transaction and rejected with, such
+as that one's `TransactionRolledBackError`. A handler that
 checks only `instanceof TransactionConflictError` does not see it. If your
 callback never sends transaction control through `tx.sql`, nothing was saved and
 you can re-run it yourself; see

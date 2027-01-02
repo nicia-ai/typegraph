@@ -40,6 +40,12 @@
    which can fail as well, and may pass that failure on in place of the lost
    reply. It says nothing of the COMMIT: the outcome stays unknown.
 
+   The callback can run another transaction on another connection and reject with
+   what that one reports: that a conflict rolled it back. The report is true of
+   that transaction and says nothing of this one. The retry loop runs a callback
+   again when it sees such a report, which it may do only while the handle is not
+   out (RejectForeign).
+
    Clients whose COMMIT cannot carry a second statement are not modeled. *)
 CONSTANTS Plant, Mutant
 VARIABLES
@@ -55,21 +61,23 @@ VARIABLES
   committed,  \* the transaction TypeGraph's COMMIT made durable
   outcome,
   advice,     \* the report says that a conflict ended the transaction
-  lost        \* the reply to TypeGraph's COMMIT was lost
+  lost,       \* the reply to TypeGraph's COMMIT was lost
+  foreign     \* the body rejected with another transaction's report
 vars == <<session, marked, abort, seen, unclear, ended, phase, released, committed,
-          outcome, advice, lost>>
-history == <<seen, unclear, ended, advice, lost>>
+          outcome, advice, lost, foreign>>
+history == <<seen, unclear, ended, advice, lost, foreign>>
 
 Sessions == {"idle", "original", "replacement"}
 \* "rejected" is the callback's own error, which says nothing of the database.
-Outcomes == {"none", "success", "rolled-back", "unknown", "rejected"}
+\* "replayable" is a report passed on for the retry loop to act on.
+Outcomes == {"none", "success", "rolled-back", "unknown", "rejected", "replayable"}
 Failures == {"none", "conflict", "other"}
 
 TypeOK == /\ session \in Sessions
           /\ marked \in BOOLEAN
           /\ abort \in Failures /\ seen \in Failures
           /\ unclear \in BOOLEAN /\ ended \in BOOLEAN /\ advice \in BOOLEAN
-          /\ lost \in BOOLEAN
+          /\ lost \in BOOLEAN /\ foreign \in BOOLEAN
           /\ phase \in {"new", "body", "checked", "cleanup", "settled"}
           /\ released \in BOOLEAN
           /\ committed \in {"none", "original", "replacement"}
@@ -77,7 +85,7 @@ TypeOK == /\ session \in Sessions
 
 Init == /\ session = "idle" /\ marked = FALSE /\ abort = "none"
         /\ seen = "none" /\ unclear = FALSE /\ ended = FALSE /\ advice = FALSE
-        /\ lost = FALSE
+        /\ lost = FALSE /\ foreign = FALSE
         /\ phase = "new" /\ released = FALSE
         /\ committed = "none" /\ outcome = "none"
 
@@ -114,7 +122,7 @@ End == /\ CallerActs /\ session # "idle"
        /\ session' = "idle" /\ abort' = "none" /\ seen' = "none"
        /\ ended' = TRUE
        /\ marked' = (marked /\ Mutant = "session-marker")
-       /\ UNCHANGED <<unclear, advice, lost, phase, released, committed, outcome>>
+       /\ UNCHANGED <<unclear, advice, lost, foreign, phase, released, committed, outcome>>
 
 Replace == /\ CallerActs /\ session = "idle"
            /\ session' = "replacement"
@@ -123,28 +131,28 @@ Replace == /\ CallerActs /\ session = "idle"
 Fail == /\ phase = "body" /\ session # "idle" /\ ~aborted
         /\ abort' \in {"conflict", "other"}
         /\ seen' = Seen(abort')
-        /\ UNCHANGED <<session, marked, unclear, ended, advice, lost, phase,
+        /\ UNCHANGED <<session, marked, unclear, ended, advice, lost, foreign, phase,
                        released, committed, outcome>>
 
 \* A rollback to a savepoint taken after the marker was planted.
 Recover == /\ phase = "body" /\ session # "idle" /\ aborted
            /\ abort' = "none"
            /\ seen' = IF Mutant = "stale-conflict" THEN seen ELSE "none"
-           /\ UNCHANGED <<session, marked, unclear, ended, advice, lost, phase,
+           /\ UNCHANGED <<session, marked, unclear, ended, advice, lost, foreign, phase,
                           released, committed, outcome>>
 
 \* One submission that recovers the transaction and then fails.
 RecoverAndFail == /\ phase = "body" /\ session # "idle" /\ aborted
                   /\ abort' \in {"conflict", "other"}
                   /\ seen' = Seen(abort')
-                  /\ UNCHANGED <<session, marked, unclear, ended, advice, lost,
+                  /\ UNCHANGED <<session, marked, unclear, ended, advice, lost, foreign,
                                  phase, released, committed, outcome>>
 
 \* A statement that an aborted transaction refuses for its text, not for the
 \* abort: a rollback to a savepoint that does not exist.
 Misspell == /\ phase = "body" /\ session # "idle" /\ aborted
             /\ seen' = Seen("other") /\ unclear' = TRUE
-            /\ UNCHANGED <<session, marked, abort, ended, advice, lost, phase,
+            /\ UNCHANGED <<session, marked, abort, ended, advice, lost, foreign, phase,
                            released, committed, outcome>>
 
 \* A statement whose reply is lost, for one a client-side timeout: it may have
@@ -152,7 +160,7 @@ Misspell == /\ phase = "body" /\ session # "idle" /\ aborted
 LoseAnswer == /\ phase = "body" /\ session # "idle"
               /\ abort' \in {abort, "none"}
               /\ seen' = Forgotten /\ unclear' = TRUE
-              /\ UNCHANGED <<session, marked, ended, advice, lost, phase,
+              /\ UNCHANGED <<session, marked, ended, advice, lost, foreign, phase,
                              released, committed, outcome>>
 
 \* The server's answer to COMMIT alone.
@@ -169,13 +177,13 @@ Commit(checked, replied) ==
   /\ seen' = IF replied THEN seen ELSE Forgotten
   /\ unclear' = (unclear \/ ~replied)
   /\ advice' = (outcome' # "success" /\ seen' = "conflict")
-  /\ UNCHANGED <<abort, ended, released>>
+  /\ UNCHANGED <<abort, ended, foreign, released>>
 
 \* An error before the COMMIT: the opener rolls back.
 Refuse == /\ phase' = "settled" /\ session' = "idle"
           /\ marked' = FALSE
           /\ outcome' = "unknown" /\ advice' = (seen = "conflict")
-          /\ UNCHANGED <<abort, seen, unclear, ended, lost, released, committed>>
+          /\ UNCHANGED <<abort, seen, unclear, ended, lost, foreign, released, committed>>
 
 \* An aborted transaction refuses the guard itself. Before the handle is out
 \* nothing can have ended the transaction, and the COMMIT goes alone.
@@ -200,7 +208,7 @@ Cleanup == /\ phase = "cleanup" /\ phase' = "settled"
                                  THEN "rolled-back" ELSE outcome
                    /\ advice' = (seen' = "conflict")
            /\ UNCHANGED <<session, marked, abort, unclear, ended, released,
-                          committed, lost>>
+                          committed, lost, foreign>>
 
 ApartCheck == /\ Mutant = "apart" /\ phase = "body"
               /\ IF ~released \/ GuardPasses
@@ -225,14 +233,23 @@ RejectRefused ==
   /\ outcome' = IF released THEN "unknown" ELSE "rolled-back"
   /\ seen' = IF Mutant = "cleanup-clears" THEN "none" ELSE seen
   /\ advice' = (seen' = "conflict")
-  /\ UNCHANGED <<abort, unclear, ended, lost, released, committed>>
+  /\ UNCHANGED <<abort, unclear, ended, lost, foreign, released, committed>>
+
+\* The body rejected with the report of a conflict in another transaction.
+RejectForeign ==
+  /\ phase = "body"
+  /\ phase' = "settled" /\ session' = "idle" /\ marked' = FALSE
+  /\ foreign' = TRUE /\ advice' = TRUE
+  /\ outcome' = IF released /\ Mutant # "foreign-report-passes" THEN "unknown"
+                ELSE "replayable"
+  /\ UNCHANGED <<abort, seen, unclear, ended, lost, released, committed>>
 
 Done == phase = "settled" /\ UNCHANGED vars
 
 Next == \/ Begin \/ Release \/ LatePlant \/ End \/ Replace \/ Fail
         \/ Recover \/ RecoverAndFail \/ Misspell \/ LoseAnswer \/ Settle
         \/ LoseReply \/ Cleanup \/ ApartCheck \/ ApartCommit
-        \/ Reject \/ RejectRefused \/ Done
+        \/ Reject \/ RejectRefused \/ RejectForeign \/ Done
 Spec == Init /\ [][Next]_vars
 
 \* TypeGraph's COMMIT never commits a transaction it did not open.
@@ -240,12 +257,17 @@ NoForeignCommit == committed # "replacement"
 \* Success is reported only for a commit of the original transaction, and a
 \* rollback only when TypeGraph's COMMIT made nothing durable.
 KnownOutcome == /\ outcome = "success" => committed = "original"
-                /\ outcome \in {"rolled-back", "rejected"} => committed = "none"
+                /\ outcome \in {"rolled-back", "rejected", "replayable"}
+                     => committed = "none"
 \* A caller that sent no transaction control and follows the advice repeats
 \* nothing that is durable.
 AdviceIsSafe == advice /\ ~ended => committed = "none"
-\* The advice names the failure that ended the transaction.
-AdviceNamesTheAbort == advice => abort = "conflict"
+\* Nothing that the retry loop would run again leaves a transaction whose handle
+\* was out: the caller may have committed through it.
+ReplayIsSafe == outcome = "replayable" => ~released
+\* The advice names the failure that ended the transaction, or is about the
+\* error the body rejected with.
+AdviceNamesTheAbort == advice /\ ~foreign => abort = "conflict"
 \* A lost reply to the COMMIT is never reported as an answer to it.
 LostIsUnknown == lost => outcome = "unknown" /\ ~advice
 \* A report of a transaction that a conflict ended says so, unless the replies

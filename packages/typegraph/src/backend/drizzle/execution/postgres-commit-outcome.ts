@@ -120,7 +120,6 @@ import {
   errorChain,
   isDriverRollbackReport,
   isPostgresFailedTransactionError,
-  isTransactionOutcomeUnknown,
   leavesStatementOutcomeOpen,
 } from "../../../utils/sql-errors";
 import {
@@ -307,6 +306,14 @@ interface AttemptEvidence {
   concluded: boolean;
   /** Every failure a statement settled with, by identity. */
   readonly failures: WeakSet<object>;
+  /**
+   * The reports this attempt made of its own outcome. The type of such an error
+   * does not say whose it is: a callback can reject with the report of another
+   * transaction, which decides nothing here.
+   */
+  readonly reports: WeakSet<object>;
+  /** Whether the transaction's client is observed, so `failures` is complete. */
+  observed: boolean;
   /** Whether the attempt's work was done and it was handed back to its driver to commit. */
   handedToDriver: boolean;
   /**
@@ -407,7 +414,17 @@ function createStatementObserver(
       const restore = (): void => {
         if (!evidence.concluded) evidence.abortedBy = before;
       };
-      result.then(restore, restore);
+      result.then(restore, (error: unknown) => {
+        restore();
+        // An aborted transaction refuses the savepoint itself.
+        if (
+          typeof error === "object" &&
+          error !== null &&
+          isPostgresFailedTransactionError(error)
+        ) {
+          evidence.failures.add(error);
+        }
+      });
     },
     outgoing(args) {
       const marker = evidence.guardedBy;
@@ -822,7 +839,7 @@ function rolledBack(
   detectedBy: RolledBackDetection,
   conflict = evidence.abortedBy?.conflict === true,
 ): TransactionRolledBackError {
-  return new TransactionRolledBackError(
+  const report = new TransactionRolledBackError(
     {
       // An attempt that handed out a raw-SQL port is never retried.
       conflict: conflict && !evidence.released,
@@ -831,6 +848,8 @@ function rolledBack(
     },
     { cause: evidence.firstEngineError },
   );
+  evidence.reports.add(report);
+  return report;
 }
 
 /**
@@ -854,23 +873,28 @@ function rollbackFromCommitReply(
  * attempt is one to run again.
  */
 function releasedAttemptFailed(
+  evidence: AttemptEvidence,
   cause: unknown,
   conflict: boolean,
 ): TransactionOutcomeUnknownError {
-  return new TransactionOutcomeUnknownError(
+  const report = new TransactionOutcomeUnknownError(
     { reason: "native-handle-released", conflict },
     { cause },
   );
+  evidence.reports.add(report);
+  return report;
 }
 
 /** The outcome of an attempt whose session no longer carries its marker. */
 function transactionEnded(
   evidence: AttemptEvidence,
 ): TransactionOutcomeUnknownError {
-  return new TransactionOutcomeUnknownError(
+  const report = new TransactionOutcomeUnknownError(
     { reason: "transaction-ended", conflict: false },
     { cause: evidence.firstEngineError },
   );
+  evidence.reports.add(report);
+  return report;
 }
 
 function ignoreSettlement(): void {
@@ -1083,6 +1107,7 @@ async function createTransactionEvidence(
         throw rolledBack(evidence, "refused-statement");
       }
       throw releasedAttemptFailed(
+        evidence,
         evidence.firstEngineError ?? error,
         evidence.abortedBy?.conflict === true,
       );
@@ -1144,7 +1169,7 @@ async function createTransactionEvidence(
  *
  * - a statement refused because the transaction was already aborted
  *   (`25P02`, or TypeGraph's own refusal of it before the driver when the
- *   abort is this attempt's own, {@link isOwnEngineAbortRefusal}), wherever
+ *   abort is this attempt's own, {@link carriesOwnFailure}), wherever
  *   it surfaced, is the rolled-back transaction it reveals
  *   (`detectedBy: "refused-statement"`);
  * - the driver rolling back and rethrowing a failure the transaction's own
@@ -1161,9 +1186,12 @@ async function createTransactionEvidence(
  * After a port was handed out, no failure may reach a retry loop as
  * retryable: a refusal of an aborted transaction, the driver's substitution or
  * rollback report, or a failure the backend's conflict classifier accepts is
- * an unknown outcome with that failure as its `cause`. Any other rejection is the
- * callback's own error, which no retry loop re-runs, and propagates
- * unchanged.
+ * an unknown outcome with that failure as its `cause`. That includes what
+ * another transaction reported, which the callback rejected with: a rollback
+ * that a conflict caused, or a request for a fresh transaction. Only this
+ * attempt's own reports (`evidence.reports`) pass unexamined. Any other
+ * rejection is the callback's own error, which no retry loop re-runs, and
+ * propagates unchanged.
  */
 function attemptFailure(
   evidence: AttemptEvidence,
@@ -1171,8 +1199,9 @@ function attemptFailure(
   isConflict: (error: unknown) => boolean,
 ): unknown {
   if (
-    error instanceof TransactionRolledBackError ||
-    isTransactionOutcomeUnknown(error)
+    typeof error === "object" &&
+    error !== null &&
+    evidence.reports.has(error)
   ) {
     return error;
   }
@@ -1189,8 +1218,9 @@ function attemptFailure(
   const reportedByDriver =
     evidence.handedToDriver && isDriverRollbackReport(error);
   const refusedAsAborted =
-    isPostgresFailedTransactionError(error) ||
-    isOwnEngineAbortRefusal(evidence, error);
+    (isPostgresFailedTransactionError(error) &&
+      (!evidence.observed || carriesOwnFailure(evidence, error))) ||
+    (isEngineAbortRefusal(error) && carriesOwnFailure(evidence, error));
   // What ended the attempt: the failure its transaction is still aborted by, or
   // the rejection itself. A conflict it recovered from is neither, and neither is
   // one from before a lost answer: nothing says that the transaction stayed
@@ -1199,12 +1229,13 @@ function attemptFailure(
   if (evidence.released) {
     if (refusedAsAborted) {
       return releasedAttemptFailed(
+        evidence,
         evidence.firstEngineError ?? error,
         conflict,
       );
     }
     return substitutedByDriver || reportedByDriver || isConflict(error) ?
-        releasedAttemptFailed(error, conflict)
+        releasedAttemptFailed(evidence, error, conflict)
       : error;
   }
   if (substitutedByDriver) return rolledBack(evidence, "driver", conflict);
@@ -1227,7 +1258,7 @@ function unansweredCommit(
   error: unknown,
 ): unknown {
   if (error === lost && evidence.released) {
-    return releasedAttemptFailed(lost, false);
+    return releasedAttemptFailed(evidence, lost, false);
   }
   if ([...errorChain(error)].includes(lost)) return error;
   return new TransactionOutcomeUnknownError(
@@ -1237,21 +1268,16 @@ function unansweredCommit(
 }
 
 /**
- * Whether `error` is TypeGraph's refusal of a statement because the engine
- * had aborted the transaction ({@link isEngineAbortRefusal}) AND that abort
- * is this attempt's: the engine failure the refusal carries as its cause is
- * one this attempt's own client returned (`evidence.failures`, recorded by
- * the attempt's statement observer). The marker says why the refusal was
- * made, not which transaction earned it; a refusal another transaction
- * earned, rethrown from this attempt's callback, is not evidence about this
- * attempt and propagates as the callback's own error.
+ * Whether `error` is, or carries as a cause, a failure this attempt's own
+ * client returned (`evidence.failures`, recorded by the attempt's statement
+ * observer). A `25P02`, or TypeGraph's refusal before the driver
+ * ({@link isEngineAbortRefusal}), says that a transaction was aborted, not
+ * which one. One that another transaction earned, rethrown from this attempt's
+ * callback, is not evidence about this attempt and propagates as the callback's
+ * own error.
  */
-function isOwnEngineAbortRefusal(
-  evidence: AttemptEvidence,
-  error: unknown,
-): boolean {
-  if (!isEngineAbortRefusal(error)) return false;
-  for (const link of errorChain(Reflect.get(error as object, "cause"))) {
+function carriesOwnFailure(evidence: AttemptEvidence, error: unknown): boolean {
+  for (const link of errorChain(error)) {
     if (
       typeof link === "object" &&
       link !== null &&
@@ -1331,6 +1357,8 @@ export async function runMarkedPostgresTransaction<T>(
     abortedBy: undefined,
     concluded: false,
     failures: new WeakSet(),
+    reports: new WeakSet(),
+    observed: false,
     handedToDriver: false,
     released: false,
     guardedBy: undefined,
@@ -1370,6 +1398,7 @@ export async function runMarkedPostgresTransaction<T>(
         transaction,
         (client) => {
           observed = { raw: client, observer, gate };
+          evidence.observed = true;
           return observeClient(client, observer, gate);
         },
       );
