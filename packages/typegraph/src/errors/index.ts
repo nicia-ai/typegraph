@@ -1956,8 +1956,9 @@ export class TransactionConflictError extends TypeGraphError {
  */
 export type TransactionRolledBackErrorDetails = Readonly<{
   /**
-   * Whether any engine error the transaction observed was a serialization
-   * failure or a deadlock. Such a transaction is safe to re-run from the
+   * Whether the failure that ended the transaction was a serialization failure
+   * or a deadlock; one it recovered from, by rolling back to a savepoint, does
+   * not count. Such a transaction is safe to re-run from the
    * top, and `store.transaction(fn, { retry })` re-runs it. Always `false`
    * for a transaction whose native handle (`tx.sql`) or another raw-SQL port
    * was handed out: such an attempt is never retried automatically.
@@ -2050,9 +2051,10 @@ export type TransactionOutcomeUnknownErrorDetails = Readonly<{
   reason:
     "transaction-ended" | "native-handle-released" | "commit-reply-unread";
   /**
-   * Whether the attempt failed on a conflict: a serialization failure, a
+   * Whether a conflict ended the attempt: a serialization failure, a
    * deadlock, or a `TransactionConflictError` (which is then the `cause`, no
-   * longer the error the transaction rejects with). Re-run the whole
+   * longer the error the transaction rejects with). One that the callback
+   * recovered from, by rolling back to a savepoint, does not count. Re-run the whole
    * transaction when this is `true` and its callback sends no `COMMIT`,
    * `ROLLBACK` or `BEGIN` through the native handle: nothing was saved.
    * TypeGraph cannot check that second condition, so it never re-runs such a

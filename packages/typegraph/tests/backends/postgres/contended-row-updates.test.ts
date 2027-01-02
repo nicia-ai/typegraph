@@ -19,11 +19,13 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  createAdapterStore,
   createStoreWithSchema,
   defineEdge,
   defineGraph,
   defineNode,
   partOf,
+  TransactionOutcomeUnknownError,
 } from "../../../src";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
@@ -200,6 +202,16 @@ async function recreateEdge(client: PoolClient): Promise<void> {
   );
   await client.query(`DELETE FROM typegraph_edges WHERE id = 'hot'`);
   await client.query(`INSERT INTO typegraph_edges SELECT * FROM recreated`);
+}
+
+/** The peer hard-deletes node `a` and creates the same node again. */
+async function recreateNode(client: PoolClient): Promise<void> {
+  await client.query(
+    `CREATE TEMP TABLE recreated ON COMMIT DROP AS
+       SELECT * FROM typegraph_nodes WHERE id = 'a'`,
+  );
+  await client.query(`DELETE FROM typegraph_nodes WHERE id = 'a'`);
+  await client.query(`INSERT INTO typegraph_nodes SELECT * FROM recreated`);
 }
 
 describe.runIf(process.env["POSTGRES_URL"])("contended row updates", () => {
@@ -522,6 +534,58 @@ describe.runIf(process.env["POSTGRES_URL"])("contended row updates", () => {
       expect(row.valid_to).not.toBeNull();
     });
   });
+
+  // The batch waits for `a`, finds it gone and holds `b`. The new `a` sorts
+  // below `b`, so only a fresh transaction can lock both in order.
+  it.each([
+    {
+      handle: "was not read",
+      readsHandle: false,
+      expected: { attempts: 2, error: undefined, saved: { peer: "batch" } },
+    },
+    {
+      handle: "was read",
+      readsHandle: true,
+      expected: {
+        attempts: 1,
+        error: { reason: "native-handle-released", conflict: true },
+        saved: {},
+      },
+    },
+  ])(
+    "asks for a fresh transaction when a lower row comes back, and the raw handle $handle",
+    async ({ readsHandle, expected }) => {
+      await items();
+      const adapterStore = createAdapterStore(
+        graph,
+        createPostgresBackend(drizzle(requireDefined(pool))),
+      );
+      let attempts = 0;
+
+      const failure: unknown = await behindPeer(recreateNode, 1, () =>
+        adapterStore
+          .transaction(
+            async (tx) => {
+              attempts += 1;
+              if (readsHandle) Reflect.get(tx, "sql");
+              await tx.nodes.Item.bulkUpsertById([
+                { id: "a", props: { peer: "batch" } },
+                { id: "b", props: { peer: "batch" } },
+              ]);
+            },
+            { retry: { attempts: 2 } },
+          )
+          .catch((error: unknown) => error),
+      );
+
+      const { props: saved } = await readRow("typegraph_nodes", "b");
+      const error =
+        failure instanceof TransactionOutcomeUnknownError ?
+          failure.details
+        : failure;
+      expect({ attempts, error, saved }).toEqual(expected);
+    },
+  );
 
   it("does not deadlock bulk updates that name the same rows in opposite orders", async () => {
     await items();

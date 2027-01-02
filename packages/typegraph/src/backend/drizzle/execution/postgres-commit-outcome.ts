@@ -49,8 +49,11 @@
  * outcome (`detectedBy: "refused-statement"`): no raw `25P02` escapes.
  *
  * Statement failures are observed for two things only: the `cause` of a
- * rolled-back transaction, and whether it is a conflict (a serialization
- * failure or deadlock), which `retry: { attempts }` re-runs.
+ * rolled-back transaction, and whether the failure that ended it is a conflict
+ * (a serialization failure or deadlock), which `retry: { attempts }` re-runs. A
+ * failure the transaction recovered from, by rolling back to a savepoint, did
+ * not end it: the `COMMIT` after it can succeed and lose its reply, so taking
+ * its word would repeat committed writes.
  *
  * **Transaction control through a raw-SQL port is unsupported.** A caller
  * holding a port that forwards its SQL text (`tx.sql`, a
@@ -271,8 +274,12 @@ interface AttemptEvidence {
    * abort's consequence rather than its cause.
    */
   firstEngineError: unknown;
-  /** Whether any failure that reached the engine was a conflict. */
-  conflict: boolean;
+  /**
+   * The failure the transaction is aborted by, while it is aborted: the first
+   * one since a statement last succeeded, as an aborted transaction accepts
+   * nothing but a rollback. `undefined` once it recovered.
+   */
+  abortedBy: Readonly<{ conflict: boolean }> | undefined;
   /** Every failure a statement settled with, by identity. */
   readonly failures: WeakSet<object>;
   /** Whether the attempt's work was done and it was handed back to its driver to commit. */
@@ -295,7 +302,10 @@ interface AttemptEvidence {
 
 type StatementObserver = Readonly<{
   sent: () => void;
+  succeeded: () => void;
   failed: (error: unknown) => void;
+  /** A nested scope of the driver was opened and returned `result`. */
+  scope: (result: unknown) => void;
   /** A statement was handed to the driver client and returned `result`. */
   handed: (statement: unknown, result: unknown) => void;
   /** The arguments a statement member is called with, in place of `args`. */
@@ -338,7 +348,23 @@ function createStatementObserver(
       ) {
         evidence.firstEngineError = error;
       }
-      if (!evidence.conflict && isConflict(error)) evidence.conflict = true;
+      if (!isPostgresFailedTransactionError(error)) {
+        evidence.abortedBy ??= { conflict: isConflict(error) };
+      }
+    },
+    succeeded() {
+      // The `COMMIT` of an aborted transaction succeeds too, as a rollback.
+      if (!evidence.commitReply.armed) evidence.abortedBy = undefined;
+    },
+    scope(result) {
+      if (!(result instanceof Promise)) return;
+      // The driver sends the scope's savepoint statements itself, out of
+      // sight. Once the scope ends, the transaction is as it was before it.
+      const before = evidence.abortedBy;
+      const restore = (): void => {
+        evidence.abortedBy = before;
+      };
+      result.then(restore, restore);
     },
     outgoing(args) {
       const marker = evidence.guardedBy;
@@ -455,9 +481,14 @@ function observeOutcome(
 ): unknown {
   if (result instanceof Promise && result.constructor === Promise) {
     onStart();
-    result.then(undefined, (error: unknown) => {
-      observer.failed(error);
-    });
+    result.then(
+      () => {
+        observer.succeeded();
+      },
+      (error: unknown) => {
+        observer.failed(error);
+      },
+    );
     return result;
   }
   if (
@@ -467,6 +498,13 @@ function observeOutcome(
   ) {
     const inheritedThen = result.then;
     let started = false;
+    // A lazy query can be awaited again long after it settled.
+    let settled = false;
+    const settle = (report: () => void): void => {
+      if (settled) return;
+      settled = true;
+      report();
+    };
     // eslint-disable-next-line unicorn/no-thenable -- observes, never replaces, the driver's own lazy `then`
     Object.defineProperty(result, "then", {
       configurable: true,
@@ -481,9 +519,20 @@ function observeOutcome(
           onStart();
         }
         return Reflect.apply(inheritedThen, this, [
-          onFulfilled,
+          (value: unknown) => {
+            settle(() => {
+              observer.succeeded();
+            });
+            if (typeof onFulfilled !== "function") return value;
+            const handled: unknown = Reflect.apply(onFulfilled, undefined, [
+              value,
+            ]);
+            return handled;
+          },
           (error: unknown) => {
-            observer.failed(error);
+            settle(() => {
+              observer.failed(error);
+            });
             if (typeof onRejected !== "function") throw error;
             const handled: unknown = Reflect.apply(onRejected, undefined, [
               error,
@@ -569,8 +618,8 @@ function observeClient(
       }
       if (property === SCOPED_CLIENT_MEMBER) {
         // The scope's statements run on the client handed to its callback.
-        return (...args: unknown[]): unknown =>
-          Reflect.apply(
+        return (...args: unknown[]): unknown => {
+          const result: unknown = Reflect.apply(
             value,
             target,
             args.map((argument) =>
@@ -588,6 +637,9 @@ function observeClient(
               : argument,
             ),
           );
+          observer.scope(result);
+          return result;
+        };
       }
       if (!STATEMENT_MEMBERS.has(property)) {
         return (...args: unknown[]): unknown =>
@@ -722,11 +774,12 @@ type RolledBackDetection = TransactionRolledBackErrorDetails["detectedBy"];
 function rolledBack(
   evidence: AttemptEvidence,
   detectedBy: RolledBackDetection,
+  conflict = evidence.abortedBy?.conflict === true,
 ): TransactionRolledBackError {
   return new TransactionRolledBackError(
     {
       // An attempt that handed out a raw-SQL port is never retried.
-      conflict: evidence.conflict && !evidence.released,
+      conflict: conflict && !evidence.released,
       detectedBy,
       causeObserved: evidence.firstEngineError !== undefined,
     },
@@ -985,7 +1038,7 @@ async function createTransactionEvidence(
       }
       throw releasedAttemptFailed(
         evidence.firstEngineError ?? error,
-        evidence.conflict,
+        evidence.abortedBy?.conflict === true,
       );
     }
     if (markerValue === undefined || rows[0]?.marker !== markerValue) {
@@ -1087,21 +1140,24 @@ function attemptFailure(
   const refusedAsAborted =
     isPostgresFailedTransactionError(error) ||
     isOwnEngineAbortRefusal(evidence, error);
+  // What ended the attempt: the failure its transaction is still aborted by, or
+  // the rejection itself. A conflict it recovered from is neither.
+  const conflict = evidence.abortedBy?.conflict === true || isConflict(error);
   if (evidence.released) {
-    const conflict = isConflict(error);
     if (refusedAsAborted) {
       return releasedAttemptFailed(
         evidence.firstEngineError ?? error,
-        evidence.conflict || conflict,
+        conflict,
       );
     }
-    return substitutedByDriver || reportedByDriver || conflict ?
-        releasedAttemptFailed(error, evidence.conflict || conflict)
+    return substitutedByDriver || reportedByDriver || isConflict(error) ?
+        releasedAttemptFailed(error, conflict)
       : error;
   }
-  if (substitutedByDriver) return rolledBack(evidence, "driver");
-  if (reportedByDriver) return rolledBack(evidence, "commit-reply");
-  if (refusedAsAborted) return rolledBack(evidence, "refused-statement");
+  if (substitutedByDriver) return rolledBack(evidence, "driver", conflict);
+  if (reportedByDriver) return rolledBack(evidence, "commit-reply", conflict);
+  if (refusedAsAborted)
+    return rolledBack(evidence, "refused-statement", conflict);
   return error;
 }
 
@@ -1152,7 +1208,7 @@ function assertCommitReplied(
 }
 
 type MarkedTransactionOptions = Readonly<{
-  /** The backend's own serialization-failure classifier. */
+  /** The retry owner's own classification of a failure. */
   isConflict: (error: unknown) => boolean;
   /**
    * Whether the engine is one TypeGraph has audited to abandon a simple
@@ -1197,7 +1253,7 @@ export async function runMarkedPostgresTransaction<T>(
   const evidence: AttemptEvidence = {
     statements: undefined,
     firstEngineError: undefined,
-    conflict: false,
+    abortedBy: undefined,
     failures: new WeakSet(),
     handedToDriver: false,
     released: false,

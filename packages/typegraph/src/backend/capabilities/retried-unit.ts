@@ -187,6 +187,23 @@ export function __restoreRetriedUnitAsyncContextForTesting(): void {
 }
 
 /**
+ * THE decision whether a fresh attempt may succeed where this one failed: a
+ * conflict of the engine, or a TypeGraph refusal that asks for a fresh
+ * transaction ({@link transactionReplayRequired}). The transaction that has to
+ * keep a failure away from the retry loop
+ * (`drizzle/execution/postgres-commit-outcome.ts`) asks the same question.
+ */
+export function isReplayableFailure(error: unknown, target?: object): boolean {
+  const unwrapped = unwrapNestedConflict(error);
+  return (
+    unwrapped instanceof TransactionReplayRequired ||
+    isSerializationFailure(unwrapped, target) ||
+    (error instanceof TransactionConflictError &&
+      isSerializationFailure(error, target))
+  );
+}
+
+/**
  * The one classification a retryable failure gets, called both by the retry
  * loop itself and by {@link RetriedUnitFrame} so an attempt can learn — from
  * the very same decision, not a re-spelled copy of it — how its own failure
@@ -212,13 +229,7 @@ function classifyRetriedUnitFailure(
   options: RetriedUnitOptions,
 ): RetriedUnitFailureDisposition {
   const unwrapped = unwrapNestedConflict(error);
-  const retryable =
-    unwrapped instanceof TransactionReplayRequired ||
-    (error instanceof TransactionConflictError ?
-      isSerializationFailure(error, options.target) ||
-      isSerializationFailure(unwrapped, options.target)
-    : isSerializationFailure(unwrapped, options.target));
-  if (!retryable) {
+  if (!isReplayableFailure(error, options.target)) {
     return { retry: false, reported: error };
   }
   if (attemptNumber < options.attempts) return { retry: true };

@@ -3055,7 +3055,8 @@ the conflict as its `cause`: the very error the callback threw, or, when the
 callback caught it, the first error the database reported. A transaction whose
 `tx.sql` was never read keeps retrying as before.
 
-`details.conflict` is `true` when the attempt failed on a conflict. If your
+`details.conflict` is `true` when a conflict ended the attempt. A conflict that
+the callback recovered from, by rolling back to a savepoint, does not count. If your
 callback never ends the transaction through `tx.sql`, a conflict means nothing
 was saved, and you can retry it yourself. The same applies to
 `transactionWithNative()`. Code that catches only `TransactionConflictError`
@@ -3071,7 +3072,8 @@ import {
 function isConflict(error: unknown): boolean {
   return (
     error instanceof TransactionConflictError ||
-    (error instanceof TransactionOutcomeUnknownError && error.details.conflict)
+    (error instanceof TransactionOutcomeUnknownError &&
+      error.details.conflict === true)
   );
 }
 

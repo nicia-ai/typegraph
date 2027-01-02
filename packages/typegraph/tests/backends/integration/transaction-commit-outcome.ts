@@ -708,6 +708,29 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       );
     });
 
+    it("does not blame a recovered conflict for the failure that ended the transaction", async () => {
+      const store = await context.createStore(outcomeGraph);
+      const marked = usesSessionMarker(store.backend);
+
+      const outcome = await outcomeOf(
+        store.transaction(async (tx) => {
+          await failInsideNativeSavepoint(
+            nativeHandleOf(tx),
+            marked,
+            marked ? POSTGRES_CONFLICT_SQL : MISSING_RELATION_SQL,
+          );
+          await failureOf(runNative(nativeHandleOf(tx), MISSING_RELATION_SQL));
+        }),
+      );
+
+      // The conflict is the first engine error, so it stays the cause.
+      expect(outcome).toEqual(
+        marked ?
+          outcomeUnknown("native-handle-released", "40001", false)
+        : { kind: "committed", value: undefined },
+      );
+    });
+
     it("retries a serialization failure, caught or not, when the native handle was never read", async () => {
       const store = await context.createStore(outcomeGraph);
       // SQLite has no statement that raises a serialization failure inside a

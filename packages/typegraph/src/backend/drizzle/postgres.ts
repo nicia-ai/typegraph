@@ -132,7 +132,6 @@ import {
   isMissingTableError,
   isPostgresConcurrentDdlRaceError,
   isPostgresLockTimeout,
-  isSerializationFailure,
   markRetryableConflictError,
 } from "../../utils/sql-errors";
 import {
@@ -175,6 +174,7 @@ import { scopeAtomicBatchToSession } from "../capabilities/execution";
 import { resolveNodeRowLockPlan } from "../capabilities/node-row-lock-plan";
 import {
   isOptimisticRetryTier,
+  isReplayableFailure,
   OPTIMISTIC_RETRY_ATTEMPTS,
   runRetriedUnit,
 } from "../capabilities/retried-unit";
@@ -2737,7 +2737,7 @@ function buildPostgresEngineProfileInternal(
           openPostgresEngineTransaction(db, markedBody, config, database),
         body,
         {
-          isConflict: (error) => isSerializationFailure(error, ctx.self()),
+          isConflict: (error) => isReplayableFailure(error, ctx.self()),
           fusesControl: isFirstParty,
           releasesHandle,
         },
