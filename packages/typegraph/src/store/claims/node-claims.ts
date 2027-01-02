@@ -660,12 +660,12 @@ export type NodeClaimReservation = Readonly<{
   entry: NodeClaimEntry;
 }>;
 
-/** The claims the creates of `items` owe, to be taken ahead of their writes. */
+/** The claims the create of `item` owes, to be taken ahead of its write. */
 export function nodeCreateClaimReservations(
   ctx: Pick<NodeClaimContext, "graph" | "graphId" | "registry">,
-  items: readonly NodeClaimItem[],
+  created: NodeClaimItem,
 ): readonly NodeClaimReservation[] {
-  return placedNodeCreateClaims(ctx, items).map(({ item, entry }) => ({
+  return placedNodeCreateClaims(ctx, [created]).map(({ item, entry }) => ({
     owner: { kind: item.kind, id: item.id },
     entry,
   }));
@@ -1338,6 +1338,48 @@ export function nodeClaimMove(
 }
 
 /**
+ * Gives up what nodes hold under the constraints each of them moves: one
+ * statement for the nodes that move the same constraints, or one per node on a
+ * backend without the batch member.
+ */
+async function releaseMovedConstraints(
+  ctx: UniquenessContext,
+  kind: string,
+  moved: readonly Readonly<{ id: string; move: NodeClaimMove }>[],
+): Promise<void> {
+  const nodeIdsByConstraints = new Map<
+    string,
+    Readonly<{ constraintNames: readonly string[]; nodeIds: string[] }>
+  >();
+  for (const { id, move } of moved) {
+    const constraintNames = move.constraints.map(({ name }) => name);
+    const key = encodeTupleKey(constraintNames);
+    const group = nodeIdsByConstraints.get(key);
+    if (group === undefined)
+      nodeIdsByConstraints.set(key, { constraintNames, nodeIds: [id] });
+    else group.nodeIds.push(id);
+  }
+  const bound = bindExtraIfReachable(
+    ctx.backend,
+    ctx.uniqueSidecarBatch.extras.hardDeleteUniquesByConstraints,
+    UNIQUE_SIDECAR_BATCH.id,
+  );
+  for (const { constraintNames, nodeIds } of nodeIdsByConstraints.values()) {
+    if (bound !== undefined) {
+      await bound.hardDeleteUniquesByConstraints({
+        graphId: ctx.graphId,
+        concreteKind: kind,
+        nodeIds,
+        constraintNames,
+      });
+      continue;
+    }
+    for (const id of nodeIds)
+      await releaseOwnerClaims(ctx, kind, id, { constraintNames, keep: [] });
+  }
+}
+
+/**
  * Moves the claims of nodes of one kind whose rows a batch has written: gives
  * up what each move replaces, then takes the new claims of all of them in one
  * canonical order.
@@ -1360,20 +1402,11 @@ export async function moveNodeClaimsBatch(
       liveOnly: true,
     });
   }
-  for (const { id, props, move } of moved) {
-    if (move.whole) continue;
-    await releaseOwnerClaims(claimContext, kind, id, {
-      constraintNames: move.constraints.map((constraint) => constraint.name),
-      keep: nodeClaimEntries(
-        ctx.registry,
-        kind,
-        id,
-        props,
-        move.constraints,
-        "update",
-      ).map(({ constraintName, key }) => ({ constraintName, key })),
-    });
-  }
+  await releaseMovedConstraints(
+    claimContext,
+    kind,
+    moved.filter(({ move }) => !move.whole),
+  );
   await withNodeCreateClaimsBatch(
     ctx,
     moved.map(({ id, props, move }) => ({
@@ -1597,6 +1630,15 @@ async function releaseClaimedUniqueKeys(
       nodeId: id,
     });
   }
+}
+
+/** Gives back reservations, each named in full and only if its node holds it. */
+export async function releaseReservedNodeClaims(
+  ctx: UniquenessContext,
+  reserved: readonly NodeClaimReservation[],
+): Promise<void> {
+  for (const { owner, entry } of reserved)
+    await releaseClaimedUniqueKeys(ctx, owner.kind, owner.id, [entry]);
 }
 
 /**

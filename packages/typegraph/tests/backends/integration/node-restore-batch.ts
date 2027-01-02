@@ -640,6 +640,86 @@ export function registerNodeRestoreBatchIntegrationTests(
       expect(claims[0]).toEqual(claims[1]);
     });
 
+    it.each([
+      ["finds the row it was judged against", false, 1, "ghost"],
+      ["finds the row moved", true, 2, "old"],
+    ])(
+      "holds only the key a repeated id ends with when its update %s",
+      async (_, moves, flips, finalKey) => {
+        const root = context.getBackend();
+        let moving = moves;
+        const port = withTransactions(root, (target) =>
+          deriveBackend(target, {
+            capabilities: target.capabilities,
+            // The database rewrites the created row, as a trigger might.
+            insertNodesBatchReturning: async (rows) => {
+              const inserted = await requireDefined(
+                target.insertNodesBatchReturning,
+              )(rows);
+              const created = rows.find(({ id }) => id === "A");
+              if (!moving || created === undefined) return inserted;
+              moving = false;
+              const { graphId, kind, id, props } = created;
+              await target.updateNode({
+                graphId,
+                kind,
+                id: requireDefined(id),
+                props,
+                incrementVersion: true,
+              });
+              return inserted;
+            },
+          }),
+        );
+        let flipped = 0;
+        const NrbFlip = defineNode("NrbFlip", {
+          schema: z.object({
+            key: z.string().transform((key) => {
+              if (key !== "flip") return key;
+              flipped += 1;
+              return flipped === 1 ? "ghost" : "old";
+            }),
+          }),
+        });
+        const graphId = nextGraphId();
+        const [store] = await createStoreWithSchema(
+          defineGraph({
+            id: graphId,
+            nodes: {
+              NrbFlip: {
+                type: NrbFlip,
+                unique: [
+                  {
+                    name: "nrb_flip_key",
+                    fields: ["key"],
+                    scope: "kind",
+                    collation: "binary",
+                  },
+                ],
+              },
+            },
+            edges: {},
+          }),
+          port,
+          { coalesceUnchangedUpserts: false },
+        );
+
+        const nodes = await store.nodes.NrbFlip.bulkUpsertById([
+          { id: "A", props: { key: "old" } },
+          { id: "B", props: { key: "other" } },
+          { id: "A", props: { key: "flip" } },
+        ]);
+
+        expect(nodes[2]?.key).toBe(finalKey);
+        expect(flipped).toBe(flips);
+        const { claims } = await stored(root, graphId, false);
+        const keys = claims.map(
+          (claim) => (JSON.parse(claim) as { key: string }).key,
+        );
+        expect(keys.toSorted()).toEqual([finalKey, "other"].toSorted());
+      },
+    );
+
     it("saves nothing of a set that loses one of its keys to a peer", async () => {
       const root = context.getBackend();
       let racing = false;

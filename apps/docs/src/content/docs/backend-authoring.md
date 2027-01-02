@@ -777,6 +777,7 @@ contracts before upgrading.
 | `checkUniqueBatch` | Optional | Return the entries found for the listed keys. A missing key means absent. | Rows are matched by key, so order does not matter. Absent: one `checkUnique` per key. Set updates and resolved writes need it. |
 | `findUniqueHolders` | Optional | Return the entries `checkUniqueBatch` finds for the keys at each listed kind, each with the node it names, or no node where that node is gone. Read an entry and its node from one snapshot. | Order does not matter. Absent: a constraint lookup reads the entries, then their nodes. |
 | `hardDeleteUniquesByNodeIds` | Optional | Permanently remove every entry the listed nodes own. With `liveOnly`, entries already released may stay, and should stay unlocked. | No fallback. Set updates and resolved writes need it, and refuse as `insertUniqueBatch` does when it is unavailable. |
+| `hardDeleteUniquesByConstraints` | Optional | Permanently remove the live entries the listed nodes own under the listed `constraintNames`, at every axis, and leave every other entry. | Absent: one `releaseUniquesByOwner` per node. Called by batches of updates that move some claims of a node and keep the others. |
 | `hardDeleteUniquesByConcreteKind` | Optional by type | Permanently remove every entry owned by nodes of one concrete kind, at whatever axis. | One of the four members `constraintClaims` requires (next table). The store does not call it today: kind removal compiles the same statement itself. |
 
 ### Releasing claims by owner

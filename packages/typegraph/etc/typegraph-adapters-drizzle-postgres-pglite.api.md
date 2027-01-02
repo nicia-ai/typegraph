@@ -4848,6 +4848,7 @@ type GraphBackend = Readonly<{
     deleteUnique: (this: void, params: DeleteUniqueParams) => Promise<void>;
     releaseUniquesByOwner: (this: void, params: ReleaseUniquesByOwnerParams) => Promise<void>;
     hardDeleteUniquesByNodeIds?: (this: void, params: HardDeleteUniquesByNodeIdsParams) => Promise<void>;
+    hardDeleteUniquesByConstraints?: (this: void, params: HardDeleteUniquesByConstraintsParams) => Promise<void>;
     hardDeleteUniquesByConcreteKind?: (this: void, params: HardDeleteUniquesByConcreteKindParams) => Promise<void>;
     checkUnique: (this: void, params: CheckUniqueParams) => Promise<UniqueRow | undefined>;
     checkUniqueBatch?: (this: void, params: CheckUniqueBatchParams) => Promise<readonly UniqueRow[]>;
@@ -5088,6 +5089,14 @@ type HardDeleteNodesBatchResult = Readonly<{
 type HardDeleteUniquesByConcreteKindParams = Readonly<{
     graphId: string;
     concreteKind: string;
+}>;
+
+// @public
+type HardDeleteUniquesByConstraintsParams = Readonly<{
+    graphId: string;
+    concreteKind: string;
+    nodeIds: readonly string[];
+    constraintNames: readonly string[];
 }>;
 
 // @public
@@ -6060,7 +6069,7 @@ type TrustedImportSession = Readonly<{
 }>;
 
 // @public (undocumented)
-type UniqueConstraintBackend = Pick<GraphBackend, "insertUnique" | "insertUniqueBatch" | "deleteUnique" | "releaseUniquesByOwner" | "hardDeleteUniquesByNodeIds" | "hardDeleteUniquesByConcreteKind" | "checkUnique" | "checkUniqueBatch" | "findUniqueHolders">;
+type UniqueConstraintBackend = Pick<GraphBackend, "insertUnique" | "insertUniqueBatch" | "deleteUnique" | "releaseUniquesByOwner" | "hardDeleteUniquesByNodeIds" | "hardDeleteUniquesByConstraints" | "hardDeleteUniquesByConcreteKind" | "checkUnique" | "checkUniqueBatch" | "findUniqueHolders">;
 
 // @public
 type UniqueHolder = Readonly<{

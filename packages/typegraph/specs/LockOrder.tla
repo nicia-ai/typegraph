@@ -249,7 +249,10 @@ ThreeClaimCreate ==
 (* claim that sorts before one the first already holds. A batch that creates *)
 (* one node and restores another therefore takes the shared claims of both   *)
 (* before the new row and the own ones of both after it, and a set written   *)
-(* one row at a time takes all its claims before its first row.              *)
+(* one row at a time takes all its claims before its first row. What counts  *)
+(* is the writes that take a claim, not the nodes: one node written twice by *)
+(* a set takes the claims of both writes, and they are ordered like those of *)
+(* two nodes.                                                                *)
 NodeCreateAndRestore ==
   LET separately == Mutant = "restores-claim-after-creates"
   IN << SchemaShare("g1"), TableLock("nodes", RowShare),

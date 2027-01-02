@@ -167,6 +167,7 @@ import type {
   HardDeleteNodesBatchParams,
   HardDeleteNodesBatchResult,
   HardDeleteUniquesByConcreteKindParams,
+  HardDeleteUniquesByConstraintsParams,
   HardDeleteUniquesByNodeIdsParams,
   InsertEdgeParams,
   InsertNodeParams,
@@ -801,6 +802,7 @@ export type CommonOperationBackend = Pick<
   | "claimEdgeCardinalityBatch"
   | "hardDeleteUniquesByConcreteKind"
   | "hardDeleteUniquesByNodeIds"
+  | "hardDeleteUniquesByConstraints"
   | "insertEdge"
   | "commands"
   | "insertEdgeNoReturn"
@@ -927,6 +929,7 @@ type CommonOperationFamilyKeys = Readonly<{
     | "deleteUnique"
     | "releaseUniquesByOwner"
     | "hardDeleteUniquesByNodeIds"
+    | "hardDeleteUniquesByConstraints"
     | "hardDeleteUniquesByConcreteKind"
     | "claimEdgeCardinality"
     | "claimEdgeCardinalityGuarded"
@@ -5921,7 +5924,8 @@ export function createCommonOperationFamilies(
   const buildFindNodesAcrossKinds = operationStrategy.buildFindNodesAcrossKinds;
   const buildFindEdgesAcrossKinds = operationStrategy.buildFindEdgesAcrossKinds;
   const buildHardDeleteNodesBatch = operationStrategy.buildHardDeleteNodesBatch;
-  const { buildUpdateEdgePropsBatch } = operationStrategy;
+  const { buildHardDeleteUniquesByConstraints, buildUpdateEdgePropsBatch } =
+    operationStrategy;
   const buildHardDeleteEdgesByNodes =
     operationStrategy.buildHardDeleteEdgesByNodes;
   const buildFindEdgesConnectedToNodes =
@@ -7150,6 +7154,29 @@ export function createCommonOperationFamilies(
           await execution.execRun(query);
         }
       },
+
+      ...(buildHardDeleteUniquesByConstraints === undefined ?
+        {}
+      : {
+          async hardDeleteUniquesByConstraints(
+            params: HardDeleteUniquesByConstraintsParams,
+          ): Promise<void> {
+            if (params.constraintNames.length === 0) return;
+            // The constraint names take binds the node ids would otherwise have.
+            const chunkSize = Math.max(
+              1,
+              batchConfig.uniqueDeleteChunkSize - params.constraintNames.length,
+            );
+            for (const nodeIds of chunkArray(
+              [...new Set(params.nodeIds)],
+              chunkSize,
+            )) {
+              await execution.execRun(
+                buildHardDeleteUniquesByConstraints({ ...params, nodeIds }),
+              );
+            }
+          },
+        }),
 
       async hardDeleteUniquesByConcreteKind(
         params: HardDeleteUniquesByConcreteKindParams,

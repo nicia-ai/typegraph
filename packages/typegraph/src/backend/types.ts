@@ -3104,6 +3104,16 @@ export type GraphBackend = Readonly<{
     params: HardDeleteUniquesByNodeIdsParams,
   ) => Promise<void>;
   /**
+   * Permanently removes the live uniqueness entries the specified concrete
+   * nodes hold under the specified constraints, at every axis, and no others.
+   * Optional capability used by a batch whose nodes move some of their claims
+   * and keep the rest; without it each node's are released on their own.
+   */
+  hardDeleteUniquesByConstraints?: (
+    this: void,
+    params: HardDeleteUniquesByConstraintsParams,
+  ) => Promise<void>;
+  /**
    * Permanently removes every uniqueness claim owned by nodes of one concrete
    * kind, at whatever axis each claim sits on. THE definition of "the claims
    * this kind owns" — kind removal reaps through it so it can neither leak a
@@ -4431,6 +4441,7 @@ export type UniqueConstraintBackend = Pick<
   | "deleteUnique"
   | "releaseUniquesByOwner"
   | "hardDeleteUniquesByNodeIds"
+  | "hardDeleteUniquesByConstraints"
   | "hardDeleteUniquesByConcreteKind"
   | "checkUnique"
   | "checkUniqueBatch"
@@ -5115,6 +5126,14 @@ export type HardDeleteUniquesByNodeIdsParams = Readonly<{
    * with another writer of the same keys.
    */
   liveOnly?: boolean;
+}>;
+
+/** Parameters for clearing the live claims nodes hold under some constraints. */
+export type HardDeleteUniquesByConstraintsParams = Readonly<{
+  graphId: string;
+  concreteKind: string;
+  nodeIds: readonly string[];
+  constraintNames: readonly string[];
 }>;
 
 /** Parameters for permanently clearing every uniqueness claim a kind owns. */

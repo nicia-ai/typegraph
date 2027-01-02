@@ -51,6 +51,7 @@ const HISTORY_STORE_BACKEND_KEYS = [
   "deleteUnique",
   "releaseUniquesByOwner",
   "hardDeleteUniquesByNodeIds",
+  "hardDeleteUniquesByConstraints",
   "deleteVectorSlotContribution",
   "dialect",
   "dropVectorIndex",
@@ -117,6 +118,7 @@ const HISTORY_STORE_BACKEND_KEYS = [
   // entity rows are already gone, so it cannot bypass a capture flush.
   "hardDeleteUniquesByConcreteKind",
   "hardDeleteUniquesByNodeIds",
+  "hardDeleteUniquesByConstraints",
   "hybridSearch",
   "insertEdge",
   "commands",

@@ -55,6 +55,7 @@ import type {
   HardDeleteNodeParams,
   HardDeleteNodesBatchParams,
   HardDeleteUniquesByConcreteKindParams,
+  HardDeleteUniquesByConstraintsParams,
   HardDeleteUniquesByNodeIdsParams,
   HybridSearchParams,
   InsertEdgeParams,
@@ -218,6 +219,7 @@ import {
   buildCheckUniqueBatch,
   buildDeleteUnique,
   buildHardDeleteUniquesByConcreteKind,
+  buildHardDeleteUniquesByConstraints,
   buildHardDeleteUniquesByNode,
   buildHardDeleteUniquesByNodeIds,
   buildInsertUniqueBatch,
@@ -763,6 +765,10 @@ export type CommonOperationStrategy = Readonly<{
   buildHardDeleteUniquesByNodeIds: (
     params: HardDeleteUniquesByNodeIdsParams,
   ) => SQL;
+  /** Optional: a strategy without it gets no `hardDeleteUniquesByConstraints`. */
+  buildHardDeleteUniquesByConstraints?: (
+    params: HardDeleteUniquesByConstraintsParams,
+  ) => SQL;
   /**
    * Dialect-independent by construction — the fragment names only the
    * relation and two columns, so the store-side kind-removal cleanup compiles
@@ -1047,6 +1053,7 @@ const COMMON_TABLE_OPERATION_BUILDERS = {
   buildOwnerClaimKeys,
   buildHardDeleteUniquesByNode,
   buildHardDeleteUniquesByNodeIds,
+  buildHardDeleteUniquesByConstraints,
   buildCheckUnique,
   buildCheckUniqueBatch,
   buildGetSchemaVersion,

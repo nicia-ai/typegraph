@@ -79,6 +79,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason:
       "Keyed by a kind’s Zod schema: the schemas derived from it for subsets of its properties. No transaction state is cached.",
   },
+  "store/operations/node-operations.ts#nodeUpdateDecisions": {
+    keyedBy: "other",
+    reason:
+      "Keyed by the input object of one update entry, which one call builds: the props its schema gave and the claims reserved for it. It carries them from the create half of that call to the update half.",
+  },
   "store/claims/uniqueness-scope-conflict.ts#conflictsByGraph": {
     keyedBy: "other",
     reason:

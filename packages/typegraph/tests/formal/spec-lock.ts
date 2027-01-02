@@ -96,6 +96,7 @@ export const SPEC_SOURCES = {
     "src/store/erase.ts",
     "src/store/materialize-removals.ts",
     "src/store/operations/autocommit-single-statement.ts",
+    "src/store/operations/node-operations.ts",
     "src/store/recorded-capture/clock.ts",
     "src/store/recorded-capture/commit-statements.ts",
   ],

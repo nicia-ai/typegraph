@@ -184,6 +184,7 @@ const WATCHED_MEMBERS = [
   "deleteUnique",
   "releaseUniquesByOwner",
   "hardDeleteUniquesByNodeIds",
+  "hardDeleteUniquesByConstraints",
   "hardDeleteUniquesByConcreteKind",
   "claimEdgeCardinality",
   "claimEdgeCardinalityGuarded",
@@ -523,10 +524,11 @@ type SelfRecordingMethod =
   | "retireRecordedEdge";
 
 /**
- * Takes the claims of rows that other methods then write; checked by
- * `tests/backends/postgres/claim-acquisition-order.test.ts`.
+ * These take and give back the claims of rows that other methods write; checked
+ * by `tests/backends/postgres/claim-acquisition-order.test.ts` and
+ * `tests/backends/integration/node-restore-batch.ts`.
  */
-type ClaimOnlyMethod = "reserveNodeClaims";
+type ClaimOnlyMethod = "reserveNodeClaims" | "releaseReservedNodeClaims";
 
 /**
  * Exhaustive over the session by type: a method with no case here does not

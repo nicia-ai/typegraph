@@ -14,8 +14,12 @@ import {
   defineGraph,
   defineNode,
   searchable,
+  UniquenessError,
 } from "../src";
-import { deriveBackend } from "../src/backend/derive-backend";
+import {
+  deriveBackend,
+  projectBackendWithout,
+} from "../src/backend/derive-backend";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import type { GraphBackend } from "../src/backend/types";
 import { requireDefined } from "../src/utils/presence";
@@ -199,6 +203,14 @@ describe.each(Object.entries(ENGINES))(
                   params,
                 );
               },
+              hardDeleteUniquesByConstraints: (params) => {
+                calls.push(
+                  `release ${params.constraintNames.join(" ")} of ${params.nodeIds.join(" ")}`,
+                );
+                return requireDefined(target.hardDeleteUniquesByConstraints)(
+                  params,
+                );
+              },
               insertUnique: (params) => {
                 calls.push(`claim one ${params.key}`);
                 return target.insertUnique(params);
@@ -221,10 +233,52 @@ describe.each(Object.entries(ENGINES))(
           nodes((id) => (id === "n1" || id === "n2" ? `${id} moved` : id)),
         );
         expect(calls).toHaveLength(2);
-        expect(calls[0]).toBe("release n1 n2");
-        expect(calls[1]).toContain("n1 moved");
-        expect(calls[1]).toContain("n2 moved");
-        expect(calls[1]).not.toContain("n3");
+        expect(calls[0]).toBe("release account_email of n1 n2");
+        expect(calls[1]).toMatch(/^claim \S*n1 moved\S* \S*n2 moved\S*$/u);
+      } finally {
+        await root.close();
+      }
+    });
+
+    it("moves the same claims on a backend that releases them one node at a time", async () => {
+      const root = await open();
+      try {
+        const released: unknown[] = [];
+        const store = await openStore(
+          withTransactions(root, (target) =>
+            deriveBackend(
+              projectBackendWithout(target, ["hardDeleteUniquesByConstraints"]),
+              {
+                releaseUniquesByOwner: (params) => {
+                  released.push([params.nodeId, params.constraintNames]);
+                  return target.releaseUniquesByOwner(params);
+                },
+              },
+            ),
+          ),
+          false,
+        );
+        await store.nodes.Account.bulkUpsertById(
+          NODE_IDS.map((id) => ({
+            id,
+            props: {
+              email: id === "n1" || id === "n2" ? `${id} moved` : id,
+              handle: id,
+            },
+          })),
+        );
+        expect(released).toEqual([
+          ["n1", ["account_email"]],
+          ["n2", ["account_email"]],
+        ]);
+        // The keys moved off are free, and the ones kept are still held.
+        await store.nodes.Account.create({ email: "n1" });
+        await expect(
+          store.nodes.Account.create({ handle: "n1" }),
+        ).rejects.toThrow(UniquenessError);
+        await expect(
+          store.nodes.Account.create({ email: "n1 moved" }),
+        ).rejects.toThrow(UniquenessError);
       } finally {
         await root.close();
       }

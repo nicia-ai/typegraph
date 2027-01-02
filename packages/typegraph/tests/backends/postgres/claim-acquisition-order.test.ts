@@ -9,9 +9,9 @@
  * raced: another session holds one claim row, and once the write waits for that
  * row it must hold none of the claims that come after it.
  *
- * A write of several nodes takes the claims of all of them in that one order,
- * whichever node each belongs to. The cases that split `value` over two nodes
- * give the node written first the claim that comes last.
+ * A call that makes several writes takes the claims of all of them in that one
+ * order, whichever node each belongs to. The cases that split `value` over two
+ * writes, of two nodes or of one, give the first the claim that comes last.
  *
  * MUTATION CHECK: `claimsToReserve` (node-operations.ts) answering with no
  * claims makes each of those cases fail.
@@ -184,6 +184,22 @@ const WRITES: Readonly<
     run: (store, id, value) =>
       store.nodes.Asset.bulkInsert([
         { id: `${id}-new`, props: last(id, value) },
+        { id, props: leading(id, value) },
+      ]),
+  },
+  "a node restored and then updated by one batch": {
+    stored: "deleted",
+    run: (store, id, value) =>
+      store.nodes.Asset.bulkUpsertById([
+        { id, props: last(id, value) },
+        { id, props: leading(id, value) },
+      ]),
+  },
+  "a node created and then updated by one batch": {
+    stored: "none",
+    run: (store, id, value) =>
+      store.nodes.Asset.bulkUpsertById([
+        { id, props: last(id, value) },
         { id, props: leading(id, value) },
       ]),
   },

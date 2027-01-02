@@ -43,7 +43,7 @@
       "files": {
         "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
         "src/backend/drizzle/contribution-materializations.ts": "b992e6c78e1378ec46822f0f8912825dabe61c33a273210bb05e8f8d7b6769b1",
-        "src/backend/drizzle/operation-backend-core.ts": "4571d4ddc4a4ce937b2d9026e46dad7c50d172b88b94b0e36e240ee6827b4624",
+        "src/backend/drizzle/operation-backend-core.ts": "8d631f8f9ef2874c771331c0abc17046c8fe057b511385b8359ba78f052a3a43",
         "src/backend/drizzle/operations/atomic-node-claims.ts": "b2559143d0af3ef58364d341319ded1af42ceb3b5dcaa9d2d2203e7f7eadc5f9",
         "src/backend/drizzle/operations/edges.ts": "3d9c0ea319cb91c2b33b6e27042eacae71af1faa5a3ca60994f71ad7a9cddb1b",
         "src/backend/drizzle/operations/node-projections.ts": "1fa31701778e1d4bb4c24b0b41c80f00a22e33fc4f827fe732ca6fc41faac429",
@@ -56,10 +56,11 @@
         "src/graph-merge/provenance-store.ts": "25b19851a17c5613dba9cf1e333ffb08adb8b9d8eca03ca433e07af32dcd05ae",
         "src/identity/service-read.ts": "9ee630d8e193a26856f627fbb14cfc9f373ac41f75eb2329f0226728c1cfef53",
         "src/store/claims/axis.ts": "9acbb6c57aeaf71ccf5ebeee289b3c0e785228b1c47a14f666042a223523d8d7",
-        "src/store/claims/node-claims.ts": "86cfcb7eca86f0a54839d741239481c7d86ed875d17bcc0ce1e26b79adee8030",
+        "src/store/claims/node-claims.ts": "75de0c4a524b65ba9263d5fa6e94e756350b365f9f5ff4421b3d8dad4fd59606",
         "src/store/erase.ts": "264290b383446e94c8dd816b385d921e2a24ab7da85ac5249ed90eaf088dadef",
         "src/store/materialize-removals.ts": "3b4191166f86be066802a61429ba2be40116ee8f4246eab27bce68c31dd38c69",
         "src/store/operations/autocommit-single-statement.ts": "d54f688626434e843c3b17ee0462f11f7f05f05e3405255e2c552fbcb95b91af",
+        "src/store/operations/node-operations.ts": "517f9ea887fd61207216f966c16b6046ac4f8ddfb39df885aca63f23d4f51e30",
         "src/store/recorded-capture/clock.ts": "5f92e1b9e3b2f3a7404ebc293b8b2050804c93df3ecc0d249397692b05e0fca2",
         "src/store/recorded-capture/commit-statements.ts": "5d36c8069c238b6b668e07d91092e5181994b00f46a10ee9b91a0878a4bbca26"
       }

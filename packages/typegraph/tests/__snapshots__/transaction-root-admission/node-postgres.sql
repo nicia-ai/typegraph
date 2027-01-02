@@ -191,6 +191,8 @@ UPDATE "tra_uniques" SET "deleted_at" = $1 WHERE "tra_uniques"."graph_id" = $2 A
 UPDATE "tra_uniques" SET "deleted_at" = $1 WHERE "tra_uniques"."graph_id" = $2 AND "tra_uniques"."concrete_kind" = $3 AND "tra_uniques"."node_id" = $4 AND "tra_uniques"."deleted_at" IS NULL AND "tra_uniques"."constraint_name" IN ($5)
 ### hardDeleteUniquesByNodeIds: fulfilled
 DELETE FROM "tra_uniques" WHERE "tra_uniques"."graph_id" = $1 AND "tra_uniques"."concrete_kind" = $2 AND "tra_uniques"."node_id" IN ($3)
+### hardDeleteUniquesByConstraints: fulfilled
+DELETE FROM "tra_uniques" WHERE "tra_uniques"."graph_id" = $1 AND "tra_uniques"."concrete_kind" = $2 AND "tra_uniques"."node_id" IN ($3) AND "tra_uniques"."constraint_name" IN ($4) AND "tra_uniques"."deleted_at" IS NULL
 ### hardDeleteUniquesByConcreteKind: fulfilled
 DELETE FROM "tra_uniques" WHERE "graph_id" = $1 AND "concrete_kind" = $2
 ### claimEdgeCardinality: fulfilled

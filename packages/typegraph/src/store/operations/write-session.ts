@@ -97,6 +97,7 @@ import {
 import {
   alreadyAppliedRowWrite,
   checkUniquenessConstraints,
+  createUniquenessContext,
   keepsEveryNodeClaim,
   type NodeClaimItem,
   type NodeClaimMove,
@@ -105,6 +106,7 @@ import {
   type NodeCreateClaimPlan,
   planNodeCreateClaims,
   refuseNodeCreateClaimError,
+  releaseReservedNodeClaims,
   withNodeCreateClaims,
   withNodeCreateClaimsBatch,
 } from "../claims/node-claims";
@@ -489,6 +491,10 @@ export type NodeWriteSession = Readonly<{
   ) => Promise<void>;
   /** Takes the claims of a set of nodes before the first of them is written. */
   reserveNodeClaims: (
+    reserved: readonly NodeClaimReservation[],
+  ) => Promise<void>;
+  /** Gives back reserved claims that the nodes, as written, do not owe. */
+  releaseReservedNodeClaims: (
     reserved: readonly NodeClaimReservation[],
   ) => Promise<void>;
   reviseNode: (
@@ -1073,6 +1079,15 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
       [],
       this.#target,
       alreadyAppliedRowWrite,
+      reserved,
+    );
+  }
+
+  releaseReservedNodeClaims(
+    reserved: readonly NodeClaimReservation[],
+  ): Promise<void> {
+    return releaseReservedNodeClaims(
+      createUniquenessContext(this.#writeContext, this.#target),
       reserved,
     );
   }

@@ -803,6 +803,13 @@ export const CAPABILITY_BUNDLES: readonly [{
             readonly kind: "refuse";
             readonly code: "UNIQUE_REAP_BY_NODE_IDS_UNSUPPORTED";
         };
+    }, {
+        readonly id: "hardDeleteUniquesByConstraints";
+        readonly members: readonly ["hardDeleteUniquesByConstraints"];
+        readonly disposition: {
+            readonly kind: "fallback";
+            readonly fallback: "releaseUniquesByOwner per node";
+        };
     }];
     readonly operations: readonly [{
         readonly operation: "unique batch probe";
@@ -852,6 +859,17 @@ export const CAPABILITY_BUNDLES: readonly [{
         readonly sites: readonly [{
             readonly file: "store/claims/node-claims.ts";
             readonly member: "hardDeleteUniquesByNodeIds";
+        }];
+    }, {
+        readonly operation: "unique reap by constraints";
+        readonly disposition: {
+            readonly kind: "fallback";
+            readonly fallback: "releaseUniquesByOwner per node";
+        };
+        readonly requires: readonly ["hardDeleteUniquesByConstraints"];
+        readonly sites: readonly [{
+            readonly file: "store/claims/node-claims.ts";
+            readonly member: "hardDeleteUniquesByConstraints";
         }];
     }, {
         readonly operation: "set-based node update";
@@ -2836,6 +2854,7 @@ export type GraphBackend = Readonly<{
     deleteUnique: (this: void, params: DeleteUniqueParams) => Promise<void>;
     releaseUniquesByOwner: (this: void, params: ReleaseUniquesByOwnerParams) => Promise<void>;
     hardDeleteUniquesByNodeIds?: (this: void, params: HardDeleteUniquesByNodeIdsParams) => Promise<void>;
+    hardDeleteUniquesByConstraints?: (this: void, params: HardDeleteUniquesByConstraintsParams) => Promise<void>;
     hardDeleteUniquesByConcreteKind?: (this: void, params: HardDeleteUniquesByConcreteKindParams) => Promise<void>;
     checkUnique: (this: void, params: CheckUniqueParams) => Promise<UniqueRow | undefined>;
     checkUniqueBatch?: (this: void, params: CheckUniqueBatchParams) => Promise<readonly UniqueRow[]>;
@@ -3082,6 +3101,14 @@ export type HardDeleteNodesBatchResult = Readonly<{
 export type HardDeleteUniquesByConcreteKindParams = Readonly<{
     graphId: string;
     concreteKind: string;
+}>;
+
+// @public
+export type HardDeleteUniquesByConstraintsParams = Readonly<{
+    graphId: string;
+    concreteKind: string;
+    nodeIds: readonly string[];
+    constraintNames: readonly string[];
 }>;
 
 // @public
@@ -5117,6 +5144,13 @@ export const UNIQUE_SIDECAR_BATCH: {
             readonly kind: "refuse";
             readonly code: "UNIQUE_REAP_BY_NODE_IDS_UNSUPPORTED";
         };
+    }, {
+        readonly id: "hardDeleteUniquesByConstraints";
+        readonly members: readonly ["hardDeleteUniquesByConstraints"];
+        readonly disposition: {
+            readonly kind: "fallback";
+            readonly fallback: "releaseUniquesByOwner per node";
+        };
     }];
     readonly operations: readonly [{
         readonly operation: "unique batch probe";
@@ -5166,6 +5200,17 @@ export const UNIQUE_SIDECAR_BATCH: {
         readonly sites: readonly [{
             readonly file: "store/claims/node-claims.ts";
             readonly member: "hardDeleteUniquesByNodeIds";
+        }];
+    }, {
+        readonly operation: "unique reap by constraints";
+        readonly disposition: {
+            readonly kind: "fallback";
+            readonly fallback: "releaseUniquesByOwner per node";
+        };
+        readonly requires: readonly ["hardDeleteUniquesByConstraints"];
+        readonly sites: readonly [{
+            readonly file: "store/claims/node-claims.ts";
+            readonly member: "hardDeleteUniquesByConstraints";
         }];
     }, {
         readonly operation: "set-based node update";
@@ -5220,7 +5265,7 @@ export const UNIQUE_SIDECAR_BATCH: {
 };
 
 // @public (undocumented)
-export type UniqueConstraintBackend = Pick<GraphBackend, "insertUnique" | "insertUniqueBatch" | "deleteUnique" | "releaseUniquesByOwner" | "hardDeleteUniquesByNodeIds" | "hardDeleteUniquesByConcreteKind" | "checkUnique" | "checkUniqueBatch" | "findUniqueHolders">;
+export type UniqueConstraintBackend = Pick<GraphBackend, "insertUnique" | "insertUniqueBatch" | "deleteUnique" | "releaseUniquesByOwner" | "hardDeleteUniquesByNodeIds" | "hardDeleteUniquesByConstraints" | "hardDeleteUniquesByConcreteKind" | "checkUnique" | "checkUniqueBatch" | "findUniqueHolders">;
 
 // @public
 export type UniqueHolder = Readonly<{
