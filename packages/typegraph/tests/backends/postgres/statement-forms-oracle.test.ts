@@ -479,6 +479,7 @@ async function storedRows(
   graphId: string,
 ): Promise<TableRows> {
   const workloadStatements = sent;
+  sent = [];
   const tables = await snapshotGraphTables(backend, graphId);
   sent = workloadStatements;
   return Object.fromEntries(
@@ -627,6 +628,8 @@ async function compareForms(
   const expected = unfused ? withoutReleasedClaims(reference) : reference;
   const actual = unfused ? withoutReleasedClaims(observed) : observed;
   const workloadStatements = sent;
+  // Judging a refusal runs the default backend again.
+  sent = [];
   expect(
     unfused ?
       await alignRefusals(workload, expected.results, actual.results)
@@ -815,6 +818,31 @@ describe.runIf(process.env["POSTGRES_URL"])(
         }, 60_000);
       },
     );
+
+    it("keeps what it sends to judge a refusal apart from the workload's", async () => {
+      await compareForms(
+        ROW_FENCE,
+        {
+          history: false,
+          units: [
+            ...EVERY_SITE.slice(0, 1),
+            {
+              kind: "single",
+              operation: {
+                kind: "createItems",
+                inputs: [
+                  { id: "item-0", name: "gamma", label: "alpha" },
+                  { id: "item-3", name: "gamma", label: "alpha" },
+                ],
+              },
+            },
+          ],
+        },
+        true,
+      );
+      expect(sent).not.toEqual([]);
+      expect(sentMatching(ROW_LOCK)).toEqual([]);
+    }, 60_000);
 
     it("splits a batch whose values do not fit one statement", async () => {
       // Each row binds seven values, so one statement holds about 9,000.
