@@ -459,6 +459,11 @@ const DEFAULT_POSTGRES_STATEMENT_CACHE_MAX = 256;
  * shared naming, two adapters could try to register two different
  * statements under the same name on a recycled connection.
  *
+ * Names also carry a prefix random to this loaded module. Two copies of
+ * the package — or two processes — can share one pg pool; without the
+ * prefix both count from `tg_0` and pg refuses the second copy's
+ * different statement under a name the first already prepared.
+ *
  * Bounded by `cacheMax` per call (LRU eviction). The counter is
  * deliberately independent of the cache size so eviction never
  * recycles a name — a recycled name could collide with a still-cached
@@ -466,11 +471,14 @@ const DEFAULT_POSTGRES_STATEMENT_CACHE_MAX = 256;
  * already exists" error with different text).
  */
 const STATEMENT_NAME_CACHE = new Map<string, string>();
+const STATEMENT_NAME_PREFIX = globalThis.crypto
+  .randomUUID()
+  .replaceAll("-", "");
 let nextStatementId = 0;
 
 function statementNameFor(sqlText: string, cacheMax: number): string {
   return getOrCreateLru(STATEMENT_NAME_CACHE, sqlText, cacheMax, () => {
-    const name = `tg_${nextStatementId}`;
+    const name = `tg_${STATEMENT_NAME_PREFIX}_${nextStatementId}`;
     nextStatementId += 1;
     return name;
   });
@@ -494,6 +502,8 @@ function statementNameOf(
 /**
  * Test-only: reset the module-scope statement-name state. Used to
  * isolate tests that assert on counter values or eviction behavior.
+ * The module's unique name prefix is kept, so reset names stay in this
+ * copy's namespace.
  */
 export function resetStatementNameCacheForTests(): void {
   STATEMENT_NAME_CACHE.clear();

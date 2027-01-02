@@ -813,7 +813,7 @@ describe("postgres execution adapter", () => {
     expect(compiledRows[0]?.params).toEqual([42]);
     expect(query).toHaveBeenCalledWith(
       expect.objectContaining({
-        name: expect.stringMatching(/^tg_\d+$/) as unknown,
+        name: expect.stringMatching(/^tg_[0-9a-f]{32}_\d+$/) as unknown,
         text: "SELECT $1",
         values: [42],
       }),
