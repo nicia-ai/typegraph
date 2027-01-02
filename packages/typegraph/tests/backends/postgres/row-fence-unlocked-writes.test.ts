@@ -27,6 +27,7 @@ import { z } from "zod";
 
 import {
   asEdgeId,
+  asNodeId,
   createAdapterStoreWithSchema,
   createStore,
   defineEdge,
@@ -156,6 +157,55 @@ beforeEach(async () => {
 describe.runIf(process.env["POSTGRES_URL"])(
   "batch writes without row locks (PostgreSQL)",
   () => {
+    // MUTATION CHECK: drop the member check in `writeRestoringNodeUpdateSet`.
+    // The set is then judged for a batch this backend has no member for, and
+    // judged again for the row-by-row writes.
+    it("evaluates the schema of a restored node once, though no batch writes it", async () => {
+      let evaluations = 0;
+      const Stamped = defineNode("Stamped", {
+        schema: z.object({
+          stamp: z.string().transform((text) => {
+            evaluations += 1;
+            return text;
+          }),
+        }),
+      });
+      const store = createStore(
+        defineGraph({
+          id: "row-fence-restores",
+          nodes: {
+            Stamped: {
+              type: Stamped,
+              unique: [
+                {
+                  name: "stamp",
+                  fields: ["stamp"],
+                  scope: "kind",
+                  collation: "binary",
+                },
+              ],
+            },
+          },
+          edges: {},
+        }),
+        rowFencedBackend(requirePools().first),
+      );
+      const inputs = ["a", "b", "c"].map((id) => ({
+        id,
+        props: { stamp: id },
+      }));
+      await store.nodes.Stamped.bulkCreate(inputs);
+      await store.nodes.Stamped.bulkDelete(
+        inputs.map(({ id }) => asNodeId(id)),
+      );
+      evaluations = 0;
+
+      const restored = await store.nodes.Stamped.bulkUpsertById(inputs);
+
+      expect(restored.map(({ stamp }) => stamp)).toEqual(["a", "b", "c"]);
+      expect(evaluations).toBe(inputs.length);
+    });
+
     it("a claim purge keeps a claim another edge took over while it waited", async () => {
       const { first, second } = requirePools();
       const creator = openStore(first);

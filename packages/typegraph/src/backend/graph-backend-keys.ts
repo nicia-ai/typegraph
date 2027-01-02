@@ -75,6 +75,7 @@ export const GRAPH_BACKEND_PROJECTION_KEYS = [
   "deleteUnique",
   "releaseUniquesByOwner",
   "hardDeleteUniquesByNodeIds",
+  "hardDeleteUniquesByConstraints",
   "hardDeleteUniquesByConcreteKind",
   "checkUnique",
   "checkUniqueBatch",

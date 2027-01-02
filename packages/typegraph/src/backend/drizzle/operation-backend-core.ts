@@ -20,7 +20,9 @@ import type {
 } from "../../query/sql-intent";
 import { asCompiledStatementSql } from "../../query/sql-intent";
 import {
+  type ClaimAcquisition,
   type ClaimOwner,
+  compareClaimAcquisitions,
   compareClaimTargets,
   isSameClaimOwner,
 } from "../../store/claims/axis";
@@ -165,6 +167,7 @@ import type {
   HardDeleteNodesBatchParams,
   HardDeleteNodesBatchResult,
   HardDeleteUniquesByConcreteKindParams,
+  HardDeleteUniquesByConstraintsParams,
   HardDeleteUniquesByNodeIdsParams,
   InsertEdgeParams,
   InsertNodeParams,
@@ -799,6 +802,7 @@ export type CommonOperationBackend = Pick<
   | "claimEdgeCardinalityBatch"
   | "hardDeleteUniquesByConcreteKind"
   | "hardDeleteUniquesByNodeIds"
+  | "hardDeleteUniquesByConstraints"
   | "insertEdge"
   | "commands"
   | "insertEdgeNoReturn"
@@ -925,6 +929,7 @@ type CommonOperationFamilyKeys = Readonly<{
     | "deleteUnique"
     | "releaseUniquesByOwner"
     | "hardDeleteUniquesByNodeIds"
+    | "hardDeleteUniquesByConstraints"
     | "hardDeleteUniquesByConcreteKind"
     | "claimEdgeCardinality"
     | "claimEdgeCardinalityGuarded"
@@ -2697,6 +2702,28 @@ export function createCommonOperationFamilies(
           families: operationStrategy.atomicNodeProjectionFamilies,
         } satisfies AtomicNodeProjectionSupport);
 
+        function atomicNodeClaimAcquisition({
+          entry,
+          claim,
+        }: Pick<
+          AtomicNodeClaimEntry<AtomicNodePostimageEntry>,
+          "entry" | "claim"
+        >): ClaimAcquisition {
+          return {
+            // A uniqueness claim is probed at every kind its scope covers.
+            sharedAxis:
+              claim.verdict.kind === "disjointness" ||
+              claim.verdict.probeAxes.length > 1,
+            target: {
+              relation: "uniques",
+              graphId: entry.params.graphId,
+              axis: claim.axis,
+              constraintName: claim.constraintName,
+              key: claim.key,
+            },
+          };
+        }
+
         function orderedAtomicNodeClaims<
           TEntry extends AtomicNodePostimageEntry,
         >(entries: readonly TEntry[]): readonly AtomicNodeClaimEntry<TEntry>[] {
@@ -2709,24 +2736,12 @@ export function createCommonOperationFamilies(
                 claim,
               })),
             )
-            .toSorted((left, right) => {
-              return compareClaimTargets(
-                {
-                  relation: "uniques",
-                  graphId: left.entry.params.graphId,
-                  axis: left.claim.axis,
-                  constraintName: left.claim.constraintName,
-                  key: left.claim.key,
-                },
-                {
-                  relation: "uniques",
-                  graphId: right.entry.params.graphId,
-                  axis: right.claim.axis,
-                  constraintName: right.claim.constraintName,
-                  key: right.claim.key,
-                },
-              );
-            });
+            .toSorted((left, right) =>
+              compareClaimAcquisitions(
+                atomicNodeClaimAcquisition(left),
+                atomicNodeClaimAcquisition(right),
+              ),
+            );
         }
 
         function atomicNodeClaimTargetKey(
@@ -5909,7 +5924,8 @@ export function createCommonOperationFamilies(
   const buildFindNodesAcrossKinds = operationStrategy.buildFindNodesAcrossKinds;
   const buildFindEdgesAcrossKinds = operationStrategy.buildFindEdgesAcrossKinds;
   const buildHardDeleteNodesBatch = operationStrategy.buildHardDeleteNodesBatch;
-  const { buildUpdateEdgePropsBatch } = operationStrategy;
+  const { buildHardDeleteUniquesByConstraints, buildUpdateEdgePropsBatch } =
+    operationStrategy;
   const buildHardDeleteEdgesByNodes =
     operationStrategy.buildHardDeleteEdgesByNodes;
   const buildFindEdgesConnectedToNodes =
@@ -6400,6 +6416,9 @@ export function createCommonOperationFamilies(
                 !resolvedNodeUpdateBatchFitsBindBudget(
                   params.entries.length,
                   maxBindParameters,
+                  params.entries.some(
+                    (entry) => entry.restoredWindow !== undefined,
+                  ),
                 )
               ) {
                 throw new ConfigurationError(
@@ -7135,6 +7154,29 @@ export function createCommonOperationFamilies(
           await execution.execRun(query);
         }
       },
+
+      ...(buildHardDeleteUniquesByConstraints === undefined ?
+        {}
+      : {
+          async hardDeleteUniquesByConstraints(
+            params: HardDeleteUniquesByConstraintsParams,
+          ): Promise<void> {
+            if (params.constraintNames.length === 0) return;
+            // The constraint names take binds the node ids would otherwise have.
+            const chunkSize = Math.max(
+              1,
+              batchConfig.uniqueDeleteChunkSize - params.constraintNames.length,
+            );
+            for (const nodeIds of chunkArray(
+              [...new Set(params.nodeIds)],
+              chunkSize,
+            )) {
+              await execution.execRun(
+                buildHardDeleteUniquesByConstraints({ ...params, nodeIds }),
+              );
+            }
+          },
+        }),
 
       async hardDeleteUniquesByConcreteKind(
         params: HardDeleteUniquesByConcreteKindParams,

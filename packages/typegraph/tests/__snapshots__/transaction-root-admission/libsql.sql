@@ -170,6 +170,8 @@ UPDATE "tra_uniques" SET "deleted_at" = ? WHERE "tra_uniques"."graph_id" = ? AND
 UPDATE "tra_uniques" SET "deleted_at" = ? WHERE "tra_uniques"."graph_id" = ? AND "tra_uniques"."concrete_kind" = ? AND "tra_uniques"."node_id" = ? AND "tra_uniques"."deleted_at" IS NULL AND "tra_uniques"."constraint_name" IN (?)
 ### hardDeleteUniquesByNodeIds: fulfilled
 DELETE FROM "tra_uniques" WHERE "tra_uniques"."graph_id" = ? AND "tra_uniques"."concrete_kind" = ? AND "tra_uniques"."node_id" IN (?)
+### hardDeleteUniquesByConstraints: fulfilled
+DELETE FROM "tra_uniques" WHERE "tra_uniques"."graph_id" = ? AND "tra_uniques"."concrete_kind" = ? AND "tra_uniques"."node_id" IN (?) AND "tra_uniques"."constraint_name" IN (?) AND "tra_uniques"."deleted_at" IS NULL
 ### hardDeleteUniquesByConcreteKind: fulfilled
 DELETE FROM "tra_uniques" WHERE "graph_id" = ? AND "concrete_kind" = ?
 ### claimEdgeCardinality: fulfilled

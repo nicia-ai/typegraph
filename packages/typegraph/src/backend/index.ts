@@ -394,6 +394,7 @@ export type {
   HardDeleteNodesBatchParams,
   HardDeleteNodesBatchResult,
   HardDeleteUniquesByConcreteKindParams,
+  HardDeleteUniquesByConstraintsParams,
   HardDeleteUniquesByNodeIdsParams,
   HeterogeneousNodeUpsertEntry,
   HeterogeneousNodeUpsertParams,

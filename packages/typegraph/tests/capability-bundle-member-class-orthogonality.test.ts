@@ -34,9 +34,9 @@ function classFor(member: string): readonly string[] {
 }
 
 describe("pilot bundle members × GRAPH_BACKEND_MEMBER_CLASSES orthogonality", () => {
-  it("every one of the 17 pilot members appears in exactly one member class", () => {
+  it("every one of the 18 pilot members appears in exactly one member class", () => {
     const members = pilotMembers();
-    expect(members.length).toBe(17);
+    expect(members.length).toBe(18);
 
     const map: Record<string, string> = {};
     for (const member of members) {
@@ -59,6 +59,7 @@ describe("pilot bundle members × GRAPH_BACKEND_MEMBER_CLASSES orthogonality", (
       checkUniqueBatch: "read",
       findUniqueHolders: "read",
       hardDeleteUniquesByNodeIds: "sidecarWrite",
+      hardDeleteUniquesByConstraints: "sidecarWrite",
       getNodes: "read",
       getEdges: "read",
       executeStatement: "rawSql",

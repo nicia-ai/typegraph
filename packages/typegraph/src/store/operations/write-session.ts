@@ -95,13 +95,18 @@ import {
   claimEdgeCardinalityBatch,
 } from "../claims/edge-claims";
 import {
+  alreadyAppliedRowWrite,
   checkUniquenessConstraints,
+  createUniquenessContext,
   keepsEveryNodeClaim,
   type NodeClaimItem,
+  type NodeClaimMove,
+  type NodeClaimReservation,
   type NodeClaimTransition,
   type NodeCreateClaimPlan,
   planNodeCreateClaims,
   refuseNodeCreateClaimError,
+  releaseReservedNodeClaims,
   withNodeCreateClaims,
   withNodeCreateClaimsBatch,
 } from "../claims/node-claims";
@@ -415,8 +420,10 @@ type NodeResurrectWork = Readonly<{
 type ResolvedNodeUpdateBatchWork = Readonly<{
   schema: z.ZodType<Record<string, unknown>>;
   uniqueConstraints: readonly UniqueConstraint[];
-  /** The entries whose uniqueness claims move, by id: see `movedClaimOwners`. */
-  claimMovers: ReadonlySet<string>;
+  /** The claims each entry moves, by id, for those that move any. */
+  claimMoves: ReadonlyMap<string, NodeClaimMove>;
+  /** Whether the caller has already judged every claim the set takes. */
+  claimsJudged?: boolean;
   entries: readonly ResolvedNodeUpdateBatchEntry[];
 }>;
 
@@ -470,8 +477,26 @@ export type NodeWriteSession = Readonly<{
     schemaFence: SchemaWriteFenceParams,
   ) => Promise<NodeRow | undefined>;
   createNodeNoReturn: (work: NodeCreateWork) => Promise<void>;
-  createNodes: (work: readonly NodeCreateWork[]) => Promise<readonly NodeRow[]>;
-  createNodesNoReturn: (work: readonly NodeCreateWork[]) => Promise<void>;
+  /**
+   * `reserved`, here and below, are claims of other nodes this transaction
+   * writes next, taken with the creates' own in one order.
+   */
+  createNodes: (
+    work: readonly NodeCreateWork[],
+    reserved: readonly NodeClaimReservation[],
+  ) => Promise<readonly NodeRow[]>;
+  createNodesNoReturn: (
+    work: readonly NodeCreateWork[],
+    reserved: readonly NodeClaimReservation[],
+  ) => Promise<void>;
+  /** Takes the claims of a set of nodes before the first of them is written. */
+  reserveNodeClaims: (
+    reserved: readonly NodeClaimReservation[],
+  ) => Promise<void>;
+  /** Gives back reserved claims that the nodes, as written, do not owe. */
+  releaseReservedNodeClaims: (
+    reserved: readonly NodeClaimReservation[],
+  ) => Promise<void>;
   reviseNode: (
     work: NodeUpdateWork,
     fences: NodeUpdateFences,
@@ -1046,8 +1071,30 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
     await applyNodeInsertSyncFans(this.#writeContext, work.sideEffects, target);
   }
 
+  async reserveNodeClaims(
+    reserved: readonly NodeClaimReservation[],
+  ): Promise<void> {
+    await withNodeCreateClaimsBatch(
+      this.#writeContext,
+      [],
+      this.#target,
+      alreadyAppliedRowWrite,
+      reserved,
+    );
+  }
+
+  releaseReservedNodeClaims(
+    reserved: readonly NodeClaimReservation[],
+  ): Promise<void> {
+    return releaseReservedNodeClaims(
+      createUniquenessContext(this.#writeContext, this.#target),
+      reserved,
+    );
+  }
+
   async createNodes(
     work: readonly NodeCreateWork[],
+    reserved: readonly NodeClaimReservation[],
   ): Promise<readonly NodeRow[]> {
     const target = this.#target;
     this.#assertPortableCreate(work);
@@ -1060,6 +1107,7 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
           nodeInsertDispatch(target),
           work.map((item) => item.params),
         ),
+      reserved,
     );
     await applyNodeInsertSyncFansBatch(
       this.#writeContext,
@@ -1069,7 +1117,10 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
     return rows;
   }
 
-  async createNodesNoReturn(work: readonly NodeCreateWork[]): Promise<void> {
+  async createNodesNoReturn(
+    work: readonly NodeCreateWork[],
+    reserved: readonly NodeClaimReservation[],
+  ): Promise<void> {
     const target = this.#target;
     this.#assertPortableCreate(work);
     await withNodeCreateClaimsBatch(
@@ -1081,6 +1132,7 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
           nodeInsertDispatch(target),
           work.map((item) => item.params),
         ),
+      reserved,
     );
     await applyNodeInsertSyncFansBatch(
       this.#writeContext,

@@ -216,6 +216,64 @@ ClaimedNodeBatch(ids, keys) ==
        ELSE << TableLock("nodes", RowExclusive), SchemaShare("g1") >>
               \o idsToInsert \o << TableLock("node_uniques", RowExclusive) >> \o keysToClaim
 
+(* Writes that each take the same three uniqueness claims, for nodes of     *)
+(* their own. "shared" is on an axis that several kinds share, so a create  *)
+(* must take it before its node row; "own a" and "own z" are on the kind's  *)
+(* own axis, and a create takes them after that row. A restore or an update *)
+(* locks its row first and has no such constraint, but takes its claims in  *)
+(* the same order: shared ones first, then its own, each by target. The     *)
+(* batch takes them in one statement, the single write in one each.         *)
+TakeClaims(keys) == [i \in 1..Len(keys) |-> UniqueKey("node_uniques", keys[i])]
+ClaimsInOrder ==
+  IF Mutant = "claims-by-target-alone" THEN << "own a", "own z", "shared" >>
+  ELSE << "shared", "own a", "own z" >>
+NodeRestoreBatch ==
+  << SchemaShare("g1"), TableLock("nodes", RowShare),
+     RowLock("nodes", "n1", ForNoKeyUpdate), TableLock("nodes", RowExclusive),
+     TableLock("node_uniques", RowExclusive) >> \o TakeClaims(ClaimsInOrder)
+NodeRestoreSingle ==
+  << SchemaShare("g1"), TableLock("nodes", RowShare),
+     RowLock("nodes", "n2", ForNoKeyUpdate),
+     TableLock("node_uniques", RowExclusive) >>
+    \o TakeClaims(IF Mutant = "single-claims-in-declaration-order"
+                    THEN << "own z", "own a", "shared" >> ELSE ClaimsInOrder)
+    \o << TableLock("nodes", RowExclusive) >>
+ThreeClaimCreate ==
+  << SchemaShare("g1"), TableLock("node_uniques", RowExclusive) >>
+    \o TakeClaims(<< "shared" >>)
+    \o << TableLock("nodes", RowExclusive), UniqueKey("nodes", "user-5") >>
+    \o TakeClaims(<< "own a", "own z" >>)
+
+(* One transaction that writes several nodes takes the claims of all of      *)
+(* them in that one order too, not node by node: its second node may take a  *)
+(* claim that sorts before one the first already holds. A batch that creates *)
+(* one node and restores another therefore takes the shared claims of both   *)
+(* before the new row and the own ones of both after it, and a set written   *)
+(* one row at a time takes all its claims before its first row. What counts  *)
+(* is the writes that take a claim, not the nodes: one node written twice by *)
+(* a set takes the claims of both writes, and they are ordered like those of *)
+(* two nodes. It locks the rows of the whole set in id order first, also     *)
+(* when the set names an id twice and is written in the order of its input.  *)
+NodeCreateAndRestore ==
+  LET separately == Mutant = "restores-claim-after-creates"
+  IN << SchemaShare("g1"), TableLock("nodes", RowShare),
+        RowLock("nodes", "n1", ForNoKeyUpdate),
+        TableLock("node_uniques", RowExclusive) >>
+       \o (IF separately THEN << >> ELSE TakeClaims(<< "shared" >>))
+       \o << TableLock("nodes", RowExclusive), UniqueKey("nodes", "user-6") >>
+       \o TakeClaims(IF separately THEN << "own z", "shared", "own a" >>
+                       ELSE << "own a", "own z" >>)
+NodeRestoreRowByRow(input) ==
+  LET rows == IF Mutant = "set-rows-in-input-order" THEN input
+              ELSE << "n3", "n4" >> IN
+  << SchemaShare("g1"), TableLock("nodes", RowShare),
+     RowLock("nodes", rows[1], ForNoKeyUpdate),
+     RowLock("nodes", rows[2], ForNoKeyUpdate),
+     TableLock("node_uniques", RowExclusive) >>
+    \o TakeClaims(IF Mutant = "set-claims-row-by-row"
+                    THEN << "own z", "shared", "own a" >> ELSE ClaimsInOrder)
+    \o << TableLock("nodes", RowExclusive) >>
+
 (* One INSERT of the edge n2 -> n1, its endpoints locked FOR KEY SHARE OF  *)
 (* in (kind, id) order.                                                    *)
 FusedEdgeCreate ==
@@ -496,6 +554,8 @@ FamilyNames ==
     "IdentityEnablement", "ProvenanceClaim",
     "ProvenanceClaimOther", "Clear", "ClaimedNodeBatch", "ClaimedNodeBatchContender",
     "ClaimedNodeSingleton", "ClaimedNodeCallback", "ClaimedNodeDisjoint",
+    "NodeRestoreBatch", "NodeRestoreSingle", "ThreeClaimCreate",
+    "NodeCreateAndRestore", "NodeRestoreRowByRow", "NodeRestoreRowByRowReversed",
     "SearchNodeCreate", "SearchNodeCreateOther", "SearchThenWrite",
     "UnmanagedVectorFirst", "UnmanagedVectorLast",
     "FulltextRebuildRecreate", "FulltextRebuildRecreateOther", "FulltextRebuildKeep",
@@ -541,6 +601,12 @@ Program(family) ==
     [] family = "ClaimedNodeSingleton" -> ClaimedNodeSingleton("user-2", "beta")
     [] family = "ClaimedNodeCallback" -> ClaimedNodeCallback
     [] family = "ClaimedNodeDisjoint" -> ClaimedNodeSingleton("user-4", "delta")
+    [] family = "NodeRestoreBatch" -> NodeRestoreBatch
+    [] family = "NodeRestoreSingle" -> NodeRestoreSingle
+    [] family = "ThreeClaimCreate" -> ThreeClaimCreate
+    [] family = "NodeCreateAndRestore" -> NodeCreateAndRestore
+    [] family = "NodeRestoreRowByRow" -> NodeRestoreRowByRow(<< "n3", "n4" >>)
+    [] family = "NodeRestoreRowByRowReversed" -> NodeRestoreRowByRow(<< "n4", "n3" >>)
     [] family = "SearchNodeCreate" -> SearchNodeCreate("g1")
     [] family = "SearchNodeCreateOther" -> SearchNodeCreate("g2")
     [] family = "SearchThenWrite" -> SearchThenWrite

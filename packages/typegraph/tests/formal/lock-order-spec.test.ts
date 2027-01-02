@@ -11,7 +11,10 @@
  *
  * The model is bound to the code by reading, not by a recorded trace: a wait
  * cycle needs two live PostgreSQL sessions, and the spec's ASSUMPTIONS name
- * what it takes from PostgreSQL without a documented guarantee.
+ * what it takes from PostgreSQL without a documented guarantee. Two parts of
+ * the order are observed on a live server instead: the edge rows
+ * (`tests/backends/postgres/edge-write-lock-order.test.ts`) and the uniqueness
+ * claims (`tests/backends/postgres/claim-acquisition-order.test.ts`).
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -48,6 +51,8 @@ const SAFE_CONFIGS = [
   "LockOrderBatchEndpointsFirst.cfg",
   "LockOrderFulltextRebuild.cfg",
   "LockOrderVectorDrop.cfg",
+  "LockOrderNodeRestores.cfg",
+  "LockOrderNodeSets.cfg",
   "LockOrderProposed.cfg",
 ] as const;
 const NODE_CLAIM_CONFIG = "LockOrderClaimedNodeCreates.cfg";
@@ -172,6 +177,31 @@ type MutantExpectation = Readonly<{
 }>;
 
 const MUTANTS: readonly MutantExpectation[] = [
+  {
+    mutant: "single-claims-in-declaration-order",
+    rule: "a write of one node takes its uniqueness claims in the order a batch does",
+    config: "LockOrderNodeRestores.cfg",
+  },
+  {
+    mutant: "claims-by-target-alone",
+    rule: "a restore takes claims on a shared axis first, as a create must",
+    config: "LockOrderNodeRestores.cfg",
+  },
+  {
+    mutant: "restores-claim-after-creates",
+    rule: "a batch takes the claims of the nodes it restores with those of the nodes it creates",
+    config: "LockOrderNodeSets.cfg",
+  },
+  {
+    mutant: "set-rows-in-input-order",
+    rule: "a set written one row at a time locks its rows in id order, whatever order it names them in",
+    config: "LockOrderNodeSets.cfg",
+  },
+  {
+    mutant: "set-claims-row-by-row",
+    rule: "a set written one row at a time takes every claim before its first row",
+    config: "LockOrderNodeSets.cfg",
+  },
   {
     mutant: "node-batch-claims-before-ids",
     rule: "the proposed root node batch reserves absent IDs before taking post-insert uniqueness claims",

@@ -191,19 +191,24 @@ import {
   createUniquenessContext,
   groupNodeUniquenessProbes,
   isUniquenessClaimEntry,
+  keepsEveryNodeClaim,
   nodeClaimEntries,
   type NodeClaimItem,
   nodeClaimKeySchema,
+  nodeClaimMove,
+  type NodeClaimReservation,
   type NodeClaimTransition,
   nodeClaimTransition,
   type NodeCreateClaimPlan,
+  nodeCreateClaimReservations,
   planNodeCreateClaims,
   probeUniqueKey,
   refuseNodeCreateClaimError,
+  reservationsNotOwed,
 } from "../claims/node-claims";
 import {
-  movedClaimOwners,
-  resolvedNodeUniqueSidecarBatchIsReachable,
+  liveNodeClaimMoves,
+  resolvedNodeBatchCanMoveClaims,
 } from "../claims/resolved-node-claims";
 import { type UpsertDirtyCheck } from "../collections/coalesce";
 import {
@@ -354,6 +359,7 @@ import {
   lockNodeRow,
   lockNodeRows,
   lockNodeRowsById,
+  writersWaitForEachOther,
 } from "./node-row-locks";
 import {
   assertNodeUpdatePreconditionSupported,
@@ -2093,6 +2099,122 @@ export function nodeUpsertDirtyCheck<G extends GraphDef>(
   };
 }
 
+/** The props one node update stores, with what they were decided from. */
+type NodeUpdateImage = ReturnType<typeof resolveNodeUpdateProps>;
+
+/** An image, or what its schema threw, held until its entry is judged. */
+type SettledNodeUpdateImage =
+  | Readonly<{ success: true; data: NodeUpdateImage }>
+  | Readonly<{ success: false; error: unknown }>;
+
+/** What an update set has decided for one of its entries. */
+type NodeUpdateDecision = Readonly<{
+  /** The row the image was resolved against. */
+  stored: BackendNodeRow;
+  image: SettledNodeUpdateImage;
+  /**
+   * Claims taken ahead of the write, each time the entry was planned with the
+   * image that plan was made from: an entry may be planned again, and take
+   * claims again, before it is written.
+   */
+  reserved?: readonly Readonly<{
+    image: SettledNodeUpdateImage;
+    claims: readonly NodeClaimReservation[];
+  }>[];
+}>;
+
+/**
+ * The decision for each entry, keyed by its input, which one call builds and no
+ * later call shares. A create batch decides for the updates its caller writes
+ * in a frame of their own, which finds the decisions here.
+ */
+const nodeUpdateDecisions = new WeakMap<
+  UpsertUpdateNodeInput,
+  NodeUpdateDecision
+>();
+
+/**
+ * THE image of one entry of an update set against a row as read. A schema may
+ * transform or default a value differently each time, so an entry has one image
+ * for as long as its row stands: a frame that reads the row again, after a
+ * batch that wrote nothing or in the update half of a create batch, gets the
+ * image that was judged. A row that moved is resolved afresh.
+ */
+function settleNodeUpdateImage<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  entry: NodeUpsertUpdateBatchEntry,
+  stored: BackendNodeRow,
+): SettledNodeUpdateImage {
+  const settled = nodeUpdateDecisions.get(entry.input);
+  if (settled !== undefined && holdsSamePreimage(settled.stored, stored)) {
+    return settled.image;
+  }
+  const image = resolveSettledNodeUpdateImage(ctx, entry, stored);
+  nodeUpdateDecisions.set(entry.input, { ...settled, stored, image });
+  return image;
+}
+
+/** Whether two reads of one row found the props an image is resolved from. */
+function holdsSamePreimage(
+  left: BackendNodeRow,
+  right: BackendNodeRow,
+): boolean {
+  return (
+    left === right ||
+    (left.version === right.version &&
+      canonicalEqual(
+        rowPropsToObject(left.props),
+        rowPropsToObject(right.props),
+      ))
+  );
+}
+
+/** The props an entry of an update set stores, or what its schema threw. */
+function settledNodeUpdateProps<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  entry: NodeUpsertUpdateBatchEntry,
+  stored: BackendNodeRow,
+): Record<string, unknown> {
+  const image = settleNodeUpdateImage(ctx, entry, stored);
+  if (!image.success) throw image.error;
+  return image.data.validatedProps;
+}
+
+function resolveSettledNodeUpdateImage<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  entry: NodeUpsertUpdateBatchEntry,
+  stored: BackendNodeRow,
+): SettledNodeUpdateImage {
+  try {
+    return {
+      success: true,
+      data: resolveNodeUpdateImage(
+        ctx,
+        stored,
+        entry.input,
+        entry.replacementProps,
+      ),
+    };
+  } catch (error) {
+    return { success: false, error };
+  }
+}
+
+function resolveNodeUpdateImage<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  existing: BackendNodeRow,
+  input: UpsertUpdateNodeInput,
+  replacementProps: Record<string, unknown> | undefined,
+): NodeUpdateImage {
+  return replacementProps === undefined ?
+      resolveNodeUpdateProps(ctx, existing, input.props)
+    : {
+        registration: getNodeRegistration(ctx.graph, input.kind),
+        existingProps: rowPropsToObject(existing.props),
+        validatedProps: replacementProps,
+      };
+}
+
 type NodeUpdateExecutionOptions = Readonly<{
   clearDeleted?: boolean;
   replacementProps?: Record<string, unknown>;
@@ -2140,13 +2262,17 @@ async function writePreparedNodeUpdate(
   return rowToNode(await session.reviseNode(work, fences));
 }
 
-/** The READ half of {@link performNodeUpdate}; see {@link NodeUpdatePrepared}. */
+/**
+ * The READ half of {@link performNodeUpdate}; see {@link NodeUpdatePrepared}.
+ * `settledImage` is the image already resolved against `resolvedExisting`.
+ */
 async function prepareNodeUpdate<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   input: UpsertUpdateNodeInput,
   target: WriteTarget,
   options?: NodeUpdateExecutionOptions,
   resolvedExisting?: BackendNodeRow,
+  settledImage?: SettledNodeUpdateImage,
 ): Promise<NodeUpdatePrepared> {
   const { kind, id } = input;
 
@@ -2160,14 +2286,10 @@ async function prepareNodeUpdate<G extends GraphDef>(
     (await lockNodeRow(target, ctx.graphId, kind, id, "update"));
   if (!existing) throw new NodeNotFoundError(kind, id);
 
+  if (settledImage?.success === false) throw settledImage.error;
   const { registration, existingProps, validatedProps } =
-    options?.replacementProps === undefined ?
-      resolveNodeUpdateProps(ctx, existing, input.props)
-    : {
-        registration: getNodeRegistration(ctx.graph, kind),
-        existingProps: rowPropsToObject(existing.props),
-        validatedProps: options.replacementProps,
-      };
+    settledImage?.data ??
+    resolveNodeUpdateImage(ctx, existing, input, options?.replacementProps);
   const nodeKind = registration.type;
 
   const validTo = validateOptionalCanonicalIsoDate(input.validTo, "validTo");
@@ -2272,6 +2394,7 @@ async function prepareNodeUpdate<G extends GraphDef>(
   const rowAfter: BackendNodeRow = {
     ...existing,
     props: validatedProps,
+    version: existing.version + 1,
     valid_from:
       resurrectionInstant === undefined ?
         existing.valid_from
@@ -2507,7 +2630,21 @@ function nodeUpdateBatchEntryOptions(
 type NodeUpdateSetEntry = Readonly<{
   prepared: NodeUpdatePrepared;
   preparedAgainstStoredRow: boolean;
+  /** The claims the entry can take before the first of the set is written. */
+  reservations: readonly NodeClaimReservation[];
 }>;
+
+/**
+ * A row an earlier write of the set leaves, in the form a read of it returns:
+ * props as stored, so that an entry judged against it is judged as it will be
+ * against the row itself, and keeps the image it was judged by.
+ */
+function projectedRowAsRead(row: BackendNodeRow): BackendNodeRow {
+  return {
+    ...row,
+    props: rowPropsToObject(JSON.stringify(rowPropsToObject(row.props))),
+  };
+}
 
 /**
  * The row a create this frame is about to issue will leave, as the update
@@ -2523,7 +2660,7 @@ function nodeRowOfPendingCreate(prepared: NodeCreatePrepared): BackendNodeRow {
     kind: params.kind,
     id: params.id,
     props: params.props,
-    version: 1,
+    version: (prepared.tombstone?.version ?? 0) + 1,
     valid_from: resolveStampedValidityLowerBound(
       params.validFrom,
       params.validTo,
@@ -2534,6 +2671,101 @@ function nodeRowOfPendingCreate(prepared: NodeCreatePrepared): BackendNodeRow {
     updated_at: instant,
     deleted_at: undefined,
   };
+}
+
+/** A set of node updates every one of which may be written. */
+type PreparedNodeUpdateSet = Readonly<{
+  entries: readonly NodeUpdateSetEntry[];
+  /** Whether a restored row has same-id peers, which identity folds it with. */
+  foldsRestoredRows: boolean;
+}>;
+
+/**
+ * What {@link prepareNodeUpdateSet} reads the verdicts of its set through: the
+ * live holders of disjoint kinds and the unique claims, read for the whole set
+ * at once and answered from memory. It changes which statements read them, never
+ * what is judged or in which order.
+ *
+ * The claims to read follow from the props each entry will store, so those are
+ * settled here ({@link settleNodeUpdateImage}). An entry whose props do not
+ * validate is refused when its turn comes. A schema may count its runs, so they
+ * are settled in the order of the set, and only up to the first entry for a node
+ * written earlier in it: that one's props follow from the earlier write. The
+ * claims of the entries from there on are read one at a time.
+ *
+ * The reader is `target` itself when an entry's row was not read beforehand: its
+ * claims are then judged from reads that follow the held read of that row.
+ */
+async function prefetchNodeUpdateSet<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  entries: readonly NodeUpsertUpdateBatchEntry[],
+  target: WriteTarget,
+  sources: Readonly<{
+    storedRows?: ReadonlyMap<string, BackendNodeRow>;
+    pendingCreates?: readonly NodeCreatePrepared[];
+  }>,
+): Promise<WriteTarget> {
+  const pendingCreates = sources.pendingCreates ?? [];
+  if (entries.length + pendingCreates.length < 2) return target;
+  const writtenEarlier = new Set(
+    pendingCreates.map((created) => nodeRefKey(created)),
+  );
+  const disjointIds = new Map<string, Set<string>>();
+  const claimants: UniqueClaimant[] = pendingCreates.map((created) => ({
+    ...created,
+    props: created.validatedProps,
+  }));
+  // `let` earns its place: one pass, in the order the schemas must run in.
+  let settlesImages = true;
+  for (const entry of entries) {
+    const { kind, id } = entry.input;
+    const ref = nodeRefKey({ kind, id });
+    if (writtenEarlier.has(ref)) {
+      settlesImages = false;
+      continue;
+    }
+    writtenEarlier.add(ref);
+    const stored = sources.storedRows?.get(id);
+    if (stored === undefined) return target;
+    if (stored.deleted_at !== undefined) {
+      for (const disjointKind of ctx.registry.getDisjointKinds(kind)) {
+        const ids = disjointIds.get(disjointKind) ?? new Set<string>();
+        ids.add(id);
+        disjointIds.set(disjointKind, ids);
+      }
+    }
+    const uniqueConstraints = getNodeRegistration(ctx.graph, kind).unique ?? [];
+    if (!settlesImages || uniqueConstraints.length === 0) continue;
+    const image = settleNodeUpdateImage(ctx, entry, stored);
+    if (!image.success) continue;
+    const { existingProps, validatedProps: props } = image.data;
+    const transition = nodeClaimTransition(
+      stored,
+      existingProps,
+      props,
+      uniqueConstraints,
+    );
+    if (!keepsEveryNodeClaim(ctx.registry, transition))
+      claimants.push({ kind, id, props, uniqueConstraints });
+  }
+
+  const seams = createNodeBatchValidationSeams(
+    ctx.graphId,
+    ctx.registry,
+    target,
+  );
+  for (const [kind, ids] of disjointIds) {
+    const rows = await getNodeRowsByIds(
+      target,
+      ctx.batchPointRead,
+      ctx.graphId,
+      kind,
+      [...ids],
+    );
+    for (const id of ids) seams.seedNodeRow(kind, id, rows.get(id));
+  }
+  await primeUniqueClaims(ctx, claimants, target, seams.seedUniqueRow);
+  return seams.reader;
 }
 
 /**
@@ -2561,7 +2793,9 @@ function nodeRowOfPendingCreate(prepared: NodeCreatePrepared): BackendNodeRow {
  *   notes it again when it lands.
  *
  * `storedRows` are rows read inside this frame's transaction; an entry whose
- * node has none is read from `target`.
+ * node has none is read from `target`. When every entry has one, the rows and
+ * claims the verdicts read are read for the whole set first
+ * ({@link prefetchNodeUpdateSet}).
  */
 async function prepareNodeUpdateSet<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
@@ -2573,7 +2807,8 @@ async function prepareNodeUpdateSet<G extends GraphDef>(
     storedRows?: ReadonlyMap<string, BackendNodeRow>;
     pendingCreates?: readonly NodeCreatePrepared[];
   }> = {},
-): Promise<readonly NodeUpdateSetEntry[]> {
+): Promise<PreparedNodeUpdateSet> {
+  const reader = await prefetchNodeUpdateSet(ctx, entries, target, sources);
   const projected = new Map<string, BackendNodeRow>();
   const transitions: NodeClaimTransition[] = [];
   for (const created of sources.pendingCreates ?? []) {
@@ -2588,27 +2823,28 @@ async function prepareNodeUpdateSet<G extends GraphDef>(
   }
 
   const restored: CompositionNodeRef[] = [];
-  const prepared: NodeUpdateSetEntry[] = [];
+  const prepared: Omit<NodeUpdateSetEntry, "reservations">[] = [];
   for (const entry of entries) {
     const ref = { kind: entry.input.kind, id: entry.input.id };
     const projection = projected.get(nodeRefKey(ref));
-    const stored =
+    const row =
       projection === undefined ?
         (sources.storedRows?.get(ref.id) ??
         (await lockNodeRow(target, ctx.graphId, ref.kind, ref.id, "update")))
-      : undefined;
+      : projectedRowAsRead(projection);
     const update = await prepareNodeUpdate(
       ctx,
       entry.input,
-      target,
+      reader,
       nodeUpdateBatchEntryOptions(entry),
-      projection ?? stored,
+      row,
+      row === undefined ? undefined : settleNodeUpdateImage(ctx, entry, row),
     );
     if (entry.clearDeleted) {
       restored.push(ref);
-      if ((projection ?? stored)?.deleted_at !== undefined) {
+      if (row?.deleted_at !== undefined) {
         await checkDisjointnessConstraint(
-          { graphId: ctx.graphId, registry: ctx.registry, backend: target },
+          { graphId: ctx.graphId, registry: ctx.registry, backend: reader },
           ref.kind,
           ref.id,
         );
@@ -2634,12 +2870,24 @@ async function prepareNodeUpdateSet<G extends GraphDef>(
     target,
     restored,
   );
-  await ctx.identity?.assertFoldable(frame, target, restored);
-  await assertNodeClaimTransitionsAvailable(
-    createUniquenessContext(ctx, target),
+  const restoredFold = await ctx.identity?.assertFoldable(
+    frame,
+    target,
+    restored,
+  );
+  const reservations = await assertNodeClaimTransitionsAvailable(
+    createUniquenessContext(ctx, reader),
     transitions,
   );
-  return prepared;
+  // The pending creates, judged first, take their own claims.
+  const pendingCreateCount = sources.pendingCreates?.length ?? 0;
+  return {
+    entries: prepared.map((entry, index) => ({
+      ...entry,
+      reservations: requireDefined(reservations[pendingCreateCount + index]),
+    })),
+    foldsRestoredRows: (restoredFold?.closureReferences.length ?? 0) > 0,
+  };
 }
 
 /** Writes one entry of a node update set, restoring its fold when it resurrects. */
@@ -2665,19 +2913,125 @@ async function writeNodeUpdateSetEntry<G extends GraphDef>(
     frame,
     target,
     entry.input,
-    () =>
-      preparedAgainstStoredRow ?
-        writePreparedNodeUpdate(session, update)
-      : performNodeUpdate(
-          ctx,
-          entry.input,
-          session,
-          target,
-          nodeUpdateBatchEntryOptions(entry),
-        ),
+    async () => {
+      if (preparedAgainstStoredRow)
+        return writePreparedNodeUpdate(session, update);
+      const { kind, id } = entry.input;
+      const row = await lockNodeRow(target, ctx.graphId, kind, id, "update");
+      if (row === undefined) throw new NodeNotFoundError(kind, id);
+      const planned = await prepareNodeUpdate(
+        ctx,
+        entry.input,
+        target,
+        nodeUpdateBatchEntryOptions(entry),
+        row,
+        settleNodeUpdateImage(ctx, entry, row),
+      );
+      return writePreparedNodeUpdate(session, planned);
+    },
   );
   await foldRestored?.("restore");
   return node;
+}
+
+/**
+ * The claims of a frame's remaining writes that it has to take ahead of them:
+ * all of `writes`, which holds each write's own, when other writers can wait
+ * for the frame and more than one write takes any, `createCount` inserts
+ * included. One write takes its claims in order already; two do not, whether
+ * or not they write the same node.
+ */
+function claimsToReserve(
+  target: WriteTarget,
+  createCount: number,
+  writes: readonly (readonly NodeClaimReservation[])[],
+): readonly NodeClaimReservation[] {
+  const claiming = writes.filter((claims) => claims.length > 0);
+  if (claiming.length === 0 || createCount + claiming.length < 2) return [];
+  return writersWaitForEachOther(target) ? claiming.flat() : [];
+}
+
+/** {@link claimsToReserve} for a set's updates, noted for each entry. */
+function updateClaimsToReserve(
+  target: WriteTarget,
+  entries: readonly NodeUpsertUpdateBatchEntry[],
+  prepared: PreparedNodeUpdateSet,
+  others?: Readonly<{
+    createCount: number;
+    writes: readonly (readonly NodeClaimReservation[])[];
+  }>,
+): readonly NodeClaimReservation[] {
+  const planned = prepared.entries.map(({ reservations }) => reservations);
+  const reserved = claimsToReserve(target, others?.createCount ?? 0, [
+    ...(others?.writes ?? []),
+    ...planned,
+  ]);
+  if (reserved.length === 0) return reserved;
+  for (const [index, { input }] of entries.entries()) {
+    const claims = requireDefined(planned[index]);
+    if (claims.length === 0) continue;
+    const decision = requireDefined(nodeUpdateDecisions.get(input));
+    nodeUpdateDecisions.set(input, {
+      ...decision,
+      reserved: [
+        ...(decision.reserved ?? []),
+        { image: decision.image, claims },
+      ],
+    });
+  }
+  return reserved;
+}
+
+/**
+ * Gives back what was reserved for entries that were then planned afresh,
+ * because the row they were written over was not the one they were judged
+ * against: a claim that the writes, as they were made, leave the node without.
+ * An entry written by the image it was judged by leaves nothing to give back.
+ */
+async function releaseReplannedClaims<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  session: NodeWriteSession,
+  entries: readonly NodeUpsertUpdateBatchEntry[],
+): Promise<void> {
+  const decisions = entries.flatMap(({ input }) => {
+    const decision = nodeUpdateDecisions.get(input);
+    return decision === undefined ? [] : [decision];
+  });
+  const replanned = decisions.flatMap(({ image, reserved = [] }) =>
+    reserved.flatMap((plan) => (plan.image === image ? [] : plan.claims)),
+  );
+  if (replanned.length === 0) return;
+  // Each image is the one its entry was written by, over the row it names.
+  const written = decisions.flatMap(({ stored, image }) =>
+    image.success ?
+      [
+        nodeClaimTransition(
+          stored,
+          image.data.existingProps,
+          image.data.validatedProps,
+          getNodeRegistration(ctx.graph, stored.kind).unique ?? [],
+        ),
+      ]
+    : [],
+  );
+  await session.releaseReservedNodeClaims(
+    reservationsNotOwed(ctx.registry, written, replanned),
+  );
+}
+
+/** The claims each of a create batch's resurrections takes, after its inserts. */
+function resurrectionClaims<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  resurrections: readonly NodeCreatePrepared[],
+): readonly (readonly NodeClaimReservation[])[] {
+  return resurrections.map((prepared) =>
+    nodeCreateClaimReservations(ctx, {
+      kind: prepared.kind,
+      id: prepared.id,
+      props: prepared.validatedProps,
+      constraints: prepared.uniqueConstraints,
+    }),
+  );
 }
 
 /**
@@ -2689,6 +3043,11 @@ async function writeNodeUpdateSetEntry<G extends GraphDef>(
  * write — against the rows actually there, the moved entry as an ordinary
  * update when its row is live, or as a resurrection again when it was one and
  * its row is still deleted, and the set carries on from it. Each entry gets the one retry the single-row path gives it.
+ *
+ * The claims of several nodes are taken together before the first row, in the
+ * order every write takes them ({@link claimsToReserve}); each row's own write
+ * then finds them held. A set that fails after that commits nothing: a failed
+ * row write ends the transaction.
  */
 async function writeNodeUpdateSet<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
@@ -2698,6 +3057,7 @@ async function writeNodeUpdateSet<G extends GraphDef>(
   target: WriteTarget,
   lock: GraphWriteLock,
   storedRows: ReadonlyMap<string, BackendNodeRow> | undefined,
+  preparedSet?: PreparedNodeUpdateSet,
 ): Promise<readonly Node[]> {
   const nodes: Node[] = [];
   const protectUntrustedAttempt =
@@ -2710,6 +3070,7 @@ async function writeNodeUpdateSet<G extends GraphDef>(
   // `let` earns its place: once a row moved, the rows read before the first
   // write no longer describe the entries still to be written.
   let rows = storedRows;
+  let current = preparedSet;
   while (nodes.length < entries.length) {
     const written = nodes.length;
     const remaining = entries.slice(written).map((entry, offset) =>
@@ -2720,19 +3081,17 @@ async function writeNodeUpdateSet<G extends GraphDef>(
         }
       : entry,
     );
-    const prepared = await prepareNodeUpdateSet(
-      ctx,
-      remaining,
-      frame,
-      target,
-      lock,
-      {
+    const prepared =
+      current ??
+      (await prepareNodeUpdateSet(ctx, remaining, frame, target, lock, {
         ...(rows === undefined ? {} : { storedRows: rows }),
-      },
-    );
+      }));
+    current = undefined;
+    const reserved = updateClaimsToReserve(target, remaining, prepared);
+    if (reserved.length > 0) await session.reserveNodeClaims(reserved);
     try {
       for (const [offset, entry] of remaining.entries()) {
-        const preparedEntry = requireDefined(prepared[offset]);
+        const preparedEntry = requireDefined(prepared.entries[offset]);
         const restoresFold = requireDefined(
           entries[written + offset],
         ).clearDeleted;
@@ -2775,17 +3134,14 @@ async function writeNodeUpdateSet<G extends GraphDef>(
       const moved = requireDefined(entries[movedIndex]).input;
       if (retriedEntries.has(movedIndex))
         throw nodeUpdateRaceError(moved, error);
-      const current = await target.getNode(ctx.graphId, moved.kind, moved.id);
+      const row = await target.getNode(ctx.graphId, moved.kind, moved.id);
       const resurrects = requireDefined(entries[movedIndex]).clearDeleted;
-      if (
-        current === undefined ||
-        (current.deleted_at !== undefined && !resurrects)
-      ) {
+      if (row === undefined || (row.deleted_at !== undefined && !resurrects)) {
         throw new NodeNotFoundError(moved.kind, moved.id);
       }
       retriedEntries.set(
         movedIndex,
-        resurrects && current.deleted_at !== undefined,
+        resurrects && row.deleted_at !== undefined,
       );
       rows = undefined;
     }
@@ -2916,42 +3272,73 @@ export async function primeBatchValidationCaches(
     }
   }
 
+  await primeUniqueClaims(
+    ctx,
+    drafts.map((draft) => ({ ...draft, props: draft.validatedProps })),
+    backend,
+    seams.seedUniqueRow,
+  );
+}
+
+/** A node about to hold `props`, whose unique keys are to be probed. */
+type UniqueClaimant = Readonly<{
+  kind: string;
+  id: string;
+  props: Record<string, unknown>;
+  uniqueConstraints: readonly UniqueConstraint[];
+}>;
+
+/** The uniqueness half of {@link primeBatchValidationCaches}. */
+async function primeUniqueClaims(
+  ctx: Readonly<{
+    graphId: string;
+    registry: KindRegistry;
+    uniqueSidecarBatch: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>;
+  }>,
+  claimants: readonly UniqueClaimant[],
+  backend: WriteTarget,
+  seedUniqueRow: (
+    kind: string,
+    constraintName: string,
+    key: string,
+    row: CachedUniqueRow,
+  ) => void,
+): Promise<void> {
   const boundCheckUniqueBatch = bindExtraIfReachable(
     backend,
     ctx.uniqueSidecarBatch.extras.checkUniqueBatch,
     UNIQUE_SIDECAR_BATCH.id,
   );
-  if (boundCheckUniqueBatch !== undefined) {
-    const groups = groupNodeUniquenessProbes(
-      ctx.registry,
-      drafts.map((draft) => ({
-        kind: draft.kind,
-        entries: nodeClaimEntries(
-          ctx.registry,
-          draft.kind,
-          draft.id,
-          draft.validatedProps,
-          draft.uniqueConstraints,
-          "create",
-        ),
-      })),
-    );
-    for (const group of groups) {
-      const rows = await boundCheckUniqueBatch.checkUniqueBatch({
-        graphId: ctx.graphId,
-        nodeKind: group.nodeKind,
-        constraintName: group.constraintName,
-        keys: group.keys,
-      });
-      const rowsByKey = new Map(rows.map((row) => [row.key, row]));
-      for (const key of group.keys) {
-        seams.seedUniqueRow(
-          group.nodeKind,
-          group.constraintName,
-          key,
-          rowsByKey.get(key),
-        );
-      }
+  if (boundCheckUniqueBatch === undefined) return;
+  const groups = groupNodeUniquenessProbes(
+    ctx.registry,
+    claimants.map(({ kind, id, props, uniqueConstraints }) => ({
+      kind,
+      entries: nodeClaimEntries(
+        ctx.registry,
+        kind,
+        id,
+        props,
+        uniqueConstraints,
+        "create",
+      ),
+    })),
+  );
+  for (const group of groups) {
+    const rows = await boundCheckUniqueBatch.checkUniqueBatch({
+      graphId: ctx.graphId,
+      nodeKind: group.nodeKind,
+      constraintName: group.constraintName,
+      keys: group.keys,
+    });
+    const rowsByKey = new Map(rows.map((row) => [row.key, row]));
+    for (const key of group.keys) {
+      seedUniqueRow(
+        group.nodeKind,
+        group.constraintName,
+        key,
+        rowsByKey.get(key),
+      );
     }
   }
 }
@@ -6866,6 +7253,11 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
       await withAlreadyExistsTranslation("node", () =>
         session.createNodesNoReturn(
           partition.inserts.map((prepared) => nodeCreateWork(prepared)),
+          claimsToReserve(
+            target,
+            partition.inserts.length,
+            resurrectionClaims(ctx, partition.resurrections),
+          ),
         ),
       );
       for (const prepared of partition.resurrections) {
@@ -7046,8 +7438,17 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
         pairedUpdates,
         options?.pairedUpdatesHeld === true,
       );
+      const creates = {
+        createCount: partition.inserts.length,
+        writes: resurrectionClaims(ctx, partition.resurrections),
+      };
+      let reserved = claimsToReserve(
+        target,
+        creates.createCount,
+        creates.writes,
+      );
       if (held.pairedUpdates.length > 0) {
-        await prepareNodeUpdateSet(
+        const paired = await prepareNodeUpdateSet(
           ctx,
           held.pairedUpdates,
           frame,
@@ -7063,6 +7464,12 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
             ),
             pendingCreates: preparedCreates,
           },
+        );
+        reserved = updateClaimsToReserve(
+          target,
+          held.pairedUpdates,
+          paired,
+          creates,
         );
       }
 
@@ -7081,6 +7488,7 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
       const inserted = await withAlreadyExistsTranslation("node", () =>
         session.createNodes(
           partition.inserts.map((prepared) => nodeCreateWork(prepared)),
+          reserved,
         ),
       );
       const resurrected: BackendNodeRow[] = [];
@@ -8091,9 +8499,7 @@ export async function executeNodeResolvedMutationSet<G extends GraphDef>(
   }
   const resolvedUpdates = updates.map((entry) => {
     const existing = requireDefined(entry.existing);
-    const validatedProps =
-      entry.replacementProps ??
-      resolveNodeUpdateProps(ctx, existing, entry.input.props).validatedProps;
+    const validatedProps = settledNodeUpdateProps(ctx, entry, existing);
     return {
       graphId: ctx.graphId,
       kind: entry.input.kind,
@@ -8171,7 +8577,6 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
     }
   }
 
-  const first = requireDefined(entries[0]);
   const distinctIds = new Set(entries.map((entry) => entry.input.id));
   const atomicExecutor = resolveAtomicNodeUpdateExecutor(ctx, entries, backend);
   return runWritePlanPreferringProgram(
@@ -8187,123 +8592,293 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
         nodeUpdateTouchesIdentity(entry.input, entry.clearDeleted),
       ) && nodeRequiresIdentityLock(ctx),
     ),
-    async ({ session, target, lock, frame }) => {
-      // A restoring entry never takes the resolved batch statement below; the
-      // row-by-row writer judges it, with every other entry, before its
-      // first write (`prepareNodeUpdateSet`).
-      // The set's planning read, every row locked in id order until the
-      // write transaction ends (`lockNodeRowsById`).
-      const resolvedRows =
-        (
-          target.capabilities.execution.interactiveTransactions &&
-          distinctIds.size === entries.length
-        ) ?
-          await lockNodeRowsById(
-            target,
-            ctx.graphId,
-            first.input.kind,
-            [...distinctIds],
-            "update",
-            () =>
-              getNodeRowsByIds(
-                target,
-                ctx.batchPointRead,
-                ctx.graphId,
-                first.input.kind,
-                [...distinctIds],
-              ),
-            ctx.batchPointRead,
-          )
-        : undefined;
-      const canBatchResolvedUpdates =
-        resolvedRows !== undefined &&
-        resolvedNodeUpdateBatchFitsBindBudget(
-          entries.length,
-          target.capabilities.maxBindParameters,
-        ) &&
-        entries.every(
-          (entry) =>
-            !entry.clearDeleted &&
-            entry.input.validFrom === undefined &&
-            entry.input.validTo === undefined &&
-            entry.input.clearValidTo !== true,
-        );
-      let batchMissed = false;
-      if (canBatchResolvedUpdates) {
-        const resolvedEntries = entries.map((entry) => {
-          const existing = resolvedRows.get(entry.input.id);
-          if (!isLiveNodeRowPresent(existing)) {
-            throw new NodeNotFoundError(entry.input.kind, entry.input.id);
-          }
-          const props =
-            entry.replacementProps ??
-            resolveNodeUpdateProps(ctx, existing, entry.input.props)
-              .validatedProps;
-          return {
-            graphId: ctx.graphId,
-            kind: entry.input.kind,
-            id: entry.input.id,
-            props,
-            ...nodeRowPrecondition(
-              operationEntryBackend(frame),
-              existing,
-              nodeKindsClaimReads(ctx, [existing.kind]),
-            ),
-          };
-        });
-        const registration = getNodeRegistration(ctx.graph, first.input.kind);
-        const uniqueSidecarsReachable =
-          registration.unique === undefined ||
-          registration.unique.length === 0 ||
-          resolvedNodeUniqueSidecarBatchIsReachable(
-            createUniquenessContext(ctx, target),
-          );
-        const claimMovers = movedClaimOwners(
-          ctx.registry,
-          resolvedEntries.map(({ kind, id, props }) => ({
-            kind,
-            id,
-            props,
-            constraints: registration.unique ?? [],
-            restores: false,
-            storedProps: rowPropsToObject(
-              requireDefined(resolvedRows.get(id)).props,
-            ),
-          })),
-        );
-        if (uniqueSidecarsReachable && claimMovers !== undefined) {
-          const rows = await session.reviseResolvedNodes({
-            schema: registration.type.schema,
-            uniqueConstraints: registration.unique ?? [],
-            claimMovers,
-            entries: resolvedEntries,
-          });
-          if (rows !== undefined) {
-            const byId = new Map(rows.map((row) => [row.id, row]));
-            return entries.map((entry) =>
-              rowToNode(requireDefined(byId.get(entry.input.id))),
-            );
-          }
-          batchMissed = true;
-        }
-      }
-      // A zero-row version-gated batch means a peer changed at least one row
-      // after the shared preimage read. The portable recovery below must start
-      // from the rows that are CURRENT now: carrying the old preimage would
-      // turn a partial upsert into a stale full replacement.
-      const fallbackRows = batchMissed ? undefined : resolvedRows;
-      return writeNodeUpdateSet(
+    async (unit) => {
+      const nodes = await writeNodeUpsertUpdates(
         ctx,
         entries,
-        session,
-        frame,
-        target,
-        lock,
-        fallbackRows,
+        distinctIds,
+        unit,
       );
+      await releaseReplannedClaims(ctx, unit.session, entries);
+      return nodes;
     },
     { didWrite: writeResultAlwaysChanges },
   );
+}
+
+/** The portable frame of {@link executeNodeUpsertUpdateBatch}. */
+async function writeNodeUpsertUpdates<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  entries: readonly NodeUpsertUpdateBatchEntry[],
+  distinctIds: ReadonlySet<string>,
+  {
+    session,
+    target,
+    lock,
+    frame,
+  }: Parameters<WriteRowWork<"node", readonly Node[]>>[0],
+): Promise<readonly Node[]> {
+  const first = requireDefined(entries[0]);
+  // The set's planning read, every row locked in id order until the
+  // write transaction ends (`lockNodeRowsById`), a repeated id's once.
+  const storedRows =
+    target.capabilities.execution.interactiveTransactions ?
+      await lockNodeRowsById(
+        target,
+        ctx.graphId,
+        first.input.kind,
+        [...distinctIds],
+        "update",
+        () =>
+          getNodeRowsByIds(
+            target,
+            ctx.batchPointRead,
+            ctx.graphId,
+            first.input.kind,
+            [...distinctIds],
+          ),
+        ctx.batchPointRead,
+      )
+    : undefined;
+  // A repeated id is written over what an earlier entry leaves, so only a set
+  // without one is resolved from the stored rows alone.
+  const resolvedRows =
+    distinctIds.size === entries.length ? storedRows : undefined;
+  const canBatchResolvedUpdates =
+    resolvedRows !== undefined &&
+    resolvedNodeUpdateBatchFitsBindBudget(
+      entries.length,
+      target.capabilities.maxBindParameters,
+    ) &&
+    entries.every(
+      (entry) =>
+        !entry.clearDeleted &&
+        entry.input.validFrom === undefined &&
+        entry.input.validTo === undefined &&
+        entry.input.clearValidTo !== true,
+    );
+  if (
+    resolvedRows !== undefined &&
+    entries.some((entry) => entry.clearDeleted)
+  ) {
+    return writeRestoringNodeUpdateSet(
+      ctx,
+      entries,
+      session,
+      frame,
+      target,
+      lock,
+      resolvedRows,
+    );
+  }
+  let batchMissed = false;
+  if (canBatchResolvedUpdates) {
+    const resolvedEntries = entries.map((entry) => {
+      const existing = resolvedRows.get(entry.input.id);
+      if (!isLiveNodeRowPresent(existing)) {
+        throw new NodeNotFoundError(entry.input.kind, entry.input.id);
+      }
+      const props = settledNodeUpdateProps(ctx, entry, existing);
+      return {
+        graphId: ctx.graphId,
+        kind: entry.input.kind,
+        id: entry.input.id,
+        props,
+        ...nodeRowPrecondition(
+          operationEntryBackend(frame),
+          existing,
+          nodeKindsClaimReads(ctx, [existing.kind]),
+        ),
+      };
+    });
+    const registration = getNodeRegistration(ctx.graph, first.input.kind);
+    const uniqueConstraints = registration.unique ?? [];
+    const claimMoves = liveNodeClaimMoves(
+      ctx.registry,
+      resolvedEntries.map(({ kind, id, props }) => ({
+        kind,
+        id,
+        props,
+        constraints: uniqueConstraints,
+        restores: false,
+        storedProps: rowPropsToObject(
+          requireDefined(resolvedRows.get(id)).props,
+        ),
+      })),
+    );
+    if (
+      claimMoves !== undefined &&
+      resolvedNodeBatchCanMoveClaims(createUniquenessContext(ctx, target), {
+        uniqueConstraints,
+        claimMoves,
+      })
+    ) {
+      const rows = await session.reviseResolvedNodes({
+        schema: registration.type.schema,
+        uniqueConstraints,
+        claimMoves,
+        entries: resolvedEntries,
+      });
+      if (rows !== undefined) {
+        const byId = new Map(rows.map((row) => [row.id, row]));
+        return entries.map((entry) =>
+          rowToNode(requireDefined(byId.get(entry.input.id))),
+        );
+      }
+      batchMissed = true;
+    }
+  }
+  // A zero-row version-gated batch means a peer changed at least one row
+  // after the shared preimage read. The portable recovery below must start
+  // from the rows that are CURRENT now: carrying the old preimage would
+  // turn a partial upsert into a stale full replacement.
+  const fallbackRows = batchMissed ? undefined : storedRows;
+  return writeNodeUpdateSet(
+    ctx,
+    entries,
+    session,
+    frame,
+    target,
+    lock,
+    fallbackRows,
+  );
+}
+
+/**
+ * Writes a set of updates of distinct nodes, at least one of which restores a
+ * soft-deleted node. The set is judged as {@link writeNodeUpdateSet} judges it,
+ * and then written by the resolved batch where that leaves what writing one row
+ * at a time leaves. Entries the batch did not write go to that writer, which
+ * judges them again from the rows that are there now: a peer may have moved
+ * one, and its old preimage must not become a full replacement.
+ */
+async function writeRestoringNodeUpdateSet<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  entries: readonly NodeUpsertUpdateBatchEntry[],
+  session: NodeWriteSession,
+  frame: OperationEntry,
+  target: WriteTarget,
+  lock: GraphWriteLock,
+  storedRows: ReadonlyMap<string, BackendNodeRow>,
+): Promise<readonly Node[]> {
+  const prepared = await prepareNodeUpdateSet(
+    ctx,
+    entries,
+    frame,
+    target,
+    lock,
+    { storedRows },
+  );
+  const registration = getNodeRegistration(
+    ctx.graph,
+    requireDefined(entries[0]).input.kind,
+  );
+  const uniqueConstraints = registration.unique ?? [];
+  const claimMoves = new Map(
+    prepared.entries.flatMap(({ prepared: { work } }) => {
+      const move = nodeClaimMove(ctx.registry, work.claimTransition);
+      return move === undefined ?
+          []
+        : [[work.claimTransition.id, move] as const];
+    }),
+  );
+  if (
+    // Asked before the batch is tried, so the set judged here is the one that
+    // is written: preparing it again would evaluate each schema twice.
+    operationEntryBackend(frame).updateResolvedNodesBatch === undefined ||
+    !restoringSetMayBeBatched(ctx, entries, prepared, storedRows) ||
+    !resolvedNodeBatchCanMoveClaims(createUniquenessContext(ctx, target), {
+      uniqueConstraints,
+      claimMoves,
+    })
+  ) {
+    return writeNodeUpdateSet(
+      ctx,
+      entries,
+      session,
+      frame,
+      target,
+      lock,
+      storedRows,
+      prepared,
+    );
+  }
+
+  const rows =
+    (await session.reviseResolvedNodes({
+      schema: registration.type.schema,
+      uniqueConstraints,
+      claimMoves,
+      claimsJudged: true,
+      entries: prepared.entries.map(({ prepared: { work, rowAfter } }) => {
+        const { existing, claimTransition } = work;
+        return {
+          graphId: ctx.graphId,
+          kind: existing.kind,
+          id: existing.id,
+          props: claimTransition.props,
+          ...nodeRowPrecondition(
+            operationEntryBackend(frame),
+            existing,
+            nodeKindsClaimReads(ctx, [existing.kind]),
+          ),
+          ...(claimTransition.restores ?
+            {
+              restoredWindow: {
+                validFrom: rowAfter.valid_from,
+                validTo: rowAfter.valid_to,
+              },
+            }
+          : {}),
+        };
+      }),
+    })) ?? [];
+  const rowsById = new Map(rows.map((row) => [row.id, row]));
+  const written = entries.slice(0, rows.length);
+  const nodes = written.map((entry) =>
+    rowToNode(requireDefined(rowsById.get(entry.input.id))),
+  );
+  if (nodes.length === entries.length) return nodes;
+  return [
+    ...nodes,
+    ...(await writeNodeUpdateSet(
+      ctx,
+      entries.slice(nodes.length),
+      session,
+      frame,
+      target,
+      lock,
+      undefined,
+    )),
+  ];
+}
+
+/**
+ * Whether the resolved batch leaves what writing a judged, restoring set one
+ * row at a time leaves. It does not where
+ *
+ * - an entry moves the window of a live row, which the statement cannot state;
+ * - a restored row joins an identity class: each fold is decided against, and
+ *   recorded after, the folds of the restores before it;
+ * - an entry of a graph with identity moves its window end, which is judged and
+ *   recorded with that entry's own row write.
+ */
+function restoringSetMayBeBatched<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  entries: readonly NodeUpsertUpdateBatchEntry[],
+  prepared: PreparedNodeUpdateSet,
+  storedRows: ReadonlyMap<string, BackendNodeRow>,
+): boolean {
+  if (prepared.foldsRestoredRows) return false;
+  return entries.every(({ input }) => {
+    if (ctx.identity !== undefined && nodeWriteMovesWindowEnd(input)) {
+      return false;
+    }
+    return (
+      storedRows.get(input.id)?.deleted_at !== undefined ||
+      (input.validFrom === undefined && !nodeWriteMovesWindowEnd(input))
+    );
+  });
 }
 
 async function executeAtomicNodeResolvedUpdates<G extends GraphDef>(
@@ -8349,9 +8924,7 @@ async function executeAtomicNodeResolvedUpdates<G extends GraphDef>(
     }
     const resolved = entries.map((entry) => {
       const row = requireDefined(byId.get(entry.input.id));
-      const validatedProps =
-        entry.replacementProps ??
-        resolveNodeUpdateProps(ctx, row, entry.input.props).validatedProps;
+      const validatedProps = settledNodeUpdateProps(ctx, entry, row);
       return {
         graphId: ctx.graphId,
         kind: entry.input.kind,

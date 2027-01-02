@@ -22,6 +22,7 @@ import {
   isBundledNodeSetUpdateMember,
   nodeSetUpdateBindParameterCount,
 } from "../../backend/node-set-update-bindings";
+import { resolvedNodeUpdateBatchCapacity } from "../../backend/resolved-node-update-batch";
 import {
   type CompareAndSetNodeParams,
   type EdgeRow,
@@ -47,6 +48,7 @@ import {
 } from "../../errors";
 import type { CompiledSelectSql } from "../../query/sql-intent";
 import { canonicalEqual } from "../../schema/canonical";
+import { chunk } from "../../utils/array";
 import { assertsStoredLowerBound } from "../../utils/date";
 import { requireDefined } from "../../utils/presence";
 import { claimSupport } from "../claims/backing";
@@ -56,8 +58,10 @@ import {
   type ClaimsTheRowHolds,
   createUniquenessContext,
   hardDeleteClaimsByNodeIds,
+  moveNodeClaimsBatch,
   type NodeClaimContext,
   nodeClaimEntries,
+  type NodeClaimMove,
   type NodeClaimTransition,
   planNodeClaimTransition,
   releaseNodeClaims,
@@ -66,7 +70,7 @@ import {
 } from "../claims/node-claims";
 import {
   requireBatchProbe,
-  resolvedNodeUniqueSidecarBatchIsReachable,
+  resolvedNodeBatchCanMoveClaims,
   validateResolvedNodeClaims,
 } from "../claims/resolved-node-claims";
 import { checkDisjointnessConstraint } from "../constraints";
@@ -827,15 +831,20 @@ export async function applyNodeUpdate(
 /** Whether no node, in the set or outside it, holds a key `movers` take. */
 async function resolvedClaimsAreAvailable(
   ctx: NodeWriteContext,
-  constraints: readonly UniqueConstraint[],
   movers: readonly ResolvedNodeUpdateBatchEntry[],
+  claimMoves: ReadonlyMap<string, NodeClaimMove>,
   backend: Backend,
 ): Promise<boolean> {
   if (movers.length === 0) return true;
   try {
     await validateResolvedNodeClaims(
       createUniquenessContext(ctx, backend),
-      movers.map(({ kind, id, props }) => ({ kind, id, props, constraints })),
+      movers.map(({ kind, id, props }) => ({
+        kind,
+        id,
+        props,
+        constraints: requireDefined(claimMoves.get(id)).constraints,
+      })),
     );
     return true;
   } catch (error) {
@@ -845,29 +854,32 @@ async function resolvedClaimsAreAvailable(
 }
 
 /**
- * Applies distinct, already-resolved live-node replacements as one row write,
- * moves the claims of the nodes in `claimMovers`, and rebuilds the projections.
- * A claim that does not move is left as it stands, as a single update leaves
- * it.
+ * Applies distinct, already-resolved node replacements, of live rows and of
+ * soft-deleted ones to restore, as one row write per bind budget, moves the
+ * claims `claimMoves` states for each node, and rebuilds the projections. A claim
+ * that does not move is left as it stands, as a single update leaves it.
  *
- * Returning `undefined` means nothing was written, because a row no longer
- * holds the preimage or a key is taken. Callers then write the set row by row,
- * which recovers from the first and names the first conflict of the second.
+ * A caller that has already judged every claim the set takes states
+ * `claimsJudged`; the claims are otherwise probed here.
+ *
+ * The rows returned are those of a leading part of the entries: a statement
+ * whose rows no longer hold their preimage writes none of them and ends the
+ * set. `undefined` means that nothing was written, for that reason or because a
+ * key is taken. Callers then write the entries left over row by row, which
+ * recovers from the first and names the first conflict of the second.
  */
 export async function applyResolvedNodeUpdateBatch(
   ctx: NodeWriteContext,
   args: Readonly<{
     schema: z.ZodType<Record<string, unknown>>;
     uniqueConstraints: readonly UniqueConstraint[];
-    claimMovers: ReadonlySet<string>;
+    claimMoves: ReadonlyMap<string, NodeClaimMove>;
+    claimsJudged?: boolean;
     entries: readonly ResolvedNodeUpdateBatchEntry[];
   }>,
   backend: Backend,
 ): Promise<readonly NodeRow[] | undefined> {
-  if (
-    args.uniqueConstraints.length > 0 &&
-    !resolvedNodeUniqueSidecarBatchIsReachable(uniquenessContext(ctx, backend))
-  ) {
+  if (!resolvedNodeBatchCanMoveClaims(uniquenessContext(ctx, backend), args)) {
     throw new ConfigurationError(
       "Resolved node writes require batched uniqueness operations",
       { code: "RESOLVED_NODE_UNIQUENESS_UNSUPPORTED" },
@@ -875,24 +887,30 @@ export async function applyResolvedNodeUpdateBatch(
   }
   const updateResolvedNodesBatch = backend.updateResolvedNodesBatch;
   if (updateResolvedNodesBatch === undefined) return;
-  const movers = args.entries.filter((entry) => args.claimMovers.has(entry.id));
+  const movers = args.entries.filter((entry) => args.claimMoves.has(entry.id));
   if (
-    !(await resolvedClaimsAreAvailable(
-      ctx,
-      args.uniqueConstraints,
-      movers,
-      backend,
-    ))
+    args.claimsJudged !== true &&
+    !(await resolvedClaimsAreAvailable(ctx, movers, args.claimMoves, backend))
   )
     return;
-  const rows = await updateResolvedNodesBatch({ entries: args.entries });
-  if (rows.length === 0) return;
-  if (rows.length !== args.entries.length) {
-    throw new ConfigurationError(
-      "Resolved node update batch returned a partial result",
-      { operation: "updateResolvedNodesBatch" },
-    );
+  const capacity = resolvedNodeUpdateBatchCapacity(
+    backend.capabilities.maxBindParameters,
+    args.entries.some((entry) => entry.restoredWindow !== undefined),
+  );
+  if (capacity < 1) return;
+  const rows: NodeRow[] = [];
+  for (const entries of chunk(args.entries, capacity)) {
+    const written = await updateResolvedNodesBatch({ entries });
+    if (written.length === 0) break;
+    if (written.length !== entries.length) {
+      throw new ConfigurationError(
+        "Resolved node update batch returned a partial result",
+        { operation: "updateResolvedNodesBatch" },
+      );
+    }
+    rows.push(...written);
   }
+  if (rows.length === 0) return;
   const entriesById = new Map(
     args.entries.map((entry) => [entry.id, entry] as const),
   );
@@ -904,8 +922,13 @@ export async function applyResolvedNodeUpdateBatch(
         { operation: "updateResolvedNodesBatch", rowId: row.id },
       );
     }
-    const props = rowPropsToObject(row.props);
-    if (!canonicalEqual(entry.props, props)) {
+    if (row.deleted_at !== undefined) {
+      throw new ConfigurationError(
+        "Resolved node update batch returned a row that is still deleted",
+        { operation: "updateResolvedNodesBatch", rowId: row.id },
+      );
+    }
+    if (!canonicalEqual(entry.props, rowPropsToObject(row.props))) {
       throw new ConfigurationError(
         "Resolved node update batch returned props that differ from its input",
         { operation: "updateResolvedNodesBatch", rowId: row.id },
@@ -914,26 +937,23 @@ export async function applyResolvedNodeUpdateBatch(
     return {
       kind: row.kind,
       id: row.id,
-      props,
+      // The props that were judged, never the returned text parsed again: only
+      // they still know which values were dates, which decides the claim key.
+      props: entry.props,
       constraints: args.uniqueConstraints,
       uniqueConstraints: args.uniqueConstraints,
       schema: args.schema,
     };
   });
-  const moved = items.filter((item) => args.claimMovers.has(item.id));
-  if (moved.length > 0) {
-    await hardDeleteClaimsByNodeIds(
-      uniquenessContext(ctx, backend),
-      requireDefined(moved[0]).kind,
-      moved.map((item) => item.id),
-    );
-    await withNodeCreateClaimsBatch(
-      ctx,
-      moved,
-      backend,
-      alreadyAppliedRowWrite,
-    );
-  }
+  await moveNodeClaimsBatch(
+    ctx,
+    requireDefined(items[0]).kind,
+    items.flatMap(({ id, props }) => {
+      const move = args.claimMoves.get(id);
+      return move === undefined ? [] : [{ id, props, move }];
+    }),
+    backend,
+  );
   await applyNodeInsertSyncFansBatch(ctx, items, backend);
   return rows;
 }
@@ -1342,7 +1362,12 @@ export function refuseNodeSetUpdateTarget(
     const uniqueness = createUniquenessContext(ctx, backend);
     // The probe keeps its own pinned refusal code; it is bound first.
     requireBatchProbe(uniqueness);
-    if (!resolvedNodeUniqueSidecarBatchIsReachable(uniqueness)) {
+    if (
+      !resolvedNodeBatchCanMoveClaims(uniqueness, {
+        uniqueConstraints,
+        claimMoves: new Map(),
+      })
+    ) {
       throw new ConfigurationError(
         "The transaction backend lacks batched uniqueness operations",
         { code: "SET_UPDATE_UNIQUENESS_UNSUPPORTED", kind },

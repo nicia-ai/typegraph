@@ -2428,6 +2428,7 @@ async function processNodeSlice(
           candidate.props,
         ),
       ),
+      [],
     );
     for (const candidate of accepted) {
       record(candidate.node, { status: "created" });

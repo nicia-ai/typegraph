@@ -55,6 +55,7 @@ const WRITE_MEMBERS = [
   "deleteUnique",
   "releaseUniquesByOwner",
   "hardDeleteUniquesByNodeIds",
+  "hardDeleteUniquesByConstraints",
   "hardDeleteUniquesByConcreteKind",
   "claimEdgeCardinality",
   "claimEdgeCardinalityGuarded",

@@ -116,6 +116,7 @@ export { registerNativeTransactionHandleProbeTests } from "./native-transaction-
 export { registerNodeBulkHardDeleteIntegrationTests } from "./node-bulk-hard-delete";
 export { registerPortableNodeCreateIntegrityTests } from "./node-create-portable-integrity";
 export { registerNodeHardDeleteClaimReleaseIntegrationTests } from "./node-hard-delete-claim-release";
+export { registerNodeRestoreBatchIntegrationTests } from "./node-restore-batch";
 export { registerNumberBooleanIndexIntegrationTests } from "./number-boolean-indexes";
 export { registerOntologyEquivalenceIntegrationTests } from "./ontology-equivalence";
 export { registerOntologyTighteningIntegrationTests } from "./ontology-tightening";

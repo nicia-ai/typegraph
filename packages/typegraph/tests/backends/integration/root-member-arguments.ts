@@ -361,6 +361,14 @@ export const ROOT_MEMBER_ARGUMENTS: Readonly<
   hardDeleteUniquesByNodeIds: (f) => [
     { graphId: f.graphId, concreteKind: "RaPerson", nodeIds: ["p1"] },
   ],
+  hardDeleteUniquesByConstraints: (f) => [
+    {
+      graphId: f.graphId,
+      concreteKind: "RaPerson",
+      nodeIds: ["p1"],
+      constraintNames: ["ra_person_email"],
+    },
+  ],
   hardDeleteUniquesByConcreteKind: (f) => [
     { graphId: f.graphId, concreteKind: "RaPerson" },
   ],

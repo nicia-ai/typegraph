@@ -51,6 +51,7 @@ export const WRITE_MEMBER_NAMES = [
   "insertUniqueBatch",
   "deleteUnique",
   "releaseUniquesByOwner",
+  "hardDeleteUniquesByConstraints",
   "hardDeleteUniquesByNodeIds",
   "hardDeleteUniquesByConcreteKind",
   "claimEdgeCardinality",
@@ -259,6 +260,7 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
       "deleteUnique",
       "releaseUniquesByOwner",
       "hardDeleteUniquesByNodeIds",
+      "hardDeleteUniquesByConstraints",
     ],
   },
   {

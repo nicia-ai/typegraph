@@ -348,6 +348,35 @@ export function compareClaimTargets(
   );
 }
 
+/** One node claim as the order it is acquired in depends on it. */
+export type ClaimAcquisition = Readonly<{
+  /**
+   * Whether kinds beyond the writer's own claim at this axis: a disjointness
+   * pair, or a uniqueness scope that covers several kinds.
+   */
+  sharedAxis: boolean;
+  target: ClaimTarget;
+}>;
+
+/**
+ * THE order the claims of node writes are acquired in, for one row or a set:
+ * claims on a shared axis first, then those on the kind's own, each by
+ * {@link compareClaimTargets}.
+ *
+ * Shared claims come first because a create has to take them before its node
+ * row and its own-kind claims after it (`ClaimPlacement`). A write with no such
+ * constraint still takes them first, or it would meet a create, or a batch, in
+ * the opposite order. `specs/LockOrder.tla` checks both halves
+ * (`LockOrderNodeRestores.cfg`).
+ */
+export function compareClaimAcquisitions(
+  left: ClaimAcquisition,
+  right: ClaimAcquisition,
+): number {
+  if (left.sharedAxis !== right.sharedAxis) return left.sharedAxis ? -1 : 1;
+  return compareClaimTargets(left.target, right.target);
+}
+
 /**
  * A claim target keyed as ONE map entry — the identity a grouping or a
  * duplicate refusal keys on, so every consumer groups the same rows together.
