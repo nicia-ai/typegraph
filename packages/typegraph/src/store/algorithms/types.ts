@@ -7,7 +7,8 @@
 import type { EdgeKinds, GraphDef, NodeKinds } from "../../core/define-graph";
 import type { RecordedInstant } from "../../core/temporal";
 import type { TemporalMode } from "../../core/types";
-import type { RecursiveCyclePolicy } from "../../query/ast";
+import type { RecursiveCyclePolicy, TraversalExpansion } from "../../query/ast";
+import type { DefaultAliasExpansionAxis } from "../../query/builder/alias-expansion";
 import type { NoRecordedCoordinate } from "../types";
 
 /**
@@ -54,6 +55,31 @@ export type InternalTemporalAlgorithmOptions = Omit<
   Readonly<{ recordedAsOf?: RecordedInstant }>;
 
 /**
+ * Semantic ontology and identity resolution options shared across graph
+ * algorithms.
+ */
+export type SemanticAlgorithmOptions = Readonly<{
+  /**
+   * Ontology expansion mode for `edges`.
+   *
+   * Defaults to `"none"` (does not inherit `queryDefaults.traversalExpansion`;
+   * note that `traverse()` defaults to `"inverse"`).
+   * - `"none"` — only the listed edge kinds
+   * - `"implying"` — adds edge kinds that transitively imply the listed kinds
+   * - `"inverse"` — adds declared inverse edge kinds in the opposite physical direction
+   * - `"all"` — fixpoint closure under both `implies` and `inverseOf`
+   */
+  expand?: TraversalExpansion | undefined;
+  /**
+   * When `true`, collapses `sameAs`-equivalent entities through
+   * `identityClosure` onto their canonical `(class_kind, class_id)` vertex.
+   * Supported strictly in `"current"` valid-time mode without `asOf` or
+   * `recordedAsOf`; refused with `ConfigurationError` otherwise.
+   */
+  resolveIdentity?: boolean | undefined;
+}>;
+
+/**
  * Opt-in, transaction-scoped override of the session's working memory for
  * iterative graph rounds.
  *
@@ -87,6 +113,7 @@ export type IterativeMemoryOptions = Readonly<{
  */
 export type BaseTraversalOptions<G extends GraphDef> =
   TemporalAlgorithmOptions &
+    SemanticAlgorithmOptions &
     IterativeMemoryOptions &
     Readonly<{
       /** Edge kinds to follow. At least one kind is required. */
@@ -288,6 +315,7 @@ export type InternalReachableOptions<G extends GraphDef> =
  * The source is always excluded.
  */
 export type NeighborsOptions<G extends GraphDef> = TemporalAlgorithmOptions &
+  SemanticAlgorithmOptions &
   IterativeMemoryOptions &
   Readonly<{
     /** Edge kinds to follow. At least one kind is required. */
@@ -312,6 +340,7 @@ export type InternalNeighborsOptions<G extends GraphDef> =
  * self-loop (from === to) is counted once, not twice.
  */
 export type DegreeOptions<G extends GraphDef> = TemporalAlgorithmOptions &
+  SemanticAlgorithmOptions &
   Readonly<{
     /**
      * Edge kinds to count. If omitted, counts across all edge kinds in the
@@ -336,16 +365,23 @@ export type InternalDegreeOptions<G extends GraphDef> =
  */
 export type WeaklyConnectedComponentsOptions<G extends GraphDef> =
   TemporalAlgorithmOptions &
+    SemanticAlgorithmOptions &
     IterativeMemoryOptions &
     Readonly<{
       /** Edge kinds whose undirected projection defines connectivity. */
       edges: readonly EdgeKinds<G>[];
       /**
        * Optional node kinds defining the induced subgraph to analyze. Each
-       * kind is matched exactly: its `subClassOf` and `equivalentTo` kinds
-       * are not included unless listed.
+       * kind is matched according to `expansion` (default `"exact"`).
        */
       nodeKinds?: readonly NodeKinds<G>[];
+      /**
+       * Node-kind expansion axis for `nodeKinds` (default `"exact"`; does not
+       * inherit `queryDefaults.expansion`). Pass `"subclasses"` to include
+       * `subClassOf` and `equivalentTo` descendants. Refused with
+       * `ConfigurationError` when `"subclasses"` is passed without `nodeKinds`.
+       */
+      expansion?: DefaultAliasExpansionAxis | undefined;
       /**
        * Return only components containing at least this many nodes. Must be a
        * positive safe integer.
@@ -374,11 +410,19 @@ export type WeaklyConnectedComponentMembership = Readonly<{
 /** Options for exact directed strongly connected components. */
 export type StronglyConnectedComponentsOptions<G extends GraphDef> =
   TemporalAlgorithmOptions &
+    SemanticAlgorithmOptions &
     Readonly<{
       /** Edge kinds to follow in their stored direction. At least one is required. */
       edges: readonly EdgeKinds<G>[];
-      /** Exact node kinds in the induced subgraph. Defaults to all node kinds. */
+      /** Node kinds in the induced subgraph. Defaults to all node kinds. */
       nodeKinds?: readonly NodeKinds<G>[];
+      /**
+       * Node-kind expansion axis for `nodeKinds` (default `"exact"`; does not
+       * inherit `queryDefaults.expansion`). Pass `"subclasses"` to include
+       * `subClassOf` and `equivalentTo` descendants. Refused with
+       * `ConfigurationError` when `"subclasses"` is passed without `nodeKinds`.
+       */
+      expansion?: DefaultAliasExpansionAxis | undefined;
       /** Omit singletons without a visible self-loop. Defaults to false. */
       cyclesOnly?: boolean;
       /**
@@ -403,17 +447,39 @@ export type StronglyConnectedComponentMembership = Readonly<{
   componentKind: string;
   /** Number of visible nodes in this component. */
   size: number;
-  /** True when the component has multiple members or a visible self-loop. */
+  /**
+   * True when the component has multiple members or a visible self-loop.
+   *
+   * Note: under `expand: "inverse"` or `"all"` with a self-inverse edge
+   * (`inverseOf(peer, peer)`), a single physical edge connects its two
+   * endpoints in both directions, so `hasCycle` can be `true` for that pair
+   * even though `findCycles` excludes 2-cycles that reuse one physical edge.
+   */
   hasCycle: boolean;
 }>;
 
-/** Options for bounded enumeration of elementary directed cycles. */
+/**
+ * Options for bounded enumeration of elementary directed cycles.
+ *
+ * Cycles that reuse the same physical edge more than once (for example,
+ * traversing a single self-inverse `inverseOf(peer, peer)` edge forward and
+ * backward as a 2-cycle) are excluded and do not count toward `maxCycles` or
+ * `truncated`. Real two-edge 2-cycles and length-1 self-loops are kept.
+ */
 export type FindCyclesOptions<G extends GraphDef> = TemporalAlgorithmOptions &
+  SemanticAlgorithmOptions &
   Readonly<{
     /** Edge kinds to follow in their stored direction. At least one is required. */
     edges: readonly EdgeKinds<G>[];
-    /** Exact node kinds in the induced subgraph. Defaults to all node kinds. */
+    /** Node kinds in the induced subgraph. Defaults to all node kinds. */
     nodeKinds?: readonly NodeKinds<G>[];
+    /**
+     * Node-kind expansion axis for `nodeKinds` (default `"exact"`; does not
+     * inherit `queryDefaults.expansion`). Pass `"subclasses"` to include
+     * `subClassOf` and `equivalentTo` descendants. Refused with
+     * `ConfigurationError` when `"subclasses"` is passed without `nodeKinds`.
+     */
+    expansion?: DefaultAliasExpansionAxis | undefined;
     /** Maximum number of cycles to return. Defaults to 100. */
     maxCycles?: number;
     /** Maximum number of edges in a qualifying cycle. Defaults to 20. */
@@ -474,16 +540,23 @@ export type FindCyclesResult = Readonly<{
  */
 export type LabelPropagationOptions<G extends GraphDef> =
   TemporalAlgorithmOptions &
+    SemanticAlgorithmOptions &
     IterativeMemoryOptions &
     Readonly<{
       /** Edge kinds whose undirected projection supplies neighbor votes. */
       edges: readonly EdgeKinds<G>[];
       /**
        * Optional node kinds defining the induced subgraph to analyze. Each
-       * kind is matched exactly: its `subClassOf` and `equivalentTo` kinds
-       * are not included unless listed.
+       * kind is matched according to `expansion` (default `"exact"`).
        */
       nodeKinds?: readonly NodeKinds<G>[];
+      /**
+       * Node-kind expansion axis for `nodeKinds` (default `"exact"`; does not
+       * inherit `queryDefaults.expansion`). Pass `"subclasses"` to include
+       * `subClassOf` and `equivalentTo` descendants. Refused with
+       * `ConfigurationError` when `"subclasses"` is passed without `nodeKinds`.
+       */
+      expansion?: DefaultAliasExpansionAxis | undefined;
       /** Maximum synchronous rounds. Defaults to `1000`. */
       maxIterations?: number;
       /**
@@ -514,16 +587,23 @@ export type LabelPropagationMembership = Readonly<{
 
 /** Options shared by global and personalized PageRank. */
 export type PageRankOptions<G extends GraphDef> = TemporalAlgorithmOptions &
+  SemanticAlgorithmOptions &
   IterativeMemoryOptions &
   Readonly<{
     /** Edge kinds defining the transition graph. */
     edges: readonly EdgeKinds<G>[];
     /**
      * Optional node kinds defining the induced subgraph to rank. Each kind is
-     * matched exactly: its `subClassOf` and `equivalentTo` kinds are not
-     * included unless listed.
+     * matched according to `expansion` (default `"exact"`).
      */
     nodeKinds?: readonly NodeKinds<G>[];
+    /**
+     * Node-kind expansion axis for `nodeKinds` (default `"exact"`; does not
+     * inherit `queryDefaults.expansion`). Pass `"subclasses"` to include
+     * `subClassOf` and `equivalentTo` descendants. Refused with
+     * `ConfigurationError` when `"subclasses"` is passed without `nodeKinds`.
+     */
+    expansion?: DefaultAliasExpansionAxis | undefined;
     /** Transition direction. Defaults to `"out"`. */
     direction?: TraversalDirection;
     /**

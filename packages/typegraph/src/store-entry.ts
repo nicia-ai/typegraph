@@ -156,6 +156,7 @@ export type {
   ReachableNode,
   ReachableOptions,
   ResolvedGraphAlgorithms,
+  SemanticAlgorithmOptions,
   ShortestPathOptions,
   ShortestPathResult,
   StronglyConnectedComponentMembership,

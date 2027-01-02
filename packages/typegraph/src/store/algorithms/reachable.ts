@@ -9,6 +9,10 @@ import {
   resolveMaxHops,
   resolveNodeEndpoint,
 } from "./context";
+import {
+  assertSemanticOptionsSupported,
+  pickSemanticOptions,
+} from "./semantic";
 import type { NodeIdentifier, ReachableNode } from "./types";
 
 type InternalReachableOptions = InternalTraversalOptions &
@@ -22,6 +26,7 @@ export async function executeReachable(
   from: NodeIdentifier,
   options: InternalReachableOptions,
 ): Promise<readonly ReachableNode[]> {
+  assertSemanticOptionsSupported(ctx, options, "reachable");
   assertEdgeKinds(ctx, options.edges);
   const maxHops = resolveMaxHops(
     options.maxHops,
@@ -48,6 +53,7 @@ export async function executeCanReach(
   to: NodeIdentifier,
   options: InternalTraversalOptions,
 ): Promise<boolean> {
+  assertSemanticOptionsSupported(ctx, options, "canReach");
   assertEdgeKinds(ctx, options.edges);
 
   const maxHops = resolveMaxHops(
@@ -72,6 +78,7 @@ export async function executeNeighbors(
   from: NodeIdentifier,
   options: InternalNeighborsOptions,
 ): Promise<readonly ReachableNode[]> {
+  assertSemanticOptionsSupported(ctx, options, "neighbors");
   const depth = resolveMaxHops(options.depth, DEFAULT_NEIGHBOR_DEPTH, "depth");
 
   return executeReachable(ctx, from, {
@@ -80,6 +87,7 @@ export async function executeNeighbors(
     direction: options.direction ?? "out",
     cyclePolicy: options.cyclePolicy ?? "prevent",
     ...pickTemporalOptions(options),
+    ...pickSemanticOptions(options),
     ...(options.workingMemory !== undefined && {
       workingMemory: options.workingMemory,
     }),

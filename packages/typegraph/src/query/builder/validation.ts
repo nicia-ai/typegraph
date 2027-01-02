@@ -9,6 +9,10 @@ import {
   ValidationError,
 } from "../../errors";
 import {
+  isValidTraversalExpansion,
+  TRAVERSAL_EXPANSION_MODES,
+} from "../../registry/kind-registry";
+import {
   type FulltextMatchPredicate,
   type HybridFusionOptions,
   type PredicateExpression,
@@ -502,12 +506,12 @@ export function validateTraversalOptions(
     throw new ValidationError(`Invalid traversal direction: ${direction}`, {
       issues: [{ path: "direction", message: "Use in or out" }],
     });
-  if (!["none", "implying", "inverse", "all"].includes(expansion))
+  if (!isValidTraversalExpansion(expansion)) {
+    const allowed = TRAVERSAL_EXPANSION_MODES.join(", ");
     throw new ValidationError(`Invalid traversal expansion: ${expansion}`, {
-      issues: [
-        { path: "expand", message: "Use none, implying, inverse, or all" },
-      ],
+      issues: [{ path: "expand", message: `Use ${allowed}` }],
     });
+  }
 }
 
 /** The surfaces that page a query with a keyset cursor. */
