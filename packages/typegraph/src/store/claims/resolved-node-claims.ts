@@ -88,7 +88,7 @@ function resolvedNodeUniquenessOperationsRefusal(): ConfigurationError {
  * both required: a derived transaction port can legitimately narrow a member
  * that was available when the Store resolved its root verdict.
  */
-export function resolvedNodeUniqueSidecarBatchIsReachable(
+function resolvedNodeUniqueSidecarBatchIsReachable(
   ctx: Readonly<{
     backend: Readonly<
       Partial<

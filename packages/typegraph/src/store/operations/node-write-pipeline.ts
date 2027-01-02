@@ -69,7 +69,6 @@ import {
 import {
   requireBatchProbe,
   resolvedNodeBatchCanMoveClaims,
-  resolvedNodeUniqueSidecarBatchIsReachable,
   validateResolvedNodeClaims,
 } from "../claims/resolved-node-claims";
 import { checkDisjointnessConstraint } from "../constraints";
@@ -1367,7 +1366,12 @@ export function refuseNodeSetUpdateTarget(
     const uniqueness = createUniquenessContext(ctx, backend);
     // The probe keeps its own pinned refusal code; it is bound first.
     requireBatchProbe(uniqueness);
-    if (!resolvedNodeUniqueSidecarBatchIsReachable(uniqueness)) {
+    if (
+      !resolvedNodeBatchCanMoveClaims(uniqueness, {
+        uniqueConstraints,
+        claimMovers: new Set(),
+      })
+    ) {
       throw new ConfigurationError(
         "The transaction backend lacks batched uniqueness operations",
         { code: "SET_UPDATE_UNIQUENESS_UNSUPPORTED", kind },
