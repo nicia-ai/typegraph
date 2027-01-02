@@ -4,15 +4,19 @@
  * A PostgreSQL-dialect backend may decline writes inside a `WITH`
  * (`capabilities.writesInWith`) and batch rows read from one JSON parameter
  * (`capabilities.rowsFromJson`); every site then takes its portable form. Here
- * generated workloads run through a default backend and through one that
- * declines both, on a real PostgreSQL server, and every result and every
- * stored row must agree. The statements are read at the driver, so the suite
+ * generated workloads run through a default backend and through ones that
+ * decline each form alone, both, and row locks (a `row` write fence) with and
+ * without the forms, on a real PostgreSQL server, and every result and every
+ * stored row must agree. A history workload ends with an erasure and is
+ * compared before and after it: the erasure removes the history it would
+ * otherwise be judged by. The statements are read at the driver, so the suite
  * also proves that the declining backend sends none of the declined forms, and
  * that the default one does: a workload that never reached a fast path would
  * compare nothing.
  *
- * MUTATION CHECK, committed below: the driver changes one value of the portable
- * batch insert, and the same comparison has to report it.
+ * MUTATION CHECKS, committed below: the driver changes one value of the
+ * portable batch insert, and separately one value of a history row alone, and
+ * the same comparison has to report each.
  *
  * Skipped automatically when `POSTGRES_URL` is unset.
  */
@@ -148,21 +152,48 @@ type DecliningBackend = Readonly<{
   capabilities: Partial<BackendCapabilities>;
   /** What no statement of this backend may carry. */
   unsent: readonly RegExp[];
+  /**
+   * A `row` fence is a statement of its own, so this backend has no fused
+   * write program and updates a batch row by row ({@link withoutFusedPrograms}).
+   */
+  unfused?: true;
 }>;
+
+const ROW_FENCE = {
+  writeFence: { mechanism: "row", drain: "table-lock", conflict: "wait" },
+} as const satisfies Partial<BackendCapabilities>;
 
 const DECLINING_BACKENDS: readonly DecliningBackend[] = [
   {
-    name: "under the bundled lock fence",
+    name: "without writes in WITH",
+    capabilities: {
+      writesInWith: false,
+      recordedCommit: "atomic-clock",
+      atomicNodeInsertClaims: false,
+    },
+    unsent: [WRITE_IN_WITH],
+  },
+  {
+    name: "without rows from JSON",
+    capabilities: { rowsFromJson: false, recordedCommit: "atomic-clock" },
+    unsent: [ROWS_FROM_JSON],
+  },
+  {
+    name: "without either",
     capabilities: DECLINED_FORMS,
     unsent: [WRITE_IN_WITH, ROWS_FROM_JSON],
   },
   {
     name: "under a row fence",
-    capabilities: {
-      ...DECLINED_FORMS,
-      writeFence: { mechanism: "row", drain: "table-lock", conflict: "wait" },
-    },
+    capabilities: ROW_FENCE,
+    unsent: [ROW_LOCK],
+    unfused: true,
+  },
+  {
+    name: "without either, under a row fence",
+    capabilities: { ...DECLINED_FORMS, ...ROW_FENCE },
     unsent: [WRITE_IN_WITH, ROWS_FROM_JSON, ROW_LOCK],
+    unfused: true,
   },
 ];
 
@@ -435,7 +466,27 @@ async function openStore(
   return { store, backend, graphId };
 }
 
-type Observed = Readonly<{ results: readonly string[]; rows: TableRows }>;
+type Observed = Readonly<{
+  results: readonly string[];
+  /** After the workload and, for a history workload, after its erasure. */
+  rows: readonly TableRows[];
+}>;
+
+/** Every row of the graph, as two runs can be compared; sends no workload SQL. */
+async function storedRows(
+  backend: Parameters<typeof snapshotGraphTables>[0],
+  graphId: string,
+): Promise<TableRows> {
+  const workloadStatements = sent;
+  const tables = await snapshotGraphTables(backend, graphId);
+  sent = workloadStatements;
+  return Object.fromEntries(
+    Object.entries(tables).map(([table, rows]) => [
+      table,
+      rows.map((row) => comparable(row, graphId)).toSorted(),
+    ]),
+  );
+}
 
 async function observe(
   capabilities: Partial<BackendCapabilities> | undefined,
@@ -455,22 +506,40 @@ async function observe(
       results.push(comparable({ refused: error.name }, graphId));
     }
   }
+  const rows = [await storedRows(backend, graphId)];
   if (workload.history) {
     const report = await store.erase(ITEM_IDS.map((id) => item(id)));
     // The floor names the instant the erasure committed at.
     results.push(comparable({ ...report, floor: "<floor>" }, graphId));
+    rows.push(await storedRows(backend, graphId));
   }
-  const workloadStatements = sent;
-  const tables = await snapshotGraphTables(backend, graphId);
-  sent = workloadStatements;
+  return { results, rows };
+}
+
+const CLAIMS_TABLE = "typegraph_node_uniques";
+
+/**
+ * `observed` without the two things the store's row-by-row path may do
+ * differently from its fused programs, on every backend: which of two broken
+ * rules a refused insert names first, and whether a claim an update released
+ * stays as a tombstone.
+ */
+function withoutFusedPrograms({ results, rows }: Observed): Observed {
   return {
-    results,
-    rows: Object.fromEntries(
-      Object.entries(tables).map(([table, rows]) => [
-        table,
-        rows.map((row) => comparable(row, graphId)).toSorted(),
-      ]),
+    results: results.map((result) =>
+      result
+        .replace(
+          /"refused":"(?:Uniqueness|Validation)Error"/u,
+          '"refused":"taken"',
+        )
+        .replace(/"uniques":\d+/u, '"uniques":"<claims>"'),
     ),
+    rows: rows.map((tables) => ({
+      ...tables,
+      [CLAIMS_TABLE]: (tables[CLAIMS_TABLE] ?? []).filter(
+        (claim) => !claim.includes('"deleted_at":"<ts>"'),
+      ),
+    })),
   };
 }
 
@@ -478,11 +547,18 @@ async function observe(
 async function compareForms(
   capabilities: Partial<BackendCapabilities>,
   workload: Workload,
+  unfused = false,
 ): Promise<void> {
-  const expected = await observe(undefined, workload);
-  const actual = await observe(capabilities, workload);
+  const reference = await observe(undefined, workload);
+  const observed = await observe(capabilities, workload);
+  const expected = unfused ? withoutFusedPrograms(reference) : reference;
+  const actual = unfused ? withoutFusedPrograms(observed) : observed;
   expect(actual.results).toEqual(expected.results);
-  expect(tableDiff(expected.rows, actual.rows)).toEqual([]);
+  expect(
+    expected.rows.map((rows, index) =>
+      tableDiff(rows, requireDefined(actual.rows[index])),
+    ),
+  ).toEqual(expected.rows.map(() => []));
 }
 
 /** Registers a graph as a template and instantiates it twice: a retry answers the same. */
@@ -620,41 +696,46 @@ describe.runIf(process.env["POSTGRES_URL"])(
       60_000,
     );
 
-    describe.each(DECLINING_BACKENDS)("$name", ({ capabilities, unsent }) => {
-      async function expectSameWrites(workload: Workload): Promise<void> {
-        await compareForms(capabilities, workload);
-        for (const pattern of unsent) {
-          expect(sentMatching(pattern)).toEqual([]);
+    describe.each(DECLINING_BACKENDS)(
+      "$name",
+      ({ capabilities, unsent, unfused }) => {
+        async function expectSameWrites(workload: Workload): Promise<void> {
+          await compareForms(capabilities, workload, unfused);
+          for (const pattern of unsent) {
+            expect(sentMatching(pattern)).toEqual([]);
+          }
         }
-      }
 
-      it.each([false, true])(
-        "writes what the default forms write (history: %s)",
-        async (history) => {
-          await expectSameWrites({ history, units: EVERY_SITE });
-          await fc.assert(
-            fc.asyncProperty(
-              fc.array(unit, { minLength: 4, maxLength: 14 }),
-              async (units) => {
-                await expectSameWrites({ history, units });
-              },
-            ),
-            { numRuns: propertyRuns({ ci: 15, local: 15 }) },
+        it.each([false, true])(
+          "writes what the default forms write (history: %s)",
+          async (history) => {
+            await expectSameWrites({ history, units: EVERY_SITE });
+            await fc.assert(
+              fc.asyncProperty(
+                fc.array(unit, { minLength: 4, maxLength: 14 }),
+                async (units) => {
+                  await expectSameWrites({ history, units });
+                },
+              ),
+              { numRuns: propertyRuns({ ci: 15, local: 15 }) },
+            );
+          },
+          propertyTestTimeout(240_000),
+        );
+
+        it("instantiates a graph template as the default backend does", async () => {
+          const expected = await instantiateTwice(undefined);
+          const actual = await instantiateTwice(capabilities);
+          expect(expected.fusedWrites).not.toEqual([]);
+          expect(actual.fusedWrites.length > 0).toBe(
+            capabilities.writesInWith !== false,
           );
-        },
-        propertyTestTimeout(240_000),
-      );
-
-      it("instantiates a graph template as the default backend does", async () => {
-        const expected = await instantiateTwice(undefined);
-        const actual = await instantiateTwice(capabilities);
-        expect(expected.fusedWrites).not.toEqual([]);
-        expect(actual.fusedWrites).toEqual([]);
-        expect(expected.state.outcomes).toEqual(["ready", "ready"]);
-        expect(expected.state.rows).toContain("contribution");
-        expect(actual.state).toEqual(expected.state);
-      }, 60_000);
-    });
+          expect(expected.state.outcomes).toEqual(["ready", "ready"]);
+          expect(expected.state.rows).toContain("contribution");
+          expect(actual.state).toEqual(expected.state);
+        }, 60_000);
+      },
+    );
 
     it("splits a batch whose values do not fit one statement", async () => {
       // Each row binds seven values, so one statement holds about 9,000.
@@ -693,6 +774,28 @@ describe.runIf(process.env["POSTGRES_URL"])(
       expect(
         JSON.stringify((divergence as { actual?: unknown }).actual),
       ).toContain("seed-X");
+    }, 60_000);
+
+    it("reports a history row stored differently, which the erasure then removes", async () => {
+      mutate = (text, parameters) => {
+        // The second commit's: the first of a graph has no clock to fuse with,
+        // so the default backend sends this statement for it too.
+        if (!/^\s*INSERT INTO "typegraph_recorded_nodes"/u.test(text)) return;
+        for (const [index, parameter] of parameters.entries()) {
+          if (typeof parameter === "string" && /seed-2.*beta/u.test(parameter))
+            parameters[index] = parameter.replace("seed-2", "seed-X");
+        }
+      };
+      const divergence: unknown = await compareForms(DECLINED_FORMS, {
+        history: true,
+        units: EVERY_SITE.slice(0, 2),
+      }).catch((error: unknown) => error);
+      const [beforeErasure, afterErasure] = (
+        divergence as { actual: readonly unknown[] }
+      ).actual;
+      expect(JSON.stringify(beforeErasure)).toContain("seed-X");
+      expect(JSON.stringify(beforeErasure)).not.toContain(" typegraph_nodes");
+      expect(afterErasure).toEqual([]);
     }, 60_000);
   },
 );

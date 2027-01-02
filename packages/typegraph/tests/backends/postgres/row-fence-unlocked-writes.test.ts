@@ -1,20 +1,20 @@
 /**
- * The two batch writes that take no row lock under a declared `row` fence,
- * each against a writer that commits while they wait, on a real PostgreSQL
- * server at READ COMMITTED.
- *
- * With row locks the statement holds its rows before it decides anything. A
- * `row` backend cannot, so the statement itself has to be right on the version
- * of a row it finally gets:
+ * Writes under a declared `row` fence, each against a writer that commits
+ * while they wait, on a real PostgreSQL server at READ COMMITTED.
  *
  * - The claim purge names the edges in the DELETE's own predicate, which
  *   PostgreSQL checks again after the wait. MUTATION CHECK: render the locking
  *   form of `buildPurgeEdgeClaims` (claims named through a subquery) with an
  *   empty lock clause. The new owner's claim is deleted with the old edge.
- * - The batch node update loses a row another writer changed. Nothing is kept:
- *   the store discards the transaction and runs it again. MUTATION CHECK: drop
- *   the `fence-row` arm of `refusePartialNodeUpdateBatch`. The call fails with
- *   a `ConfigurationError` instead of succeeding.
+ * - A batch node update is all-or-nothing, which one statement without row
+ *   locks is not, so the backend has no such member and the store writes row by
+ *   row. MUTATION CHECK: offer `updateResolvedNodesBatch` under `fence-row`.
+ *   The store then refuses its partial result.
+ * - A managed write waits for a schema change and refuses the version it
+ *   replaced. The fence is a statement of its own, so no fused program may run
+ *   without it. MUTATION CHECK: make `statementCarriesSchemaFence` accept
+ *   `row`. Six root writes and the heterogeneous upsert batch commit against a
+ *   schema version that is being replaced.
  *
  * Skipped automatically when `POSTGRES_URL` is unset.
  */
@@ -26,6 +26,7 @@ import { z } from "zod";
 
 import {
   asEdgeId,
+  createAdapterStoreWithSchema,
   createStore,
   defineEdge,
   defineGraph,
@@ -33,6 +34,8 @@ import {
 } from "../../../src";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
+import { sql as portableSql } from "../../../src/query/sql-fragment";
+import { asCompiledStatementSql } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
 import { readEdgeClaimRows } from "../../edge-claim-rows";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
@@ -63,6 +66,12 @@ const graph = defineGraph({
     },
   },
 });
+/** A managed graph, whose writes hold the schema fence. */
+const managedGraph = defineGraph({
+  id: "row-fence-managed-writes",
+  nodes: { Person: { type: Person } },
+  edges: { manages: { type: manages, from: [Person], to: [Person] } },
+});
 const WAITED_AND_COMMITTED = {
   contenderState: "blocked",
   holder: "ok",
@@ -92,6 +101,15 @@ function rowFencedBackend(pool: Pool) {
  */
 function openStore(pool: Pool) {
   return createStore(graph, rowFencedBackend(pool));
+}
+
+async function openHistory(pool: Pool) {
+  const [store] = await createAdapterStoreWithSchema(
+    managedGraph,
+    rowFencedBackend(pool),
+    { history: true },
+  );
+  return store;
 }
 
 beforeAll(async () => {
@@ -167,7 +185,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
       expect(claims.map((claim) => claim.edge_id)).toEqual(["new"]);
     }, 30_000);
 
-    it("a batch update that lost a row to another writer runs again", async () => {
+    it("a batch update writes every row although another writer changed one meanwhile", async () => {
       const { first, second } = requirePools();
       const store = openStore(second);
       await store.nodes.Person.bulkCreate([
@@ -178,7 +196,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         probe: first,
         holderApplication: HOLDER,
         contenderApplication: CONTENDER,
-        // A writer that takes no fence row, as the one-statement root update.
+        // A writer that takes no fence row, as another program could.
         holder: (holdOpen) =>
           drizzle(first).transaction(async (tx) => {
             await tx.execute(
@@ -200,5 +218,132 @@ describe.runIf(process.env["POSTGRES_URL"])(
         ["b2", 3],
       ]);
     }, 30_000);
+
+    it("offers no batch node update, which it could not keep all-or-nothing", async () => {
+      const { first } = requirePools();
+      const fenced = rowFencedBackend(first);
+      const bundled = createPostgresBackend(drizzle(first), { vector: false });
+      const offered = (backend: typeof fenced) =>
+        backend.transaction((tx) =>
+          Promise.resolve([
+            backend.updateResolvedNodesBatch !== undefined,
+            tx.updateResolvedNodesBatch !== undefined,
+          ]),
+        );
+      expect(await offered(fenced)).toEqual([false, false]);
+      expect(await offered(bundled)).toEqual([true, true]);
+    });
+
+    describe.each([false, true])("managed writes (history: %s)", (history) => {
+      async function openManaged(pool: Pool) {
+        const [store] = await createAdapterStoreWithSchema(
+          managedGraph,
+          rowFencedBackend(pool),
+          { history },
+        );
+        return store;
+      }
+      type ManagedStore = Awaited<ReturnType<typeof openManaged>>;
+
+      let historyStore: Awaited<ReturnType<typeof openHistory>> | undefined;
+      const writes: Readonly<
+        Record<string, (store: ManagedStore) => Promise<unknown>>
+      > = {
+        "node create": (store) => store.nodes.Person.create({ name: "new" }),
+        "node create in a transaction": (store) =>
+          store.transaction((tx) => tx.nodes.Person.create({ name: "new" })),
+        "node batch create": (store) =>
+          store.nodes.Person.bulkCreate([
+            { props: { name: "x" } },
+            { props: { name: "y" } },
+          ]),
+        "node upsert": (store) =>
+          store.nodes.Person.upsertById("a", { name: "new" }),
+        "node batch upsert": (store) =>
+          store.nodes.Person.bulkUpsertById([
+            { id: "a", props: { name: "a2" } },
+            { id: "b", props: { name: "b2" } },
+          ]),
+        "node update": (store) =>
+          store.nodes.Person.update("a" as never, { name: "new" }),
+        "node delete": (store) => store.nodes.Person.delete("c" as never),
+        "node batch delete": (store) =>
+          store.nodes.Person.bulkDelete(["c"] as never),
+        "edge create": (store) =>
+          store.edges.manages.create(person("a"), person("b"), {}),
+        "edge batch create": (store) =>
+          store.edges.manages.bulkCreate([
+            { from: person("a"), to: person("b"), props: {} },
+            { from: person("b"), to: person("a"), props: {} },
+          ]),
+        ...(history ?
+          {
+            "heterogeneous node upsert batch": () =>
+              requireDefined(historyStore).transaction((tx) =>
+                tx.writeNodeUpsertBatch([
+                  {
+                    kind: "Person",
+                    id: "new" as never,
+                    props: { name: "new" },
+                  },
+                ]),
+              ),
+          }
+        : {}),
+      };
+
+      it.each(Object.keys(writes))(
+        "%s waits for a schema change and then refuses the version it replaced",
+        async (name) => {
+          const { first, second } = requirePools();
+          await first.query(
+            "DELETE FROM typegraph_schema_versions WHERE graph_id = $1",
+            [managedGraph.id],
+          );
+          const store = await openManaged(second);
+          historyStore = history ? await openHistory(second) : undefined;
+          const write = requireDefined(writes[name]);
+          await store.nodes.Person.bulkCreate(
+            ["a", "b", "c"].map((id) => ({ id, props: { name: id } })),
+          );
+          const rows = () =>
+            first
+              .query(
+                "SELECT id, props, version, deleted_at FROM typegraph_nodes WHERE graph_id = $1 ORDER BY id",
+                [managedGraph.id],
+              )
+              .then((result) => result.rows as unknown[]);
+          const before = await rows();
+
+          const race = await raceAgainstHeldTransaction({
+            probe: first,
+            holderApplication: HOLDER,
+            contenderApplication: CONTENDER,
+            // A schema commit: the fence, then the switch to another version.
+            holder: (holdOpen) =>
+              rowFencedBackend(first).transaction(async (tx) => {
+                await requireDefined(tx.lockSchemaVersionForWrite)({
+                  graphId: managedGraph.id,
+                  expectedVersion: 1,
+                });
+                await requireDefined(tx.executeStatement)(
+                  asCompiledStatementSql(
+                    portableSql`UPDATE typegraph_schema_versions SET version = 2 WHERE graph_id = ${managedGraph.id}`,
+                  ),
+                );
+                await holdOpen();
+              }),
+            contender: () => write(store),
+          });
+          expect(summarizeRace(race)).toEqual({
+            contenderState: "blocked",
+            holder: "ok",
+            contender: "StaleVersionError",
+          });
+          expect(await rows()).toEqual(before);
+        },
+        30_000,
+      );
+    });
   },
 );

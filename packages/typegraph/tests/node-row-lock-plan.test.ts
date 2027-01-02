@@ -184,9 +184,13 @@ const FENCE_CASES: readonly FenceCase[] = [
       ],
     },
     nodeDelete: { ...NO_LOCKS, fenceKeys: [nodeFenceKey("Person", "bob")] },
+    // The batch's read takes both, then planning each row alone takes its key
+    // again: no batch statement, which could not hold both rows while it waits.
     nodeBatchUpdate: {
       ...NO_LOCKS,
       fenceKeys: [
+        nodeFenceKey("Person", "alice"),
+        nodeFenceKey("Person", "bob"),
         nodeFenceKey("Person", "alice"),
         nodeFenceKey("Person", "bob"),
       ],

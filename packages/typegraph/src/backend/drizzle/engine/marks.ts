@@ -84,6 +84,13 @@ export function applyEngineMarks<TTx>(
   }
   if (supportsRootAtomicBatch(deps.capabilities)) {
     registerAtomicSqlProgram(backend, deps.execution);
-    registerAtomicMutationPrograms(backend, deps.atomicMutationPrograms);
+    // None where no statement carries the backend's schema fence.
+    if (
+      Object.values(deps.atomicMutationPrograms).some(
+        (program) => program !== undefined,
+      )
+    ) {
+      registerAtomicMutationPrograms(backend, deps.atomicMutationPrograms);
+    }
   }
 }

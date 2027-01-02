@@ -11,7 +11,6 @@
 import { ConfigurationError } from "../../errors";
 import { type SqlDialect } from "../../query/dialect/types";
 import { type BackendCapabilities } from "../types";
-import { resolveRecordedCommitExecution } from "./recorded-commit";
 
 export type StatementForms = Readonly<{
   dialect: SqlDialect;
@@ -86,7 +85,7 @@ export function assertStatementFormDeclarations(
       });
   }
   if (
-    resolveRecordedCommitExecution(source) === "single-statement" &&
+    capabilities.recordedCommit === "single-statement" &&
     !(forms.writesInWith && forms.rowsFromJson)
   ) {
     contradictions.push({

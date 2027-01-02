@@ -61,6 +61,7 @@ import {
   type RetriedUnitAttempt,
   runRetriedUnit,
 } from "../backend/capabilities/retried-unit";
+import { statementCarriesSchemaFence } from "../backend/capabilities/schema-fenced-insert";
 import {
   refuseUnfencedClockAllocation,
   refuseUnfencedOperationalIdentity,
@@ -6268,6 +6269,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         "tx.writeNodeUpsertBatch()",
         "exact-session heterogeneous node upsert program",
         { dialect: txBackend.dialect },
+      );
+    }
+    // Before the recorded graph-write lock below, as every managed write.
+    if (!statementCarriesSchemaFence(resolveWriteFencePlan(txBackend))) {
+      await lockSchemaVersionForStoreWrite(
+        { graphId: this.graphId, schemaVersion },
+        operation,
       );
     }
     const rows = await withRecordedNodeMutationTarget(

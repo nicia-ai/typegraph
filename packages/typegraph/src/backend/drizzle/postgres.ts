@@ -178,7 +178,10 @@ import {
   OPTIMISTIC_RETRY_ATTEMPTS,
   runRetriedUnit,
 } from "../capabilities/retried-unit";
-import { markSchemaFencedInsertEligibleUnderFence } from "../capabilities/schema-fenced-insert";
+import {
+  markSchemaFencedInsertEligibleUnderFence,
+  statementCarriesSchemaFence,
+} from "../capabilities/schema-fenced-insert";
 import { resolveStatementForms } from "../capabilities/statement-forms";
 import {
   fenceRowKey,
@@ -805,9 +808,8 @@ const CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED_SUGGESTION =
  * waiting engine (`conflict: "wait"`) and gives the loser a commit-time
  * conflict on an optimistic one (`conflict: "commit-time"`), matching what
  * the `FOR UPDATE`/`FOR SHARE` pair already does under `mechanism: "lock"`.
- * The fused managed-entity insert stays advisory-only under `row` (its own
- * `schemaFenceInsertLockClause` above never reads this namespace) — only
- * these two standalone statements take the fence row.
+ * No fused managed write is offered under `row`, because a fence row can not be
+ * taken inside another statement: only these two standalone statements take it.
  */
 const SCHEMA_COMMIT_FENCE_NAMESPACE = "typegraph:schema-commit";
 
@@ -5467,28 +5469,20 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
   } = constants;
 
   /**
-   * The third consumer of the schema fence's `FOR SHARE`, and the
-   * writer-side half that managed entity inserts carry INSIDE their own
-   * statement rather than taking beforehand.
+   * The third consumer of the schema fence's `FOR SHARE`: the writer-side half
+   * that managed writes carry INSIDE their own statement rather than taking
+   * beforehand.
    *
    * `buildInsertNodeWithSchemaFence` (and its edge and projection siblings)
    * fold the fence into the INSERT as a subquery that both ASSERTS the
-   * expected active version and locks the row it matched. Only the lock
-   * needs the engine's cooperation: with an empty clause the subquery still
-   * yields no row when the expected version is no longer active, so the
-   * INSERT still writes nothing — which is exactly the posture SQLite has
-   * always run in, where this clause is `sql.raw("")`.
-   *
-   * So it resolves the SAME {@link resolveWriteFencePlan} the two fences
-   * above do — one `FOR UPDATE`/`FOR SHARE` contract, one decision, three
-   * consumers — but it is the ONE that may degrade, and the reason is
-   * structural: those two fence sequences that span statements, where
-   * dropping the lock opens a check-then-write window, while this predicate
-   * is evaluated INSIDE the INSERT that depends on it. One statement cannot
-   * race itself. With an
-   * empty clause the subquery still yields no row when the expected version
-   * is no longer active, so the INSERT still writes nothing — which is why
-   * SQLite has always run this path with `sql.raw("")`.
+   * expected active version and locks the row it matched. The assertion alone
+   * reads the statement's snapshot: a schema change that commits after that
+   * snapshot goes unseen. So the clause may be empty only where writers run one
+   * at a time. Where it can not carry the fence at all
+   * ({@link statementCarriesSchemaFence}), the operation layer below is given
+   * no clause and offers no fused managed write, and the store takes the
+   * schema fence as its own statement first. `executeStoreNodeUpsertBatch` has
+   * no portable form, so its caller does the same before it runs.
    *
    * It reads the plan directly rather than calling `requireWriteFence`
    * because it is a construction-time constant on a backend that may never
@@ -5496,20 +5490,13 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
    * earns is owed by the two fences above, at the moment such a store is
    * actually built.
    *
-   * `sql.raw("")` and not `undefined`: `undefined` means "this backend has
-   * no schema-fenced insert program at all", which sends the Store down the
-   * unfused fallback path. The fused program is still correct here; it is
-   * the lock inside it that is not available.
-   *
-   * The resolved plan is also what gates whether `fenceTarget.fenceSql` is
-   * threaded into `fusion` below (which is what lets the fused
-   * `lockSchemaVersionAndGraphWrite` command build at all): this factory
-   * keeps carrying `fenceSql` regardless of what the declared write fence
-   * resolves to, so gating fusion on `fenceSql`'s mere presence rather than
-   * on this SAME plan would let a resolved `caller-serialized`/`unfenced`
-   * backend still take the advisory lock the declaration says it does not
-   * need — the one decision this module makes, read twice, must read the
-   * same answer both times.
+   * The resolved plan also gates whether `fenceTarget.fenceSql` is threaded
+   * into `fusion` below (which is what lets the fused
+   * `lockSchemaVersionAndGraphWrite` command build at all): this factory keeps
+   * carrying `fenceSql` whatever the declared write fence resolves to, so
+   * gating fusion on its mere presence would let a `caller-serialized` or
+   * `unfenced` backend take the advisory lock its declaration says it does not
+   * need.
    */
   const schemaFenceFusionPlan = resolveWriteFencePlan(fenceTarget);
   const { writesInWith } = resolveStatementForms(fenceTarget);
@@ -5548,7 +5535,11 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
             toSchemaVersionRow,
             toUniqueRow,
           },
-          schemaFenceLockClause: schemaFenceInsertLockClause,
+          // Without it the operation layer offers no fused managed write.
+          schemaFenceLockClause:
+            statementCarriesSchemaFence(schemaFenceFusionPlan) ?
+              schemaFenceInsertLockClause
+            : undefined,
           nodeRowLocks: resolveNodeRowLockPlan(schemaFenceFusionPlan),
           getContributionMaterializer: () => contributionMaterializer,
           fusion: {
@@ -6302,6 +6293,11 @@ function createTransactionBackend(
 
   if (sessionAtomicBatchAdapter !== undefined) {
     registerBundledAtomicSqlProgram(backend, sessionAtomicBatchAdapter);
+  }
+  if (
+    sessionAtomicBatchAdapter !== undefined &&
+    statementCarriesSchemaFence(resolveWriteFencePlan(backend))
+  ) {
     const mutateNodes = requireDefined(
       readRawLazyMember(backend, "executeAtomicNodeResolvedMutationSet"),
     ) as AtomicNodeResolvedMutationSetExecutor;

@@ -6383,47 +6383,58 @@ export function createCommonOperationFamilies(
           return updateNodeAsync(query);
         },
 
-        async updateResolvedNodesBatch(
-          params: ResolvedNodeUpdateBatchParams,
-        ): Promise<readonly NodeRow[]> {
-          if (params.entries.length === 0) return [];
-          const first = requireDefined(params.entries[0]);
-          if (
-            !resolvedNodeUpdateBatchFitsBindBudget(
-              params.entries.length,
-              maxBindParameters,
-            )
-          ) {
-            throw new ConfigurationError(
-              "Resolved node update batch exceeds the backend bind-parameter budget",
-              {
-                operation: "updateResolvedNodesBatch",
-                capability: "maxBindParameters",
-                maxBindParameters,
-              },
-            );
-          }
-          if (
-            params.entries.some(
-              (entry) =>
-                entry.graphId !== first.graphId || entry.kind !== first.kind,
-            ) ||
-            new Set(params.entries.map((entry) => entry.id)).size !==
-              params.entries.length
-          ) {
-            throw new ConfigurationError(
-              "Resolved node update batches require distinct ids from one graph and kind",
-              { operation: "updateResolvedNodesBatch", kind: first.kind },
-            );
-          }
-          const query = operationStrategy.buildResolvedNodeUpdateBatch(
-            params,
-            nowIso(),
-            writeRowLocks?.update,
-          );
-          const rows = await execution.execAll<Record<string, unknown>>(query);
-          return rows.map((row) => rowMappers.toNodeRow(row));
-        },
+        // All-or-nothing: every row has to hold what was read before any is
+        // written. Only row locks (or writers that run one at a time) keep a
+        // row from changing while the statement waits for another, so a backend
+        // whose fence rows stand in for them offers no such member, and the
+        // store writes row by row.
+        ...(nodeRowLocks.kind === "fence-row" ?
+          {}
+        : {
+            async updateResolvedNodesBatch(
+              params: ResolvedNodeUpdateBatchParams,
+            ): Promise<readonly NodeRow[]> {
+              if (params.entries.length === 0) return [];
+              const first = requireDefined(params.entries[0]);
+              if (
+                !resolvedNodeUpdateBatchFitsBindBudget(
+                  params.entries.length,
+                  maxBindParameters,
+                )
+              ) {
+                throw new ConfigurationError(
+                  "Resolved node update batch exceeds the backend bind-parameter budget",
+                  {
+                    operation: "updateResolvedNodesBatch",
+                    capability: "maxBindParameters",
+                    maxBindParameters,
+                  },
+                );
+              }
+              if (
+                params.entries.some(
+                  (entry) =>
+                    entry.graphId !== first.graphId ||
+                    entry.kind !== first.kind,
+                ) ||
+                new Set(params.entries.map((entry) => entry.id)).size !==
+                  params.entries.length
+              ) {
+                throw new ConfigurationError(
+                  "Resolved node update batches require distinct ids from one graph and kind",
+                  { operation: "updateResolvedNodesBatch", kind: first.kind },
+                );
+              }
+              const query = operationStrategy.buildResolvedNodeUpdateBatch(
+                params,
+                nowIso(),
+                writeRowLocks?.update,
+              );
+              const rows =
+                await execution.execAll<Record<string, unknown>>(query);
+              return rows.map((row) => rowMappers.toNodeRow(row));
+            },
+          }),
 
         updateNodeSet: async (
           params: UpdateNodeSetParams,

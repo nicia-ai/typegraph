@@ -89,6 +89,12 @@ describe("statement-form declarations", () => {
       declared: { ...DECLINED, recordedCommit: "single-statement" },
       members: ["recordedCommit"],
     },
+    // Without RETURNING the commit runs step by step, whatever is declared; the
+    // declaration still contradicts itself.
+    {
+      declared: { rowsFromJson: false, returning: false },
+      members: ["recordedCommit"],
+    },
     {
       declared: { ...DECLINED, atomicNodeInsertClaims: true },
       members: ["atomicNodeInsertClaims"],
