@@ -19,16 +19,11 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import * as core from "../../../src";
-import { CURRENT_BASE_SCHEMA_VERSION } from "../../../src/backend/drizzle/base-schema";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import { createLocalPgliteBackend } from "../../../src/backend/postgres/pglite";
 import { createLocalSqliteBackend } from "../../../src/backend/sqlite/local";
 import { createVerifiedStore } from "../../../src/schema";
-import {
-  encodeBaseSchemaVersion,
-  parseBaseSchemaVersion,
-} from "../../../src/utils/base-schema-version";
 import { requireDefined } from "../../../src/utils/presence";
 import {
   additions,
@@ -36,6 +31,7 @@ import {
   openWorker,
   useStore,
 } from "../../oracles/base-schema/scenario";
+import { NEXT_MINOR_BASE_SCHEMA_VERSION } from "../../oracles/base-schema/versions";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 
 const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
@@ -102,12 +98,9 @@ describe.runIf(process.env["POSTGRES_URL"])(
       const tables = await migration.query<{ name: string }>(
         "SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'typegraph%'",
       );
-      const { major, minor } = parseBaseSchemaVersion(
-        CURRENT_BASE_SCHEMA_VERSION,
-      );
       for (const statement of [
         ...additions(tables.rows.map(({ name }) => name)),
-        `UPDATE typegraph_base_schema_versions SET version = ${String(encodeBaseSchemaVersion({ major, minor: minor + 1 }))}`,
+        `UPDATE typegraph_base_schema_versions SET version = ${String(NEXT_MINOR_BASE_SCHEMA_VERSION)}`,
       ])
         await migration.query(statement);
 

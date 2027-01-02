@@ -63,7 +63,14 @@ function graphFor({
   });
 }
 
-async function openBackend(runtime: BaseSchemaRuntime, at: DatabaseLocation) {
+/**
+ * The managed factory. It runs the fresh-installation DDL before anything else,
+ * so it also adds tables and indexes that an adoption step forgot.
+ */
+export async function openBackend(
+  runtime: BaseSchemaRuntime,
+  at: DatabaseLocation,
+) {
   return at.dialect === "sqlite" ?
       runtime.sqlite({ path: at.path })
     : await runtime.pglite({ dataDir: at.path, vector: false });
@@ -85,7 +92,7 @@ export async function migrate(
   return store;
 }
 
-/** Migrates the database at `at`, and puts one person in it if it is new. */
+/** Creates the database at `at` and puts one person in it. */
 export async function provision(
   runtime: BaseSchemaRuntime,
   at: DatabaseLocation,
@@ -93,8 +100,7 @@ export async function provision(
   const { backend } = await openBackend(runtime, at);
   try {
     const store = await migrate(runtime, backend);
-    if ((await store.nodes.Person.count()) === 0)
-      await store.nodes.Person.create({ email: "first", name: "first" });
+    await store.nodes.Person.create({ email: "first", name: "first" });
   } finally {
     await backend.close();
   }
@@ -113,6 +119,14 @@ export async function openWorker(
   return store;
 }
 type WorkerStore = Awaited<ReturnType<typeof openWorker>>;
+
+/** Everyone in the graph, as `email=name`. */
+export async function listPeople(
+  store: WorkerStore,
+): Promise<readonly string[]> {
+  const people = await store.nodes.Person.find();
+  return people.map((person) => `${person.email}=${person.name}`).toSorted();
+}
 
 /** Writes and reads as `writer`, and returns everyone in the graph. */
 export async function useStore(
@@ -147,7 +161,6 @@ export async function useStore(
     name: "again",
   });
 
-  const people = await store.nodes.Person.find();
   const before = await store.asOfRecorded(anchor).nodes.Person.scan();
   const emails = before.data.map((person) => person.email);
   if (
@@ -158,7 +171,7 @@ export async function useStore(
   const edges = await store.edges.knows.find();
   if (edges.filter((edge) => edge.since === writer).length !== 1)
     throw new Error(`Expected one edge of ${writer}`);
-  return people.map((person) => `${person.email}=${person.name}`).toSorted();
+  return listPeople(store);
 }
 
 /** Opens the database without DDL, then uses it as `writer`. */

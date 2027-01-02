@@ -3,8 +3,13 @@
  *
  * A minor version only adds, so a worker of the release before it keeps
  * opening, reading and writing the database after the migration ran. The
- * published previous release runs against a database this code creates; while
- * both have the same version, the additions are applied by hand.
+ * published previous release runs against a database this code creates, and
+ * against one it created itself and this code migrated. While both have the
+ * same version, the additions are applied by hand.
+ *
+ * The migration runs on a backend over a plain driver connection. The managed
+ * factories run the fresh-installation DDL first, which adds whatever table or
+ * index an adoption step forgot.
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -15,25 +20,33 @@ import { fileURLToPath } from "node:url";
 
 import { PGlite } from "@electric-sql/pglite";
 import Database from "better-sqlite3";
+import { drizzle as drizzleSqlite } from "drizzle-orm/better-sqlite3";
+import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { afterEach, describe, expect, it } from "vitest";
 
 import * as core from "../src";
 import { CURRENT_BASE_SCHEMA_VERSION } from "../src/backend/drizzle/base-schema";
+import { createPostgresBackend } from "../src/backend/postgres";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
+import { createSqliteBackend } from "../src/backend/sqlite";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import { createVerifiedStore } from "../src/schema";
-import {
-  encodeBaseSchemaVersion,
-  parseBaseSchemaVersion,
-} from "../src/utils/base-schema-version";
+import { parseBaseSchemaVersion } from "../src/utils/base-schema-version";
 import {
   additions,
   type BaseSchemaRuntime,
   type DatabaseLocation,
+  listPeople,
+  migrate,
+  openBackend,
   provision,
   work,
   type WorkerRequest,
 } from "./oracles/base-schema/scenario";
+import {
+  NEXT_MAJOR_BASE_SCHEMA_VERSION,
+  NEXT_MINOR_BASE_SCHEMA_VERSION,
+} from "./oracles/base-schema/versions";
 
 const MARKER_TABLE = "typegraph_base_schema_versions";
 
@@ -94,6 +107,75 @@ async function runSql(
 async function installedVersion(at: DatabaseLocation): Promise<number> {
   const [row] = await runSql(at, [`SELECT version FROM ${MARKER_TABLE}`]);
   return Number(row?.["version"]);
+}
+
+/** One JSON array per column and index, without the order of columns. */
+const CATALOG_SQL = {
+  sqlite: `
+    SELECT json_array('column', t.name, c.name, c.type, c."notnull", c.dflt_value, c.pk) AS entry
+    FROM sqlite_master t, pragma_table_xinfo(t.name) c
+    WHERE t.type = 'table' AND t.name NOT LIKE 'sqlite_%'
+    UNION ALL
+    SELECT json_array('index', i.tbl_name, i.name, i.sql, c.seqno, c.name, c.desc, c.coll, c.key)
+    FROM sqlite_master i, pragma_index_xinfo(i.name) c
+    WHERE i.type = 'index'`,
+  pglite: `
+    SELECT json_build_array('column', table_name, column_name, udt_name, is_nullable, column_default)::text AS entry
+    FROM information_schema.columns WHERE table_schema = 'public'
+    UNION ALL
+    SELECT json_build_array('index', tablename, indexname, indexdef)::text
+    FROM pg_indexes WHERE schemaname = 'public'
+    UNION ALL
+    SELECT json_build_array('constraint', conrelid::regclass::text, conname, pg_get_constraintdef(oid))::text
+    FROM pg_constraint WHERE connamespace = 'public'::regnamespace`,
+} as const;
+
+/** What the database stores things in: its tables, columns and indexes. */
+async function catalog(at: DatabaseLocation): Promise<readonly string[]> {
+  const rows = await runSql(at, [CATALOG_SQL[at.dialect]]);
+  return rows
+    .map((row) => String(row["entry"]).replaceAll(/(?:\\n|\s)+/g, " "))
+    .toSorted();
+}
+
+/** Everyone in the database after this release's privileged open of it. */
+async function migratedPeople(
+  backend: core.GraphBackend,
+): Promise<readonly string[]> {
+  return listPeople(await migrate(current, backend));
+}
+
+/** Creates or migrates the database with the DDL of its adoption steps only. */
+async function migrateWithoutFactory(
+  at: DatabaseLocation,
+): Promise<readonly string[]> {
+  if (at.dialect === "sqlite") {
+    const sqlite = new Database(at.path);
+    try {
+      return await migratedPeople(createSqliteBackend(drizzleSqlite(sqlite)));
+    } finally {
+      sqlite.close();
+    }
+  }
+  const client = await PGlite.create(at.path);
+  try {
+    return await migratedPeople(
+      createPostgresBackend(drizzlePglite(client), { vector: false }),
+    );
+  } finally {
+    await client.close();
+  }
+}
+
+async function migrateWithFactory(
+  at: DatabaseLocation,
+): Promise<readonly string[]> {
+  const { backend } = await openBackend(current, at);
+  try {
+    return await migratedPeople(backend);
+  } finally {
+    await backend.close();
+  }
 }
 
 /** Every kind of change a minor version may make. */
@@ -162,34 +244,28 @@ function worked(writer: string): unknown {
 
 const REFUSED_AS_NEWER = { opened: false, reason: "newer" };
 
-const { major, minor } = parseBaseSchemaVersion(CURRENT_BASE_SCHEMA_VERSION);
-
 describe.each(["sqlite", "pglite"] as const)(
   "a database migrated by a later release [%s]",
   (dialect) => {
     it("stays usable after a minor version and keeps its marker", async () => {
       const at = newDatabase(dialect);
       await provision(current, at);
-      const later = encodeBaseSchemaVersion({ major, minor: minor + 1 });
-      await applyAdditions(at, later);
+      await applyAdditions(at, NEXT_MINOR_BASE_SCHEMA_VERSION);
 
       expect(await work(current, at, "verified")).toEqual(worked("verified"));
       // A privileged open of this release has nothing to adopt and must not
       // publish its own, earlier version.
-      const { backend } =
-        dialect === "sqlite" ?
-          createLocalSqliteBackend({ path: at.path })
-        : await createLocalPgliteBackend({ dataDir: at.path, vector: false });
+      const { backend } = await openBackend(current, at);
       await backend.adoptBaseSchema?.();
       await backend.close();
-      expect(await installedVersion(at)).toBe(later);
+      expect(await installedVersion(at)).toBe(NEXT_MINOR_BASE_SCHEMA_VERSION);
     });
 
     it("is refused after a major version", async () => {
       const at = newDatabase(dialect);
       await provision(current, at);
       await runSql(at, [
-        `UPDATE ${MARKER_TABLE} SET version = ${String(encodeBaseSchemaVersion({ major: major + 1, minor: 0 }))}`,
+        `UPDATE ${MARKER_TABLE} SET version = ${String(NEXT_MAJOR_BASE_SCHEMA_VERSION)}`,
       ]);
 
       expect(await work(current, at, "refused")).toEqual(REFUSED_AS_NEWER);
@@ -230,19 +306,39 @@ function pendingMinorRelease(): boolean {
 /** The last release that opens a database of exactly its own version only. */
 const LAST_EXACT_RELEASE = "0.78.0";
 
+/** Databases the previous release meets while workers are being replaced. */
+const DEPLOYMENTS = [
+  {
+    name: "this release created",
+    prepare: async (at: DatabaseLocation) => provision(current, at),
+  },
+  {
+    name: "it created and this release migrated",
+    prepare: async (at: DatabaseLocation) => {
+      await runPrevious({ ...at, task: "provision", writer: "previous" });
+      expect(await migrateWithoutFactory(at)).toEqual(["first=first"]);
+    },
+  },
+  {
+    name: "it created and this release's managed factory migrated",
+    prepare: async (at: DatabaseLocation) => {
+      await runPrevious({ ...at, task: "provision", writer: "previous" });
+      expect(await migrateWithFactory(at)).toEqual(["first=first"]);
+    },
+  },
+] as const;
+
 describe.each(["sqlite", "pglite"] as const)(
   "the published previous release [%s]",
   (dialect) => {
-    it.each(["this release created", "it created and this release migrated"])(
-      "keeps working on a database %s, unless the major version changed",
-      async (origin) => {
-        const previous = previousManifest().version;
+    it.each(DEPLOYMENTS)(
+      "keeps working on a database $name, unless the major version changed",
+      async ({ prepare }) => {
         const own = newDatabase(dialect);
         await runPrevious({ ...own, task: "provision", writer: "previous" });
         const previousVersion = await installedVersion(own);
-        const at =
-          origin === "this release created" ? newDatabase(dialect) : own;
-        await provision(current, at);
+        const at = newDatabase(dialect);
+        await prepare(at);
         expect(await installedVersion(at)).toBe(CURRENT_BASE_SCHEMA_VERSION);
 
         const outcome = await runPrevious({
@@ -252,8 +348,9 @@ describe.each(["sqlite", "pglite"] as const)(
         });
         const compatible =
           previousVersion === CURRENT_BASE_SCHEMA_VERSION ||
-          (previous !== LAST_EXACT_RELEASE &&
-            parseBaseSchemaVersion(previousVersion).major === major);
+          (previousManifest().version !== LAST_EXACT_RELEASE &&
+            parseBaseSchemaVersion(previousVersion).major ===
+              parseBaseSchemaVersion(CURRENT_BASE_SCHEMA_VERSION).major);
         expect(outcome).toEqual(
           compatible ? worked("previous") : REFUSED_AS_NEWER,
         );
@@ -263,6 +360,44 @@ describe.each(["sqlite", "pglite"] as const)(
         for (const writer of writers) expect(after).toEqual(worked(writer));
       },
     );
+
+    it("leaves a database that migrates to the tables and indexes of a new one", async () => {
+      const migrated = newDatabase(dialect);
+      await runPrevious({
+        ...migrated,
+        task: "provision",
+        writer: "previous",
+      });
+      await migrateWithoutFactory(migrated);
+      const fresh = newDatabase(dialect);
+      await migrateWithoutFactory(fresh);
+
+      expect(await installedVersion(migrated)).toBe(
+        CURRENT_BASE_SCHEMA_VERSION,
+      );
+      expect(await catalog(migrated)).toEqual(await catalog(fresh));
+    });
+  },
+);
+
+// Otherwise the comparison above could not see an adoption step that stamps its
+// version without adding its table: opening the database would add it.
+it.each(["sqlite", "pglite"] as const)(
+  "a migration adds nothing that its adoption steps do not [%s]",
+  async (dialect) => {
+    const at = newDatabase(dialect);
+    await migrateWithoutFactory(at);
+    const complete = await catalog(at);
+    const forgotten = "typegraph_identity_transition_retention";
+    await runSql(at, [`DROP TABLE ${forgotten}`]);
+
+    await migrateWithoutFactory(at);
+
+    const incomplete = complete.filter((entry) => !entry.includes(forgotten));
+    expect(incomplete.length).toBeLessThan(complete.length);
+    expect(await catalog(at)).toEqual(incomplete);
+    await migrateWithFactory(at);
+    expect(await catalog(at)).toEqual(complete);
   },
 );
 

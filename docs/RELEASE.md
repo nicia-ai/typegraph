@@ -38,8 +38,8 @@ several minor versions over one major version, and name the new version in the c
 
 `tests/base-schema-previous-release.test.ts` runs the published previous release
 (`typegraph-previous`) on a database this code creates, and on one that release created and this
-code migrated. It fails when a change marked minor breaks that release, and when a base-schema
-change would ship in a patch release. `tests/backends/postgres/base-schema-rolling-deploy.test.ts`
+code migrated. It fails when a change marked minor breaks that release, when a migrated database
+differs from a new one, and when a base-schema change would ship in a patch release. `tests/backends/postgres/base-schema-rolling-deploy.test.ts`
 keeps a connection open across an addition. The adoption registry needs exactly one step for every
 ledger entry, or no backend can be built.
 
