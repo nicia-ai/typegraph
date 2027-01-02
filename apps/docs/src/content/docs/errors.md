@@ -2839,9 +2839,12 @@ it is, and is never retried either. `details.reason` says which:
   transaction that failed is the one it opened rather than one the callback
   began after committing TypeGraph's. `cause` is the failure: the conflict the
   callback threw, or the first error the database reported.
-- `"commit-reply-unread"`: the driver resolved the `COMMIT`, but TypeGraph
-  could not read the database's reply to it where that reply is always
-  readable, so it cannot tell whether the transaction committed or rolled back.
+- `"commit-reply-unread"`: TypeGraph sent the `COMMIT` and has no reply to it,
+  so it cannot tell whether the transaction committed or rolled back. Either the
+  driver resolved without a reply that TypeGraph can read, or the reply was lost
+  and the driver then rejected with another error, such as the failure of its own
+  `ROLLBACK`; `cause` is then the lost reply. A driver that rejects with the lost
+  reply itself has that error passed on.
 
 The outcome is unknown: a native `COMMIT` saved what the callback wrote before
 it, a native `ROLLBACK` discarded it, and statements sent after either ran

@@ -55,6 +55,12 @@
  * not end it: the `COMMIT` after it can succeed and lose its reply, so taking
  * its word would repeat committed writes.
  *
+ * **Once the `COMMIT`'s reply is lost, nothing after it decides the outcome.**
+ * Drizzle sends a `ROLLBACK` then, and rejects with that statement's failure
+ * instead of the lost reply when it fails too. The attempt therefore remembers
+ * that its `COMMIT` went unanswered ({@link CommitReplyWatch.lost}), whichever
+ * error arrives.
+ *
  * **Transaction control through a raw-SQL port is unsupported.** A caller
  * holding a port that forwards its SQL text (`tx.sql`, a
  * `transactionWithNative` callback's handle, a schema write's
@@ -263,6 +269,12 @@ interface CommitReplyWatch {
   claimed: boolean;
   /** That statement's reply, once it settled. */
   reply: CommitReply | undefined;
+  /**
+   * The failure that left the `COMMIT` unanswered: it may have succeeded.
+   * Where the `COMMIT` is out of sight, any answer lost after arming stands
+   * for its own. What the driver does next says nothing about the attempt.
+   */
+  lost: Readonly<{ error: unknown }> | undefined;
 }
 
 /** What one transaction attempt observed on its session. */
@@ -276,11 +288,16 @@ interface AttemptEvidence {
    */
   firstEngineError: unknown;
   /**
-   * The failure the replies say the transaction is aborted by: the first one
-   * since a statement last succeeded, as an aborted transaction accepts
-   * nothing but a rollback. `undefined` once it recovered, and once the answer
-   * to a statement was lost: that statement may have been the rollback to a
-   * savepoint, or the `COMMIT`.
+   * The failure the replies say the transaction is aborted by: the latest one,
+   * other than a refusal because it was already aborted (`25P02`).
+   * One submission can hold several statements and gets a single reply, so a
+   * failure after another may follow a rollback to a savepoint that succeeded.
+   * A failure an aborted transaction gives for a statement's own text takes the
+   * place of the real one here, which can hide a conflict but never invent one:
+   * the engine raises a conflict only by executing, which an aborted
+   * transaction does not. `undefined` once the transaction recovered, and once
+   * the answer to a statement was lost: that statement may have been the
+   * rollback to a savepoint, or the `COMMIT`.
    */
   abortedBy: Readonly<{ conflict: boolean }> | undefined;
   /**
@@ -290,11 +307,6 @@ interface AttemptEvidence {
   concluded: boolean;
   /** Every failure a statement settled with, by identity. */
   readonly failures: WeakSet<object>;
-  /**
-   * The failures that may be the lost answer to the `COMMIT`: an answer went
-   * missing after the attempt was handed to its driver.
-   */
-  readonly lostAfterHandOff: WeakSet<object>;
   /** Whether the attempt's work was done and it was handed back to its driver to commit. */
   handedToDriver: boolean;
   /**
@@ -336,11 +348,21 @@ function commandTagOf(results: unknown): string | undefined {
   return typeof command === "string" ? command : undefined;
 }
 
+/** Records that the `COMMIT` went unanswered, if that is what `error` says. */
+function recordLostCommit(watch: CommitReplyWatch, error: unknown): void {
+  if (leavesStatementOutcomeOpen(error)) watch.lost ??= { error };
+}
+
 function createStatementObserver(
   evidence: AttemptEvidence,
   isConflict: (error: unknown) => boolean,
-  readsClientResult: () => boolean,
+  replySource: () => CommitReplySource,
 ): StatementObserver {
+  // Whether a lost answer after the hand-off is known not to be the `COMMIT`'s:
+  // `handed` sees that one on a readable client, and PGlite rejects with its
+  // failure and sends nothing after it.
+  let commitIsWatched = (): boolean =>
+    replySource() === "client-result" || replySource() === "pglite-protocol";
   return {
     sent() {
       evidence.statements = (evidence.statements ?? 0) + 1;
@@ -349,11 +371,11 @@ function createStatementObserver(
       if (evidence.concluded) return;
       const answerLost = leavesStatementOutcomeOpen(error);
       if (answerLost) evidence.abortedBy = undefined;
+      if (evidence.commitReply.armed && !commitIsWatched()) {
+        recordLostCommit(evidence.commitReply, error);
+      }
       if (typeof error === "object" && error !== null) {
         evidence.failures.add(error);
-        if (answerLost && evidence.commitReply.armed) {
-          evidence.lostAfterHandOff.add(error);
-        }
       }
       if (!carriesEngineSqlState(error)) return;
       if (isMarkerRefusal(evidence, error)) {
@@ -368,7 +390,7 @@ function createStatementObserver(
         evidence.firstEngineError = error;
       }
       if (!answerLost && !isPostgresFailedTransactionError(error)) {
-        evidence.abortedBy ??= { conflict: isConflict(error) };
+        evidence.abortedBy = { conflict: isConflict(error) };
       }
     },
     succeeded() {
@@ -410,10 +432,12 @@ function createStatementObserver(
     },
     handed(statement, result) {
       const watch = evidence.commitReply;
-      if (!watch.armed || watch.claimed || !readsClientResult()) return;
+      if (!watch.armed || watch.claimed) return;
+      if (replySource() !== "client-result") return;
       watch.claimed = true;
       const text = normalizedStatementText(statement);
       if (!(result instanceof Promise)) {
+        commitIsWatched = () => false;
         watch.reply = { statement: text, tag: undefined };
         return;
       }
@@ -423,8 +447,9 @@ function createStatementObserver(
         (value: unknown) => {
           watch.reply = { statement: text, tag: commandTagOf(value) };
         },
-        () => {
+        (error: unknown) => {
           watch.reply = { statement: text, tag: undefined };
+          recordLostCommit(watch, error);
         },
       );
     },
@@ -1130,9 +1155,8 @@ async function createTransactionEvidence(
  *   transaction (`detectedBy: "commit-reply"`);
  * - anything else propagates unchanged.
  *
- * A statement's failure the driver rethrows is no proof of a rollback when it
- * may be the lost answer to the `COMMIT` itself: the transaction may have
- * committed, and that failure propagates as the driver's own error.
+ * Once the answer to the `COMMIT` itself was lost, the transaction may have
+ * committed, and no error proves otherwise ({@link unansweredCommit}).
  *
  * After a port was handed out, no failure may reach a retry loop as
  * retryable: a refusal of an aborted transaction, the driver's substitution or
@@ -1155,13 +1179,13 @@ function attemptFailure(
   const rollback = rollbackFromCommitReply(evidence);
   if (rollback !== undefined) return rollback;
   if (evidence.markerRefused) return transactionEnded(evidence);
-  const isStatementFailure =
+  const { lost } = evidence.commitReply;
+  if (lost !== undefined) return unansweredCommit(evidence, lost.error, error);
+  const substitutedByDriver =
     evidence.handedToDriver &&
     typeof error === "object" &&
     error !== null &&
     evidence.failures.has(error);
-  const substitutedByDriver =
-    isStatementFailure && !evidence.lostAfterHandOff.has(error);
   const reportedByDriver =
     evidence.handedToDriver && isDriverRollbackReport(error);
   const refusedAsAborted =
@@ -1170,7 +1194,7 @@ function attemptFailure(
   // What ended the attempt: the failure its transaction is still aborted by, or
   // the rejection itself. A conflict it recovered from is neither, and neither is
   // one from before a lost answer: nothing says that the transaction stayed
-  // aborted, so the `COMMIT` may have succeeded.
+  // aborted.
   const conflict = evidence.abortedBy?.conflict === true || isConflict(error);
   if (evidence.released) {
     if (refusedAsAborted) {
@@ -1179,7 +1203,7 @@ function attemptFailure(
         conflict,
       );
     }
-    return isStatementFailure || reportedByDriver || isConflict(error) ?
+    return substitutedByDriver || reportedByDriver || isConflict(error) ?
         releasedAttemptFailed(error, conflict)
       : error;
   }
@@ -1188,6 +1212,28 @@ function attemptFailure(
   if (refusedAsAborted)
     return rolledBack(evidence, "refused-statement", conflict);
   return error;
+}
+
+/**
+ * What an attempt whose `COMMIT` went unanswered reports when its driver
+ * rejects with `error`. The `lost` answer itself, or an error that carries it,
+ * says so and propagates. Any other error, such as the failure of the
+ * `ROLLBACK` the driver sent next, would claim a cause that a caller, or the
+ * retry loop, could take for a transaction that saved nothing.
+ */
+function unansweredCommit(
+  evidence: AttemptEvidence,
+  lost: unknown,
+  error: unknown,
+): unknown {
+  if (error === lost && evidence.released) {
+    return releasedAttemptFailed(lost, false);
+  }
+  if ([...errorChain(error)].includes(lost)) return error;
+  return new TransactionOutcomeUnknownError(
+    { reason: "commit-reply-unread", conflict: false },
+    { cause: lost },
+  );
 }
 
 /**
@@ -1285,20 +1331,20 @@ export async function runMarkedPostgresTransaction<T>(
     abortedBy: undefined,
     concluded: false,
     failures: new WeakSet(),
-    lostAfterHandOff: new WeakSet(),
     handedToDriver: false,
     released: false,
     guardedBy: undefined,
     markerRefused: false,
-    commitReply: { armed: false, claimed: false, reply: undefined },
+    commitReply: {
+      armed: false,
+      claimed: false,
+      reply: undefined,
+      lost: undefined,
+    },
   };
   const pglite = getPgliteClient(driver);
   let source: CommitReplySource = "unobserved";
-  const observer = createStatementObserver(
-    evidence,
-    isConflict,
-    () => source === "client-result",
-  );
+  const observer = createStatementObserver(evidence, isConflict, () => source);
   let restoreClient: (() => void) | undefined;
   let stopPgliteWatch: (() => void) | undefined;
   let begunWithMarker: string | undefined;

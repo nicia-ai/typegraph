@@ -3059,7 +3059,10 @@ callback caught it, the first error the database reported. A transaction whose
 the callback recovered from, by rolling back to a savepoint, does not count.
 Neither does one followed by a statement whose reply never arrived, such as a
 client-side timeout or a lost connection: that statement may have been the
-rollback to a savepoint, or the `COMMIT`. `false` therefore does not rule a
+rollback to a savepoint, or the `COMMIT`. When several statements fail, the last
+failure decides, other than a refusal because the transaction was already aborted:
+several statements sent as one text get a single reply, which does not show that
+the first of them recovered the transaction. `false` therefore does not rule a
 conflict out; check what was saved before running the work again. If your
 callback never ends the transaction through `tx.sql`, a conflict means nothing
 was saved, and you can retry it yourself. The same applies to

@@ -2045,10 +2045,13 @@ export type TransactionOutcomeUnknownErrorDetails = Readonly<{
    *   proves that the transaction that failed is the one TypeGraph opened.
    *   (Any other error the callback throws is rejected with as it is: it is
    *   never retried.)
-   * - `"commit-reply-unread"`: the driver resolved the `COMMIT`, but
-   *   TypeGraph could not read the database's reply to it where that reply
-   *   is always readable, so it cannot tell whether the database committed
-   *   or rolled back.
+   * - `"commit-reply-unread"`: TypeGraph sent the `COMMIT` and has no reply
+   *   to it, so it cannot tell whether the database committed or rolled back.
+   *   Either the driver resolved without a reply that TypeGraph can read, or
+   *   the reply was lost and the driver then rejected with another error, such
+   *   as the failure of its own `ROLLBACK`. `cause` is the lost reply in the
+   *   second case. A driver that rejects with the lost reply itself has that
+   *   error passed on.
    */
   reason:
     "transaction-ended" | "native-handle-released" | "commit-reply-unread";
@@ -2059,7 +2062,9 @@ export type TransactionOutcomeUnknownErrorDetails = Readonly<{
    * recovered from, by rolling back to a savepoint, does not count, nor does
    * one followed by a statement whose reply was lost (a client-side timeout, a
    * closed connection): that statement may have been the rollback, or the
-   * `COMMIT`. `false` therefore does not say that there was no conflict. Re-run
+   * `COMMIT`. Of several failures the last one decides, as several statements
+   * sent as one text get a single reply, which does not show that the first of
+   * them recovered the transaction. `false` therefore does not say that there was no conflict. Re-run
    * the whole transaction when this is `true` and its callback sends no `COMMIT`,
    * `ROLLBACK` or `BEGIN` through the native handle: nothing was saved.
    * TypeGraph cannot check that second condition, so it never re-runs such a

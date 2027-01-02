@@ -30,6 +30,16 @@
    was seen before it. The opener's own ROLLBACK, sent once the body rejected,
    clears nothing: what ended the transaction was decided before it.
 
+   One submission can hold several statements and gets one reply, which is a
+   failure when its last statement failed: whether an earlier one recovered the
+   transaction does not show. So the last failure seen decides, not the first. A
+   statement refused for its own text in a transaction that a conflict aborted
+   looks the same, and costs that conflict its mention.
+
+   When the reply to the COMMIT is lost, the driver sends a ROLLBACK (Cleanup),
+   which can fail as well, and may pass that failure on in place of the lost
+   reply. It says nothing of the COMMIT: the outcome stays unknown.
+
    Clients whose COMMIT cannot carry a second statement are not modeled. *)
 CONSTANTS Plant, Mutant
 VARIABLES
@@ -38,16 +48,17 @@ VARIABLES
   abort,      \* the failure that the open transaction is aborted by; kept after
               \* the settlement, as what the transaction ended with
   seen,       \* the failure the replies say the transaction is aborted by
-  unread,     \* a reply was lost
+  unclear,    \* a reply was lost, or a failure seen that did not abort
   ended,      \* the caller sent a COMMIT or ROLLBACK of its own
   phase,
   released,   \* the raw-SQL handle was handed to the caller
   committed,  \* the transaction TypeGraph's COMMIT made durable
   outcome,
-  advice      \* the report says that a conflict ended the transaction
-vars == <<session, marked, abort, seen, unread, ended, phase, released, committed,
-          outcome, advice>>
-history == <<seen, unread, ended, advice>>
+  advice,     \* the report says that a conflict ended the transaction
+  lost        \* the reply to TypeGraph's COMMIT was lost
+vars == <<session, marked, abort, seen, unclear, ended, phase, released, committed,
+          outcome, advice, lost>>
+history == <<seen, unclear, ended, advice, lost>>
 
 Sessions == {"idle", "original", "replacement"}
 \* "rejected" is the callback's own error, which says nothing of the database.
@@ -57,14 +68,16 @@ Failures == {"none", "conflict", "other"}
 TypeOK == /\ session \in Sessions
           /\ marked \in BOOLEAN
           /\ abort \in Failures /\ seen \in Failures
-          /\ unread \in BOOLEAN /\ ended \in BOOLEAN /\ advice \in BOOLEAN
-          /\ phase \in {"new", "body", "checked", "settled"}
+          /\ unclear \in BOOLEAN /\ ended \in BOOLEAN /\ advice \in BOOLEAN
+          /\ lost \in BOOLEAN
+          /\ phase \in {"new", "body", "checked", "cleanup", "settled"}
           /\ released \in BOOLEAN
           /\ committed \in {"none", "original", "replacement"}
           /\ outcome \in Outcomes
 
 Init == /\ session = "idle" /\ marked = FALSE /\ abort = "none"
-        /\ seen = "none" /\ unread = FALSE /\ ended = FALSE /\ advice = FALSE
+        /\ seen = "none" /\ unclear = FALSE /\ ended = FALSE /\ advice = FALSE
+        /\ lost = FALSE
         /\ phase = "new" /\ released = FALSE
         /\ committed = "none" /\ outcome = "none"
 
@@ -72,6 +85,9 @@ aborted == abort # "none"
 
 \* What was seen, once a reply was lost.
 Forgotten == IF Mutant = "keep-unread" THEN seen ELSE "none"
+
+\* What is seen once a submission failed with f.
+Seen(f) == IF Mutant = "first-failure-kept" /\ seen # "none" THEN seen ELSE f
 
 Begin == /\ phase = "new"
          /\ session' = "original" /\ phase' = "body"
@@ -98,7 +114,7 @@ End == /\ CallerActs /\ session # "idle"
        /\ session' = "idle" /\ abort' = "none" /\ seen' = "none"
        /\ ended' = TRUE
        /\ marked' = (marked /\ Mutant = "session-marker")
-       /\ UNCHANGED <<unread, advice, phase, released, committed, outcome>>
+       /\ UNCHANGED <<unclear, advice, lost, phase, released, committed, outcome>>
 
 Replace == /\ CallerActs /\ session = "idle"
            /\ session' = "replacement"
@@ -106,29 +122,44 @@ Replace == /\ CallerActs /\ session = "idle"
 
 Fail == /\ phase = "body" /\ session # "idle" /\ ~aborted
         /\ abort' \in {"conflict", "other"}
-        \* The first failure since a success, as the code keeps it.
-        /\ seen' = IF seen = "none" THEN abort' ELSE seen
-        /\ UNCHANGED <<session, marked, unread, ended, advice, phase, released,
-                       committed, outcome>>
+        /\ seen' = Seen(abort')
+        /\ UNCHANGED <<session, marked, unclear, ended, advice, lost, phase,
+                       released, committed, outcome>>
 
 \* A rollback to a savepoint taken after the marker was planted.
 Recover == /\ phase = "body" /\ session # "idle" /\ aborted
            /\ abort' = "none"
            /\ seen' = IF Mutant = "stale-conflict" THEN seen ELSE "none"
-           /\ UNCHANGED <<session, marked, unread, ended, advice, phase,
+           /\ UNCHANGED <<session, marked, unclear, ended, advice, lost, phase,
                           released, committed, outcome>>
+
+\* One submission that recovers the transaction and then fails.
+RecoverAndFail == /\ phase = "body" /\ session # "idle" /\ aborted
+                  /\ abort' \in {"conflict", "other"}
+                  /\ seen' = Seen(abort')
+                  /\ UNCHANGED <<session, marked, unclear, ended, advice, lost,
+                                 phase, released, committed, outcome>>
+
+\* A statement that an aborted transaction refuses for its text, not for the
+\* abort: a rollback to a savepoint that does not exist.
+Misspell == /\ phase = "body" /\ session # "idle" /\ aborted
+            /\ seen' = Seen("other") /\ unclear' = TRUE
+            /\ UNCHANGED <<session, marked, abort, ended, advice, lost, phase,
+                           released, committed, outcome>>
 
 \* A statement whose reply is lost, for one a client-side timeout: it may have
 \* been the rollback to a savepoint.
 LoseAnswer == /\ phase = "body" /\ session # "idle"
               /\ abort' \in {abort, "none"}
-              /\ seen' = Forgotten /\ unread' = TRUE
-              /\ UNCHANGED <<session, marked, ended, advice, phase, released,
-                             committed, outcome>>
+              /\ seen' = Forgotten /\ unclear' = TRUE
+              /\ UNCHANGED <<session, marked, ended, advice, lost, phase,
+                             released, committed, outcome>>
 
 \* The server's answer to COMMIT alone.
 Commit(checked, replied) ==
-  /\ phase' = "settled" /\ session' = "idle" /\ marked' = FALSE
+  /\ phase' = IF replied THEN "settled" ELSE "cleanup"
+  /\ lost' = ~replied
+  /\ session' = "idle" /\ marked' = FALSE
   /\ committed' = IF session = "idle" \/ aborted THEN "none" ELSE session
   /\ outcome' = IF ~checked THEN "unknown"
                 ELSE IF ~replied
@@ -136,7 +167,7 @@ Commit(checked, replied) ==
                        ELSE "unknown"
                 ELSE IF aborted THEN "rolled-back" ELSE "success"
   /\ seen' = IF replied THEN seen ELSE Forgotten
-  /\ unread' = (unread \/ ~replied)
+  /\ unclear' = (unclear \/ ~replied)
   /\ advice' = (outcome' # "success" /\ seen' = "conflict")
   /\ UNCHANGED <<abort, ended, released>>
 
@@ -144,7 +175,7 @@ Commit(checked, replied) ==
 Refuse == /\ phase' = "settled" /\ session' = "idle"
           /\ marked' = FALSE
           /\ outcome' = "unknown" /\ advice' = (seen = "conflict")
-          /\ UNCHANGED <<abort, seen, unread, ended, released, committed>>
+          /\ UNCHANGED <<abort, seen, unclear, ended, lost, released, committed>>
 
 \* An aborted transaction refuses the guard itself. Before the handle is out
 \* nothing can have ended the transaction, and the COMMIT goes alone.
@@ -158,6 +189,18 @@ Answer(replied) ==
 Settle == phase = "body" /\ Mutant # "apart" /\ Answer(TRUE)
 \* The connection is lost after the server received the COMMIT.
 LoseReply == phase = "body" /\ Mutant # "apart" /\ Answer(FALSE)
+
+\* The driver's own ROLLBACK after the lost reply, which the server can refuse
+\* with a failure of any kind.
+Cleanup == /\ phase = "cleanup" /\ phase' = "settled"
+           /\ \/ UNCHANGED <<seen, outcome, advice>>
+              \/ \E f \in {"conflict", "other"}:
+                   /\ seen' = IF Mutant = "cleanup-advises" THEN f ELSE seen
+                   /\ outcome' = IF Mutant = "cleanup-failure-rolled-back"
+                                 THEN "rolled-back" ELSE outcome
+                   /\ advice' = (seen' = "conflict")
+           /\ UNCHANGED <<session, marked, abort, unclear, ended, released,
+                          committed, lost>>
 
 ApartCheck == /\ Mutant = "apart" /\ phase = "body"
               /\ IF ~released \/ GuardPasses
@@ -182,13 +225,14 @@ RejectRefused ==
   /\ outcome' = IF released THEN "unknown" ELSE "rolled-back"
   /\ seen' = IF Mutant = "cleanup-clears" THEN "none" ELSE seen
   /\ advice' = (seen' = "conflict")
-  /\ UNCHANGED <<abort, unread, ended, released, committed>>
+  /\ UNCHANGED <<abort, unclear, ended, lost, released, committed>>
 
 Done == phase = "settled" /\ UNCHANGED vars
 
 Next == \/ Begin \/ Release \/ LatePlant \/ End \/ Replace \/ Fail
-        \/ Recover \/ LoseAnswer \/ Settle \/ LoseReply \/ ApartCheck
-        \/ ApartCommit \/ Reject \/ RejectRefused \/ Done
+        \/ Recover \/ RecoverAndFail \/ Misspell \/ LoseAnswer \/ Settle
+        \/ LoseReply \/ Cleanup \/ ApartCheck \/ ApartCommit
+        \/ Reject \/ RejectRefused \/ Done
 Spec == Init /\ [][Next]_vars
 
 \* TypeGraph's COMMIT never commits a transaction it did not open.
@@ -202,8 +246,10 @@ KnownOutcome == /\ outcome = "success" => committed = "original"
 AdviceIsSafe == advice /\ ~ended => committed = "none"
 \* The advice names the failure that ended the transaction.
 AdviceNamesTheAbort == advice => abort = "conflict"
-\* A report of a transaction that a conflict ended says so, unless a lost reply
-\* leaves the cause in doubt.
+\* A lost reply to the COMMIT is never reported as an answer to it.
+LostIsUnknown == lost => outcome = "unknown" /\ ~advice
+\* A report of a transaction that a conflict ended says so, unless the replies
+\* leave the cause in doubt.
 AdviceIsComplete ==
-  outcome \in {"rolled-back", "unknown"} /\ abort = "conflict" /\ ~unread => advice
+  outcome \in {"rolled-back", "unknown"} /\ abort = "conflict" /\ ~unclear => advice
 =============================================================================

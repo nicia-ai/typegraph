@@ -17,7 +17,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
-import { sql as nativeSql } from "drizzle-orm";
+import { DrizzleQueryError, sql as nativeSql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { check, conform, type Observation } from "everystate";
 import fc from "fast-check";
@@ -92,7 +92,12 @@ describe.each(DESIGNS)("conflict advice, planted at %s", (design) => {
     { mutant: "keep-unread", invariant: "AdviceIsSafe" },
     { mutant: "keep-unread", invariant: "AdviceNamesTheAbort" },
     { mutant: "cleanup-clears", invariant: "AdviceIsComplete" },
+    { mutant: "first-failure-kept", invariant: "AdviceNamesTheAbort" },
+    { mutant: "first-failure-kept", invariant: "AdviceIsComplete" },
     { mutant: "lost-reply-rolled-back", invariant: "KnownOutcome" },
+    { mutant: "cleanup-failure-rolled-back", invariant: "KnownOutcome" },
+    { mutant: "cleanup-failure-rolled-back", invariant: "LostIsUnknown" },
+    { mutant: "cleanup-advises", invariant: "AdviceIsSafe" },
   ])("$invariant rejects $mutant", ({ mutant, invariant }) => {
     const changed = CONFIGS[design]
       .replace('"none"', JSON.stringify(mutant))
@@ -126,12 +131,20 @@ type Move =
   | "recovered-conflict"
   /** That rollback, and a plain statement, whose reply the client loses. */
   | "recovered-unread"
-  | "unread";
+  | "unread"
+  /** That rollback and a second failure in one submission, which gets one reply. */
+  | "conflict-then-fail"
+  | "fail-then-conflict"
+  /** A statement an aborted transaction refuses for its own text. */
+  | "misspelled";
 
 const FAILURES = {
   fail: "select 1/0",
   conflict: "do $$ begin raise sqlstate '40001'; end $$",
 } as const;
+
+const ROLL_BACK_TO_RECOVERY = `rollback to savepoint ${RECOVERY}`;
+const MISSPELLED = "rollback to savepoint attempt_missing";
 
 type Schedule = Readonly<{
   /** Who hands the raw handle out; `none` never does. */
@@ -162,7 +175,26 @@ type Clients =
    * `pg`, losing the reply to the `COMMIT`, under a Drizzle that rejects with
    * the client's own error, as the releases before its `DrizzleQueryError` do.
    */
-  | "reply-lost";
+  | "reply-lost"
+  /**
+   * The same, and the server refuses the `ROLLBACK` Drizzle then sends, whose
+   * failure Drizzle passes on in place of the lost reply. `wrapped` is the
+   * installed Drizzle, which wraps that failure in an error of its own.
+   */
+  | "cleanup-canceled"
+  | "cleanup-conflict"
+  | "cleanup-conflict-wrapped";
+
+/** What the server answers the driver's `ROLLBACK` after the lost reply with. */
+const CLEANUP_FAILURES: Readonly<Partial<Record<Clients, string>>> = {
+  "cleanup-canceled": "do $$ begin raise sqlstate '57014'; end $$",
+  "cleanup-conflict": FAILURES.conflict,
+  "cleanup-conflict-wrapped": FAILURES.conflict,
+};
+
+function losesReply(clients: Clients): boolean {
+  return clients === "reply-lost" || CLEANUP_FAILURES[clients] !== undefined;
+}
 
 type Run = Readonly<{
   design: (typeof DESIGNS)[number];
@@ -172,6 +204,8 @@ type Run = Readonly<{
   advice: boolean;
   durable: readonly string[];
   guarded: boolean;
+  /** What the transaction rejected with. */
+  failure: unknown;
 }>;
 
 /** Marks a statement whose reply the client reports as timed out. */
@@ -215,7 +249,7 @@ function adviceOf(failure: unknown): boolean {
   );
 }
 
-/** Drizzle on `pool`, rejecting a transaction with the lost reply by identity. */
+/** Drizzle on `pool`, rejecting a transaction with the client's own error. */
 function openRethrowingDatabase(pool: Pool): ReturnType<typeof drizzle> {
   const database = drizzle(pool);
   const transaction = database.transaction.bind(database);
@@ -224,9 +258,7 @@ function openRethrowingDatabase(pool: Pool): ReturnType<typeof drizzle> {
       try {
         return await transaction(...args);
       } catch (error) {
-        throw error instanceof Error && error.cause === LOST_REPLY ?
-            LOST_REPLY
-          : error;
+        throw error instanceof DrizzleQueryError ? error.cause : error;
       }
     },
   });
@@ -234,7 +266,11 @@ function openRethrowingDatabase(pool: Pool): ReturnType<typeof drizzle> {
 }
 
 /** A pool of one connection whose statements `observe` sees in wire order. */
-function openPool(clients: Clients, observe: (text: string) => void): Pool {
+function openPool(
+  clients: Clients,
+  observe: (text: string, afterLostReply: boolean) => void,
+): Pool {
+  let replyLost = false;
   const pool = new Pool({ connectionString: TEST_DATABASE_URL, max: 1 });
   pool.on("error", ignored);
   const connect = pool.connect.bind(pool) as () => Promise<Client>;
@@ -249,9 +285,12 @@ function openPool(clients: Clients, observe: (text: string) => void): Pool {
         writable: true,
         value: (statement: unknown, ...rest: unknown[]): unknown => {
           const text = textOf(statement);
-          observe(text);
+          observe(text, replyLost);
           if (clients === "guard-cut" && GUARDED_COMMIT.test(text))
             return query("commit");
+          const cleanupFailure = CLEANUP_FAILURES[clients];
+          if (replyLost && cleanupFailure !== undefined)
+            return query(cleanupFailure);
           const result = query(statement, ...rest);
           if (text.includes(UNREAD)) {
             const timedOut = (): never => {
@@ -259,8 +298,9 @@ function openPool(clients: Clients, observe: (text: string) => void): Pool {
             };
             return (result as Promise<unknown>).then(timedOut, timedOut);
           }
-          return clients === "reply-lost" && /(^|; )commit$/i.test(text) ?
+          return losesReply(clients) && /(^|; )commit$/i.test(text) ?
               (result as Promise<unknown>).then(() => {
+                replyLost = true;
                 throw LOST_REPLY;
               })
             : result;
@@ -310,9 +350,14 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
   }
 
   /** One statement, in the order the connection is handed them. */
-  function observe(text: string): void {
-    if (settled) return;
+  function observe(text: string, afterLostReply: boolean): void {
     const lower = text.toLowerCase();
+    if (afterLostReply) {
+      expect(lower).toBe("rollback");
+      trace.push({ action: "Cleanup" });
+      return;
+    }
+    if (settled) return;
     if (lower.startsWith(CALLER)) {
       const unread = lower.includes(UNREAD);
       const move = lower.slice(CALLER.length).replace(UNREAD, "").trim();
@@ -337,11 +382,20 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
         openRow ??= /'(.+)'/.exec(move)?.[1];
       } else if (move === `savepoint ${RECOVERY}`) {
         if (session !== "idle" && aborted === undefined) recoverable = true;
-      } else if (move === `rollback to savepoint ${RECOVERY}`) {
+      } else if (move.startsWith(ROLL_BACK_TO_RECOVERY)) {
         const wasAborted = aborted !== undefined;
+        const failing = move.slice(ROLL_BACK_TO_RECOVERY.length);
         if (recoverable) aborted = undefined;
         if (unread) loseAnswer();
-        else if (recoverable && wasAborted) trace.push({ action: "Recover" });
+        else if (!wasAborted) return;
+        else if (!recoverable) trace.push({ action: "Misspell" });
+        else if (failing === "") trace.push({ action: "Recover" });
+        else {
+          aborted = failing === `; ${FAILURES.conflict}` ? "conflict" : "other";
+          trace.push({ action: "RecoverAndFail", state: { abort: aborted } });
+        }
+      } else if (move === MISSPELLED && aborted !== undefined) {
+        trace.push({ action: "Misspell" });
       } else if (session !== "idle" && aborted === undefined) {
         aborted = move === FAILURES.conflict ? "conflict" : "other";
         trace.push({ action: "Fail", state: { abort: aborted } });
@@ -354,7 +408,7 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
       trace.push({ action: "Begin", state: { marked: design === "begin" } });
     } else if (/(^|; )commit$/.test(lower)) {
       guarded = lower !== "commit";
-      settle(clients === "reply-lost" ? "LoseReply" : "Settle");
+      settle(losesReply(clients) ? "LoseReply" : "Settle");
     } else if (lower.startsWith(MARKER_READ)) {
       markerRead = true;
     } else if (lower === "rollback") {
@@ -369,7 +423,9 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
 
   const pool = openPool(clients, observe);
   const backend = createPostgresBackend(
-    clients === "reply-lost" ? openRethrowingDatabase(pool) : drizzle(pool),
+    losesReply(clients) && clients !== "cleanup-conflict-wrapped" ?
+      openRethrowingDatabase(pool)
+    : drizzle(pool),
   );
 
   function send(handle: Readonly<{ execute: (query: never) => unknown }>) {
@@ -402,13 +458,26 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
       move === "recovered-conflict" ||
       move === "recovered-unread"
     ) {
-      const rollback = `rollback to savepoint ${RECOVERY}`;
       return [
         `savepoint ${RECOVERY}`,
         FAILURES[move === "recovered-fail" ? "fail" : "conflict"],
-        move === "recovered-unread" ? `${UNREAD} ${rollback}` : rollback,
+        move === "recovered-unread" ?
+          `${UNREAD} ${ROLL_BACK_TO_RECOVERY}`
+        : ROLL_BACK_TO_RECOVERY,
       ];
     }
+    if (move === "conflict-then-fail" || move === "fail-then-conflict") {
+      const [first, second] =
+        move === "conflict-then-fail" ?
+          ([FAILURES.conflict, FAILURES.fail] as const)
+        : ([FAILURES.fail, FAILURES.conflict] as const);
+      return [
+        `savepoint ${RECOVERY}`,
+        first,
+        `${ROLL_BACK_TO_RECOVERY}; ${second}`,
+      ];
+    }
+    if (move === "misspelled") return [MISSPELLED];
     return [move === "fail" || move === "conflict" ? FAILURES[move] : move];
   }
 
@@ -482,7 +551,7 @@ async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
   const advice = adviceOf(failure);
   const settlement = requireDefined(trace.pop());
   trace.push({ ...settlement, state: { outcome, committed, advice } });
-  return { design, trace, outcome, advice, durable, guarded };
+  return { design, trace, outcome, advice, durable, guarded, failure };
 }
 
 function verdictOf(run: Run): ReturnType<typeof conform> {
@@ -577,6 +646,25 @@ const NAMED: readonly Readonly<{
   {
     name: "does not either when the reply to that recovery was lost",
     schedule: { ...COMPLIANT, moves: ["recovered-unread", "fail"] },
+    outcome: "unknown",
+    durable: [],
+  },
+  {
+    name: "does not when one submission recovered from the conflict and then failed",
+    schedule: { ...COMPLIANT, moves: ["conflict-then-fail"] },
+    outcome: "unknown",
+    durable: [],
+  },
+  {
+    name: "says so when one submission recovered from a failure and then met a conflict",
+    schedule: { ...COMPLIANT, moves: ["fail-then-conflict"] },
+    outcome: "unknown",
+    advice: true,
+    durable: [],
+  },
+  {
+    name: "does not when a statement after the conflict was refused for its own text",
+    schedule: { ...COMPLIANT, moves: ["conflict", "misspelled"] },
     outcome: "unknown",
     durable: [],
   },
@@ -676,6 +764,34 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       },
     );
 
+    // Drizzle passes on the failure of its ROLLBACK, not the lost reply.
+    it.each([
+      { clients: "cleanup-canceled", route: "none" },
+      { clients: "cleanup-canceled", route: "native" },
+      { clients: "cleanup-conflict", route: "none" },
+      { clients: "cleanup-conflict", route: "native" },
+      { clients: "cleanup-conflict-wrapped", route: "none" },
+      { clients: "cleanup-conflict-wrapped", route: "native" },
+    ] as const)(
+      "keeps the outcome unknown when the cleanup after the lost reply fails too ($clients, raw handle: $route)",
+      async ({ clients, route }) => {
+        const schedule: Schedule = { ...COMPLIANT, route };
+        const run = await exercise(schedule, clients);
+        expect(run.trace.at(-1)).toMatchObject({ action: "Cleanup" });
+        expect(run).toMatchObject({
+          outcome: "unknown",
+          advice: false,
+          durable: ["original"],
+        });
+        expect(run.failure).toBeInstanceOf(TransactionOutcomeUnknownError);
+        expect(run.failure).toMatchObject({
+          cause: LOST_REPLY,
+          details: { reason: "commit-reply-unread", conflict: false },
+        });
+        expectConforms(schedule, clients, run);
+      },
+    );
+
     it("rejects the recording of a client whose guard was cut", async () => {
       const run = await exercise(REPLACED, "guard-cut");
       expect(run.durable).toEqual(["replacement 1"]);
@@ -698,6 +814,9 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
                 "recovered-conflict",
                 "recovered-unread",
                 "unread",
+                "conflict-then-fail",
+                "fail-then-conflict",
+                "misspelled",
               ),
               { maxLength: 4 },
             ),
@@ -741,10 +860,10 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       }
     }, 120_000);
 
-    it("rejects as the separate check does when the connection closed before the commit", async () => {
+    it("rejects when the connection closed before the commit, and says so once the commit was sent", async () => {
       const admin = new Client({ connectionString: TEST_DATABASE_URL });
       await admin.connect();
-      const failures: string[] = [];
+      const failures: unknown[] = [];
       try {
         await admin.query(`TRUNCATE ${TABLE}`);
         for (const clients of ["fusing", "opaque"] as const) {
@@ -764,13 +883,15 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
             })
             .then(
               () => failures.push("committed"),
-              (error: unknown) => failures.push((error as Error).message),
+              (error: unknown) => failures.push(error),
             );
           await pool.end();
         }
-        expect(failures).toHaveLength(2);
-        expect(failures[0]).not.toBe("committed");
-        expect(failures[0]).toBe(failures[1]);
+        // Where the check goes ahead of the COMMIT, it fails and none is sent.
+        expect(failures).toMatchObject([
+          { details: { reason: "commit-reply-unread", conflict: false } },
+          { message: expect.stringContaining("rollback") as unknown },
+        ]);
         const { rowCount } = await admin.query(`SELECT 1 FROM ${TABLE}`);
         expect(rowCount).toBe(0);
       } finally {
