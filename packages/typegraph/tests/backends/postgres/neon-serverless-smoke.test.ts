@@ -90,7 +90,7 @@ describe("Drizzle Postgres adapter on @neondatabase/serverless", () => {
     expect(queryFunction).toHaveBeenCalledTimes(1);
     expect(queryFunction).toHaveBeenCalledWith(
       expect.objectContaining({
-        name: expect.stringMatching(/^tg_\d+$/) as unknown,
+        name: expect.stringMatching(/^tg_[0-9a-f]{32}_\d+$/) as unknown,
         text: "SELECT $1::int AS result",
         values: [1],
       }),
