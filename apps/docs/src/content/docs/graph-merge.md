@@ -2244,6 +2244,12 @@ Because the graph is unknown when the backend is allocated:
 schema ([One schema per allocation](#one-schema-per-allocation)); a pooled
 connection's own `search_path` does not decide where anything is created.
 
+### DoltLite working copies
+
+On the experimental DoltLite backend, `doltliteWorkingCopyStrategy()` makes the working copy on a
+DoltLite branch of the same file, without copying the data. See
+[Commit, branch, and merge](/backend-setup#commit-branch-and-merge).
+
 ### Forked working copies
 
 A second bundled strategy, `forkedWorkingCopyStrategy<G, TFork>({ fork, connect })`,

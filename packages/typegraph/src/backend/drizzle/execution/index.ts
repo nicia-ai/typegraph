@@ -56,6 +56,7 @@ export {
   getDurableObjectStorageClient,
   isBetterSqlite3Client,
   isBunSqliteClient,
+  isDoltliteClient,
   isSqlJsClient,
   lendSqliteAdapter,
   ORDERED_AGGREGATE_PROBE_SQL,

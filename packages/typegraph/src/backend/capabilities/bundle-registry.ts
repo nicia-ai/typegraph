@@ -977,8 +977,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   assertBaseSchemaCurrent: {
     kind: "reasoned",
     reason:
-      "SELECT-only sibling of base adoption, consulted by verified and graph-template entry points plus recorded pruning and the managed libSQL installation postcondition so incompatible storage fails before use. Custom backends may omit it only when they own base-schema compatibility themselves; lookup preserves the legacy no-gate contract, while pruning explicitly refuses a missing lifecycle assertion.",
-    accesses: 5,
+      "SELECT-only sibling of base adoption, consulted by verified and graph-template entry points plus recorded pruning, the managed libSQL installation postcondition and a read-only DoltLite open so incompatible storage fails before use. Custom backends may omit it only when they own base-schema compatibility themselves; lookup preserves the legacy no-gate contract, while pruning explicitly refuses a missing lifecycle assertion.",
+    accesses: 6,
   },
   ensureEdgeMatchIdentityStorage: {
     kind: "reasoned",
@@ -1007,8 +1007,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   bootstrapTables: {
     kind: "reasoned",
     reason:
-      "One-shot provisioning hook consulted by createStore and the managed libSQL legacy fallback before any capability question exists; it has no operation that could refuse or degrade.",
-    accesses: 4,
+      "One-shot provisioning hook consulted by createStore, the managed libSQL legacy fallback, and the managed DoltLite factory before any capability question exists; it has no operation that could refuse or degrade.",
+    accesses: 5,
   },
   tableNames: {
     kind: "reasoned",

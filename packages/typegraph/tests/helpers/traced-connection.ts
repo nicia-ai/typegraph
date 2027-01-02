@@ -163,14 +163,28 @@ async function bootstrapEach(
   }
 }
 
-/** better-sqlite3: one in-memory database handle. */
+/** A synchronous SQLite client and the Drizzle handle over it. */
+type SynchronousSqliteDatabase = Readonly<{
+  client: Database.Database;
+  db: BetterSQLite3Database;
+}>;
+
+function openBetterSqlite3Database(): SynchronousSqliteDatabase {
+  const client = new Database(":memory:");
+  return { client, db: drizzleBetterSqlite(client) };
+}
+
+/**
+ * One in-memory database handle: better-sqlite3's, or a client with its API
+ * that the lane opens itself.
+ */
 export async function openTracedSqliteConnection(
   tableNameSets: readonly TracedTableNames[],
+  open: () => SynchronousSqliteDatabase = openBetterSqlite3Database,
 ): Promise<TracedConnection> {
-  const client = new Database(":memory:");
+  const { client, db } = open();
   const log = statementLog();
   recordSqliteDriver(client, log.sink, noFault);
-  const db = drizzleBetterSqlite(client);
   const backends = tableNameSets.map(
     (names) =>
       createSqliteBackend(db, {

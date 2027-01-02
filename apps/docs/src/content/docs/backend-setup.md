@@ -1,10 +1,10 @@
 ---
 title: Backend Setup
-description: Configure SQLite and PostgreSQL backends for TypeGraph
+description: Configure SQLite, PostgreSQL, PGlite, and experimental DoltLite backends for TypeGraph
 ---
 
 TypeGraph stores graph data in your existing relational database using Drizzle ORM adapters.
-This guide covers setting up SQLite, PostgreSQL, and PGlite backends.
+This guide covers setting up SQLite, PostgreSQL, PGlite, and the experimental [DoltLite](#doltlite-experimental) backend.
 
 :::note[Custom indexes]
 TypeGraph migrations create the core tables and built-in indexes. For application-specific indexes
@@ -406,6 +406,148 @@ The caller retains ownership of the client and is responsible for closing it.
 ```typescript
 async function createLibsqlBackend(client: Client, options?: { tables?: SqliteTables }): Promise<{ backend: GraphBackend; db: LibSQLDatabase }>;
 ```
+
+## DoltLite (experimental)
+
+[DoltLite](https://github.com/dolthub/doltlite) is an embedded database that reads and writes SQLite
+SQL and adds version control in the manner of Git: commits, branches, and a log, all in one local
+file. TypeGraph runs on it through the SQLite dialect, so queries, schema migrations, identity,
+fulltext search, recorded history, and the revision journal behave as they do on SQLite.
+
+:::caution[Experimental]
+The DoltLite backend is outside the [semver-covered application API](/backend-authoring#stability):
+its two entrypoints may change in a minor release. While the backend is experimental, only the latest
+DoltLite release at the time of a TypeGraph release is supported, and the minimum can rise in any
+release.
+:::
+
+### Install DoltLite and create a store
+
+DoltLite runs in Node.js. Install its package next to TypeGraph and Drizzle:
+
+```bash
+npm install @nicia-ai/typegraph zod drizzle-orm @dolthub/doltlite@^0.51.21
+```
+
+`createDoltliteStore` opens the file, creates or upgrades its tables, and returns a typed Store:
+
+```typescript
+import { z } from "zod";
+import { defineGraph, defineNode } from "@nicia-ai/typegraph";
+import { createDoltliteStore } from "@nicia-ai/typegraph/doltlite";
+
+const Person = defineNode("Person", {
+  schema: z.object({ name: z.string() }),
+});
+const graph = defineGraph({
+  id: "people",
+  nodes: { Person: { type: Person } },
+  edges: {},
+});
+
+const store = await createDoltliteStore(graph, { path: "./people.db" });
+
+await store.nodes.Person.create({ name: "Alice" });
+await store.close();
+```
+
+Without `path`, the database is private and in memory. `path` is a file system path, not a SQLite
+`file:` URI. `branch` opens an existing DoltLite branch instead of the default one. `store` and
+`schemaManagement` take the same options as the other
+[managed Stores](#managed-store-entrypoints).
+
+`openMode: "read-only"` opens an existing file, refuses every write, and checks the schema instead of
+migrating it. It refuses a file that an older TypeGraph release created with
+`BaseSchemaMigrationError`, until a writable open has upgraded it.
+
+`drizzle-orm` and `@dolthub/doltlite` are optional peer dependencies. When one is missing,
+`createDoltliteStore` rejects with a `ConfigurationError` (`MISSING_PEER_DEPENDENCY`) that names the
+install command.
+
+### Commit, branch, and merge
+
+`commitDoltlite` records the current state of the file as a DoltLite commit. `branch()` with
+`doltliteWorkingCopyStrategy()` makes a working copy on a DoltLite branch, without copying the data,
+and `merge()` brings its changes back. Both helpers come from the Drizzle adapter entrypoint:
+
+```typescript
+import { z } from "zod";
+import { defineGraph, defineNode } from "@nicia-ai/typegraph";
+import {
+  commitDoltlite,
+  doltliteWorkingCopyStrategy,
+} from "@nicia-ai/typegraph/adapters/drizzle/doltlite";
+import { createDoltliteStore } from "@nicia-ai/typegraph/doltlite";
+import { asBranchId, branch, merge, unwrap } from "@nicia-ai/typegraph/graph-merge";
+
+const Person = defineNode("Person", {
+  schema: z.object({ name: z.string() }),
+});
+const graph = defineGraph({
+  id: "people",
+  nodes: { Person: { type: Person } },
+  edges: {},
+});
+
+const store = await createDoltliteStore(graph, {
+  path: "./people.db",
+  store: { history: true, revisionTracking: true },
+});
+const bob = await store.nodes.Person.create({ name: "Bob" });
+
+const commitHash = commitDoltlite(store, "Add Bob");
+console.log(commitHash);
+
+const draft = unwrap(
+  await branch(
+    store,
+    // Not called: the strategy below makes the working copy.
+    () => Promise.reject(new Error("unused")),
+    { id: asBranchId("draft") },
+    doltliteWorkingCopyStrategy<typeof graph>(),
+  ),
+);
+try {
+  await draft.store.nodes.Person.update(bob.id, { name: "Robert" });
+  unwrap(await merge(store, [draft]));
+} finally {
+  await draft.close();
+}
+
+const merged = await store.nodes.Person.getById(bob.id);
+console.log(merged?.name); // "Robert"
+await store.close();
+```
+
+- A commit covers the whole file on its branch, including other graphs in it. `commitDoltlite` refuses
+  to run inside an open transaction.
+- A working copy needs a file, not an in-memory database. Creating one makes a commit first. Closing
+  it deletes its DoltLite branch.
+- `merge()` is TypeGraph's own [graph merge](/graph-merge). Do not use DoltLite's `dolt_merge()` on a
+  TypeGraph database: it does not combine the recorded history of two branches.
+
+`createDoltliteBackend` from the same entrypoint returns the backend together with its Drizzle
+database and the DoltLite connection. That entrypoint loads Drizzle when it is imported, so a missing
+`drizzle-orm` surfaces as the raw module-resolution error (`npm install drizzle-orm`).
+
+### DoltLite limits
+
+- **Vectors are exact only.** Declare an embedding as `embedding(dimensions, { indexType: "none" })`.
+  Any other index type, including the default, is refused, and so are `inner_product` and `efSearch`.
+  `vector: false` turns vector storage off.
+- **One writer at a time**, across all branches of the file. Another writer fails at once with a busy
+  error, because `busyTimeoutMs` defaults to `0`. Retry it in a new transaction.
+- **No native row merge.** See above.
+- **DoltLite's own commands skip TypeGraph's checks.** A raw `dolt_commit()` inside a transaction
+  commits that transaction.
+- **Erased data stays in earlier commits.** [`store.erase()`](/schemas-stores#storeerasereferences)
+  does not rewrite DoltLite commits. [Erasing Data](/erasing-data#doltlite) has the steps that do.
+- **No `"existing"` open mode.** `openMode` is `"create"` (the default) or `"read-only"`.
+- **Windows and browsers are not validated.**
+- **Backups** must copy the DoltLite file itself. SQLite's backup tools do not carry its commits.
+
+In the [parity tables](#sqlite--postgresql-parity), DoltLite follows the SQLite column. Its
+vector strategy is `doltlite-vec1`, listed there by name where it differs.
 
 ## PostgreSQL
 
@@ -1791,6 +1933,8 @@ own the connection, provision its schema, and return the complete typed Store:
   native better-sqlite3 addon
 - `@nicia-ai/typegraph/postgres/pglite` — in-process PostgreSQL through
   PGlite's WebAssembly runtime
+- `@nicia-ai/typegraph/doltlite` — in-process [DoltLite](#doltlite-experimental),
+  experimental and not covered by semver
 
 ```typescript
 import { createLocalSqliteStore } from "@nicia-ai/typegraph/sqlite/local";
@@ -1811,11 +1955,11 @@ unused database drivers.
 PGlite vector support is enabled by default and loads the optional
 `@electric-sql/pglite-pgvector` package. Install that package when using vector
 fields, or pass `{ vector: false }` as above for a smaller non-vector setup.
-Both managed entrypoints also accept `fulltext: false`, which skips the
+All managed entrypoints also accept `fulltext: false`, which skips the
 fulltext table at bootstrap and returns a backend with no
 `capabilities.fulltext`.
 
-Both factories accept `store` and `schemaManagement` groups, so the managed
+The factories accept `store` and `schemaManagement` groups, so the managed
 path supports the same hooks, history/revision tracking, custom SQL schema,
 query defaults, and migration policy as `createStoreWithSchema`:
 
@@ -1841,7 +1985,7 @@ const store = await createLocalSqliteStore(graph, {
 When a custom SQL schema is supplied, the managed factory provisions those
 same physical table names; no separate Drizzle table configuration is needed.
 
-`drizzle-orm` is an optional peer dependency for these two managed
+`drizzle-orm` is an optional peer dependency for these managed
 entrypoints: they load it only when their factory is called and, when it is
 absent, reject with a typed `ConfigurationError` (`MISSING_PEER_DEPENDENCY`)
 naming the package and the install command (`npm install drizzle-orm`) rather
@@ -1863,6 +2007,8 @@ TypeGraph exposes Drizzle adapters through public entrypoints:
 - `@nicia-ai/typegraph/adapters/drizzle/postgres` — PostgreSQL adapter (any Drizzle Postgres driver)
 - `@nicia-ai/typegraph/adapters/drizzle/postgres/working-copy` — PostgreSQL table-backed working-copy manager
 - `@nicia-ai/typegraph/adapters/drizzle/postgres/pglite` — Batteries-included PGlite (Postgres-in-WASM) wrapper
+- `@nicia-ai/typegraph/adapters/drizzle/doltlite` — [DoltLite](#doltlite-experimental) backend with its commit and
+  working-copy helpers (experimental, not covered by semver)
 - `@nicia-ai/typegraph/adapters/drizzle/engine` — `createSqlBackend`, `deriveEngineProfile`, the bundled builders, `SqlEngineProfile`
   (backend authoring surface, not covered by semver; see [Stability](/backend-authoring#stability))
 
@@ -3345,11 +3491,11 @@ TypeGraph choosing separate query semantics per backend:
 | ------------------------------------------------------ | ------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
 | Case folding beyond ASCII in `ilike`, `contains`, `startsWith`, `endsWith` | ASCII only (Unicode if the ICU extension is loaded) | Per the database's `LC_CTYPE`: Unicode under a UTF-8 locale, ASCII only under `C` | A non-ASCII letter matches only its own case. `like` is case-sensitive on both. |
 | Whole-graph temporary-table analytics                  | ✓ standard connections / ✗ D1 and Durable Objects | ✓ connection-based drivers / ✗ `neon-http` | Throws `UnsupportedBackendCapabilityError`; traversal algorithms with an inline engine fall back automatically            |
-| Vector metric `inner_product`                          | ✗                                                 | ✓                                          | Rejected at compile time on SQLite (`sqlite-vec`/`libsql-native` expose `cosine` + `l2`; `pgvector` adds `inner_product`) |
-| Vector index type `ivfflat`                            | ✗                                                 | ✓                                          | Index declaration is **skipped** on SQLite (`indexTypes`: `hnsw`/`none` vs `hnsw`/`ivfflat`/`none`)                       |
+| Vector metric `inner_product`                          | ✗                                                 | ✓                                          | Rejected at compile time on SQLite (`sqlite-vec`/`libsql-native`/`doltlite-vec1` expose `cosine` + `l2`; `pgvector` adds `inner_product`) |
+| Vector index type `ivfflat`                            | ✗                                                 | ✓                                          | Index declaration is **skipped** on SQLite (`indexTypes`: `hnsw`/`none` vs `hnsw`/`ivfflat`/`none`). `doltlite-vec1` has only `none` and **refuses** any other type |
 | Declared index over a date property (`capabilities.dateIndexExpressions`) | ✓ | ✓ every driver | Serves the same queries with the same results for every date the store writes. On PostgreSQL the index covers only the kind it is declared on, and a stored date without a UTC offset (possible only in rows an older release or raw SQL wrote) is refused with a database error instead of being read in the session time zone; see [Indexes](/performance/indexes#limitations). A custom backend that declares `false` refuses the declaration with `UnsupportedBackendCapabilityError` (`details.capability` `dateIndexExpressions`, with `kind`, `indexName`, `field` and `position`) before any DDL |
-| Filtered approximate search **guarantees** a full page | ✓ `sqlite-vec` / ✗ `libsql-native`                | ✗ (`pgvector` recovers, but is bounded)    | Only `sqlite-vec` guarantees it; the others can return **fewer than `limit`** rows under heavy filtering — see below      |
-| Repeatable approximate search (`vector.repeatableApproximateSearch`) | ✓ `sqlite-vec` (`holds: "always"`) / ✗ `libsql-native` | ✓ (`pgvector`, `holds: "for-unchanged-plan"`: hold the vector indexes, planner statistics and planner and index search settings constant between pages) | libSQL's DiskANN starts each search from a random node, so an approximate `execute()` can return different neighbors on an unchanged database. `paginate()`, `page()` and `stream()` refuse an approximate search there, including one inside a subquery of the paged query, with `UnsupportedBackendCapabilityError` (`details.capability` `vector.repeatableApproximateSearch`); exact search pages on every backend |
+| Filtered approximate search **guarantees** a full page | ✓ `sqlite-vec`, `doltlite-vec1` / ✗ `libsql-native` | ✗ (`pgvector` recovers, but is bounded)    | Only `sqlite-vec` and the exact `doltlite-vec1` guarantee it; the others can return **fewer than `limit`** rows under heavy filtering — see below      |
+| Repeatable approximate search (`vector.repeatableApproximateSearch`) | ✓ `sqlite-vec`, `doltlite-vec1` (`holds: "always"`) / ✗ `libsql-native` | ✓ (`pgvector`, `holds: "for-unchanged-plan"`: hold the vector indexes, planner statistics and planner and index search settings constant between pages) | libSQL's DiskANN starts each search from a random node, so an approximate `execute()` can return different neighbors on an unchanged database. `paginate()`, `page()` and `stream()` refuse an approximate search there, including one inside a subquery of the paged query, with `UnsupportedBackendCapabilityError` (`details.capability` `vector.repeatableApproximateSearch`); exact search pages on every backend |
 | Per-query fulltext `language` override                 | ✗                                                 | ✓                                          | Throws on SQLite — FTS5's tokenizer is fixed at table-create time; `tsvector` accepts a regconfig per query               |
 | HNSW `efSearch` query tuning                           | ✗                                                 | ✓ transactional HNSW drivers               | Refused, never ignored: `UnsupportedBackendCapabilityError` with `details.capability` `vector.searchFrontierTuning` on **any** SQLite backend (vector and hybrid alike — neither `sqlite-vec`'s `vec0` KNN nor `libsql-native`'s DiskANN has a per-search frontier), and on transaction-less Postgres or a non-HNSW slot |
 | Bounded planner-statistics sampling                    | ✓ standard connections / ✗ D1 and Durable Objects | Native `ANALYZE` sampling                  | Restricted SQLite skips `analysis_limit` but still attempts scoped `ANALYZE`. Performance only — same results             |
@@ -3384,7 +3530,7 @@ Identity support also has a **driver** dimension inside each dialect:
 
 | Driver                                                       | Atomic identity support | Behavior                                                                                                            |
 | ------------------------------------------------------------ | ----------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| Managed SQLite, libSQL, Durable Objects                      | ✓                       | Full profile                                                                                                        |
+| Managed SQLite, DoltLite, libSQL, Durable Objects            | ✓                       | Full profile                                                                                                        |
 | PostgreSQL `node-postgres`, `postgres-js`, neon-serverless, PGlite | ✓                  | Full profile; identity-affecting writes serialize per graph, limiting each graph to one identity writer at a time   |
 | Cloudflare D1                                                | ✗                       | Enabled graphs fail at store construction with `ConfigurationError` details code `IDENTITY_REQUIRES_ATOMIC_BACKEND` |
 | `drizzle-orm/neon-http`                                      | ✗                       | Same fail-fast error; identity-disabled graphs retain the ordinary single-statement path                            |

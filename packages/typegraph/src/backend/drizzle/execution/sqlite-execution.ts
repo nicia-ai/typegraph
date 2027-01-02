@@ -657,6 +657,21 @@ export function isBunSqliteClient(client: unknown): boolean {
 }
 
 /**
+ * Whether a driver client is a DoltLite `DatabaseSync` (`@dolthub/doltlite`).
+ *
+ * ONE synchronous connection, like better-sqlite3. The class mirrors
+ * `node:sqlite` and adds the version-control methods, which no other SQLite
+ * client has and which are therefore the evidence here.
+ */
+export function isDoltliteClient(client: unknown): boolean {
+  const candidate = preparingClient(client);
+  return (
+    candidate !== undefined &&
+    hasMethods(candidate, ["exec", "doltCommit", "doltBranch", "doltCheckout"])
+  );
+}
+
+/**
  * Whether a driver client is a `sql.js` `Database` — what
  * `drizzle-orm/sql-js` takes as its client.
  *
@@ -690,7 +705,7 @@ export function isSqlJsClient(client: unknown): boolean {
  * falls back to the Drizzle path and works instead of failing — the abstention
  * is what makes the advertised sql.js support real. Every other
  * prepare-capable client returns statements with `all()` (better-sqlite3,
- * bun:sqlite).
+ * bun:sqlite, DoltLite).
  */
 function resolveSqliteClient(
   db: AnySqliteDatabase,

@@ -26,6 +26,7 @@ import { repositoryRoot } from "../scripts/drizzle-claim-inventory";
 import { classifyEntrypoints } from "../scripts/drizzle-reachability-scan";
 import { ConfigurationError } from "../src";
 import {
+  DOLTLITE_INSTALL_SPECIFIER,
   isMissingDrizzlePeerError,
   loadDrizzleBackedModule,
   MISSING_PEER_INSTALL_COMMAND,
@@ -142,6 +143,49 @@ describe("missing-peer-ledger", () => {
       expect(configurationError.message).toContain("drizzle-orm");
       expect(configurationError.message).toContain("npm install drizzle-orm");
       expect(configurationError.cause).toBe(cause);
+    });
+
+    it("refuses a missing DoltLite with a command that installs a supported version", async () => {
+      const cause = moduleError(
+        "ERR_MODULE_NOT_FOUND",
+        "Cannot find package '@dolthub/doltlite' imported from /x/dist/store-impl.js",
+      );
+      await expect(
+        loadDrizzleBackedModule("./doltlite", rejectWith(cause), {
+          "@dolthub/doltlite": DOLTLITE_INSTALL_SPECIFIER,
+        }),
+      ).rejects.toMatchObject({
+        message: expect.stringContaining(
+          `npm install ${DOLTLITE_INSTALL_SPECIFIER}`,
+        ) as unknown,
+        details: {
+          code: "MISSING_PEER_DEPENDENCY",
+          package: "@dolthub/doltlite",
+        },
+      });
+
+      // A caret on 0.x.y stops before 0.(x+1).0, as the peer range does.
+      const minimum = DOLTLITE_INSTALL_SPECIFIER.replace(
+        "@dolthub/doltlite@^",
+        "",
+      );
+      const packageJson = JSON.parse(
+        fs.readFileSync(
+          path.join(repositoryRoot(), "packages/typegraph/package.json"),
+          "utf8",
+        ),
+      ) as Readonly<{ peerDependencies: Readonly<Record<string, string>> }>;
+      expect(packageJson.peerDependencies["@dolthub/doltlite"]).toBe(
+        `>=${minimum} <0.52.0`,
+      );
+      for (const documentedFile of [
+        "packages/typegraph/README.md",
+        "apps/docs/src/content/docs/backend-setup.md",
+      ]) {
+        expect(
+          fs.readFileSync(path.join(repositoryRoot(), documentedFile), "utf8"),
+        ).toContain(DOLTLITE_INSTALL_SPECIFIER);
+      }
     });
 
     it("refuses a missing drizzle-orm subpath raised as MODULE_NOT_FOUND (CJS)", async () => {

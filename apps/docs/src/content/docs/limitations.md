@@ -552,6 +552,7 @@ Vector and hybrid search work across all primary backends via a pluggable
 | PostgreSQL | pgvector extension (HNSW / IVFFlat) | cosine, l2, inner_product |
 | SQLite | sqlite-vec extension (`vec0` KNN) | cosine, l2 |
 | libSQL / Turso | built-in native engine (DiskANN); nothing to load | cosine, l2 |
+| DoltLite (experimental) | built-in vec1, exact search only: `indexType: "none"` | cosine, l2 |
 | D1 | Not supported | — |
 
 Note that `inner_product` is PostgreSQL-only — sqlite-vec and libSQL support

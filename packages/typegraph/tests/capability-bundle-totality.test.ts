@@ -112,7 +112,7 @@ describe("capability bundle totality (T9)", () => {
     }
   });
 
-  it("44 reasoned entries sum to 136 accesses; 52 deferred entries sum to 258", () => {
+  it("44 reasoned entries sum to 138 accesses; 52 deferred entries sum to 258", () => {
     const entries = Object.values(UNBUNDLED_OPTIONAL_MEMBERS);
     const reasoned = entries.filter((entry) => entry.kind === "reasoned");
     const deferred = entries.filter((entry) => entry.kind === "deferred");
@@ -185,7 +185,9 @@ describe("capability bundle totality (T9)", () => {
     // A recorded adoption takes its two fences through the fused lock: 133 -> 134.
     // An edge update's planning read selects `lockEdges` once: 134 -> 135.
     // The too-long index row translation reads the table names once: 135 -> 136.
-    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(136);
+    // The managed DoltLite factory bootstraps a writable file and asserts the
+    // base schema of a read-only one: 136 -> 138.
+    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(138);
     // Compiled projection/relation templates add four raw-statement reuse
     // sites (row and scalar terminals), while import adds one heterogeneous
     // endpoint-set prefetch: 218 -> 223.

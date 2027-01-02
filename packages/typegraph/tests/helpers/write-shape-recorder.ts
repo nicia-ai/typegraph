@@ -597,10 +597,15 @@ export function recordSqliteDriver(
   const recordedPrepare = (source: string): Database.Statement =>
     recordSqliteStatement(prepare(source), source, execute);
   client.prepare = recordedPrepare as typeof client.prepare;
-  client.exec = (source: string): Database.Database => {
-    sink({ source: "sql", text: source, params: [] });
-    return exec(source);
-  };
+  // Defined, not assigned: DoltLite's native class declares `exec` read-only.
+  Object.defineProperty(client, "exec", {
+    configurable: true,
+    writable: true,
+    value: (source: string): Database.Database => {
+      sink({ source: "sql", text: source, params: [] });
+      return exec(source);
+    },
+  });
 }
 
 const SQLITE_EXECUTING_METHODS = new Set(["run", "get", "all", "iterate"]);

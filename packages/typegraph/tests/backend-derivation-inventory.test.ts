@@ -86,6 +86,12 @@ type InventoryEntry = Readonly<{
 
 const INVENTORY: readonly InventoryEntry[] = [
   {
+    file: "backend/doltlite/index.ts",
+    line: "const managedBackend = wrapWithManagedClose(",
+    reason:
+      "The managed DoltLite factory owns its native connection, so closing the derived backend closes that connection once while preserving transaction and serialized-resource provenance.",
+  },
+  {
     file: "backend/read-only-backend.ts",
     line: "return deriveBackend<AdapterBackend<TNativeTransaction>>(backend, overlay);",
     reason:

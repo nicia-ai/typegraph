@@ -129,8 +129,9 @@ semver: the root and the `/store`, `/query`, `/errors`, `/identity`,
 `/maintenance`, `/core`, `/schema`, `/indexes`, `/graph-extension`,
 `/graph-merge`, `/interchange`, `/profiler`, `/provenance`, `/sqlite/local`,
 `/postgres/pglite` and `/adapters/drizzle/...` subpaths other than
-`/adapters/drizzle/engine`. See
-[Stability](https://typegraph.dev/backend-authoring#stability).
+`/adapters/drizzle/engine` and the experimental DoltLite entrypoints
+(`/doltlite`, `/adapters/drizzle/doltlite`), which may change in a
+minor release. See [Stability](https://typegraph.dev/backend-authoring#stability).
 
 TypeGraph follows semver. Below 1.0 that puts breaking changes in minor
 releases, with upgrade notes; patch releases only fix, and never change the
@@ -138,9 +139,9 @@ database schema. The database schema has its own `major.minor` version: after a
 minor change, workers of the previous release keep working while you deploy. See
 [Base-schema versions and rolling deploys](https://typegraph.dev/backend-setup#base-schema-versions-and-rolling-deploys).
 
-`drizzle-orm` is an optional peer dependency. `@nicia-ai/typegraph/sqlite/local`
-and `@nicia-ai/typegraph/postgres/pglite` load it only when their factory is
-called and refuse with a typed `ConfigurationError`
+`drizzle-orm` is an optional peer dependency. `@nicia-ai/typegraph/sqlite/local`,
+`@nicia-ai/typegraph/postgres/pglite` and `@nicia-ai/typegraph/doltlite` load it
+only when their factory is called and refuse with a typed `ConfigurationError`
 (`MISSING_PEER_DEPENDENCY`) naming the package and the install command
 (`npm install drizzle-orm`) when it is absent. The explicit
 `/adapters/drizzle/...` entrypoints expose Drizzle-native backends, connections,

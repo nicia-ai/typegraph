@@ -1,4 +1,5 @@
 import { ConfigurationError } from "../../errors";
+import { type SchemaManagerOptions } from "../../schema/manager";
 
 /**
  * How a local SQLite database is opened.
@@ -51,12 +52,23 @@ export const DEFAULT_LOCAL_SQLITE_PRAGMAS: Required<LocalSqlitePragmaOptions> =
     walAutocheckpointPages: undefined,
   };
 
-/** The one refusal of write options by both read-only factories. */
+/** The one refusal of write options by every read-only factory. */
 export function refuseReadOnlyOptions(options: readonly string[]): void {
   if (options.length === 0) return;
   throw new ConfigurationError(
-    `Local SQLite openMode "read-only" does not accept write options: ${options.join(", ")}.`,
+    `openMode "read-only" does not accept write options: ${options.join(", ")}.`,
     { code: "LOCAL_SQLITE_READ_ONLY_OPTION", options },
-    { suggestion: 'Omit these options, or use openMode: "existing".' },
+    { suggestion: "Omit these options, or open the file for writing." },
+  );
+}
+
+/** Schema management migrates, which a read-only open cannot do. */
+export function refuseReadOnlySchemaManagement(
+  schemaManagement: Omit<SchemaManagerOptions, "schema"> | undefined,
+): void {
+  refuseReadOnlyOptions(
+    Object.entries<unknown>(schemaManagement ?? {})
+      .filter(([, value]) => value !== undefined)
+      .map(([name]) => `schemaManagement.${name}`),
   );
 }

@@ -39,6 +39,10 @@ authoring entrypoints, `/backend` and `/adapters/drizzle/engine`, are not part
 of it. Using a first-party backend through the application API never depends
 on the authoring surface staying stable.
 
+The DoltLite backend is experimental. Its entrypoints, `/doltlite` and
+`/adapters/drizzle/doltlite`, are not covered by semver either and may change
+in a minor release until the backend graduates.
+
 While the package is below 1.0, semver puts breaking changes in minor releases:
 0.78 to 0.79 may break, 0.78.0 to 0.78.1 does not. Storage has its own version,
 which says whether releases can share a database during a deploy (see

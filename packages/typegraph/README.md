@@ -70,8 +70,9 @@ semver: the root and the `/store`, `/query`, `/errors`, `/identity`,
 `/maintenance`, `/core`, `/schema`, `/indexes`, `/graph-extension`,
 `/graph-merge`, `/interchange`, `/profiler`, `/provenance`, `/sqlite/local`,
 `/postgres/pglite` and `/adapters/drizzle/...` subpaths other than
-`/adapters/drizzle/engine`. See
-[Stability](https://typegraph.dev/backend-authoring#stability).
+`/adapters/drizzle/engine` and the experimental DoltLite entrypoints
+(`/doltlite`, `/adapters/drizzle/doltlite`), which may change in a
+minor release. See [Stability](https://typegraph.dev/backend-authoring#stability).
 
 TypeGraph follows semver. Below 1.0 that puts breaking changes in minor
 releases, with upgrade notes; patch releases only fix, and never change the
@@ -85,15 +86,35 @@ The local SQLite entrypoints require both `better-sqlite3` and `drizzle-orm`
 at runtime. If your package manager blocks dependency build scripts, allow
 the `better-sqlite3` build so its native addon can load.
 
-`drizzle-orm` is an optional peer dependency. `@nicia-ai/typegraph/sqlite/local`
-and `@nicia-ai/typegraph/postgres/pglite` load it only when their factory is
-called and refuse with a typed `ConfigurationError`
+`drizzle-orm` is an optional peer dependency. `@nicia-ai/typegraph/sqlite/local`,
+`@nicia-ai/typegraph/postgres/pglite` and `@nicia-ai/typegraph/doltlite` load it
+only when their factory is called and refuse with a typed `ConfigurationError`
 (`MISSING_PEER_DEPENDENCY`) naming the package and the install command
 (`npm install drizzle-orm`) when it is absent. The explicit
 `/adapters/drizzle/...` entrypoints expose Drizzle-native backends, connections,
 or schema builders and load `drizzle-orm` when the module is evaluated. Importing
 one without the peer installed therefore surfaces the raw module-resolution
 error, which names the same package.
+
+### DoltLite (experimental)
+
+[DoltLite](https://github.com/dolthub/doltlite) is an embedded, SQLite-compatible
+database with commits and branches. TypeGraph's backend for it is experimental:
+it is outside semver, may change in a minor release, and supports only the latest
+DoltLite release.
+
+```bash
+npm install @nicia-ai/typegraph zod drizzle-orm @dolthub/doltlite@^0.51.21
+```
+
+```ts
+import { createDoltliteStore } from "@nicia-ai/typegraph/doltlite";
+
+const store = await createDoltliteStore(graph, { path: "./graph.db" });
+```
+
+See [DoltLite](https://typegraph.dev/backend-setup#doltlite-experimental) for
+commits, working copies on branches, and the limits.
 
 See the repo README for more.
 
