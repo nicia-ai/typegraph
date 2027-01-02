@@ -5481,8 +5481,8 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
    * at a time. Where it can not carry the fence at all
    * ({@link statementCarriesSchemaFence}), the operation layer below is given
    * no clause and offers no fused managed write, and the store takes the
-   * schema fence as its own statement first. `executeStoreNodeUpsertBatch` has
-   * no portable form, so its caller does the same before it runs.
+   * schema fence as its own statement first. `upsertHeterogeneousNodes` has no
+   * portable form and takes the fence itself before its statement.
    *
    * It reads the plan directly rather than calling `requireWriteFence`
    * because it is a construction-time constant on a backend that may never
@@ -5841,6 +5841,12 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
                 params: HeterogeneousNodeUpsertParams,
               ) {
                 if (params.entries.length === 0) return [];
+                // A direct caller has no Store in front of it that took the
+                // fence. The Store takes it before its graph-write lock, and
+                // taking it again in the same transaction waits for nothing.
+                if (!statementCarriesSchemaFence(schemaFenceFusionPlan)) {
+                  await lockSchemaVersionForWrite(params.schemaFence);
+                }
                 const timestamp = nowIso();
                 const storedLowerBound = resolveStampedValidityLowerBound(
                   undefined,

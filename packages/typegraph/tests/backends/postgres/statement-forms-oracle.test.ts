@@ -154,7 +154,8 @@ type DecliningBackend = Readonly<{
   unsent: readonly RegExp[];
   /**
    * A `row` fence is a statement of its own, so this backend has no fused
-   * write program and updates a batch row by row ({@link withoutFusedPrograms}).
+   * write program and updates a batch row by row. That differs in two ways on
+   * every backend: {@link withoutReleasedClaims} and {@link breaksBothRules}.
    */
   unfused?: true;
 }>;
@@ -518,29 +519,101 @@ async function observe(
 
 const CLAIMS_TABLE = "typegraph_node_uniques";
 
+/** Whether `claim` was released by its owner and stays as a tombstone. */
+function isReleased(claim: string): boolean {
+  return claim.includes('"deleted_at":"<ts>"');
+}
+
 /**
- * `observed` without the two things the store's row-by-row path may do
- * differently from its fused programs, on every backend: which of two broken
- * rules a refused insert names first, and whether a claim an update released
- * stays as a tombstone.
+ * `observed` without the claims that updates released, in the stored rows and
+ * in what the erasure counted. The store's row-by-row path leaves such a claim
+ * as a tombstone where a fused program deletes it, on every backend.
  */
-function withoutFusedPrograms({ results, rows }: Observed): Observed {
+function withoutReleasedClaims({ results, rows }: Observed): Observed {
+  const released = (requireDefined(rows[0])[CLAIMS_TABLE] ?? []).filter(
+    (claim) =>
+      isReleased(claim) && ITEM_IDS.some((id) => claim.includes(`"${id}"`)),
+  ).length;
   return {
     results: results.map((result) =>
-      result
-        .replace(
-          /"refused":"(?:Uniqueness|Validation)Error"/u,
-          '"refused":"taken"',
-        )
-        .replace(/"uniques":\d+/u, '"uniques":"<claims>"'),
+      result.replace(
+        /"uniques":(\d+)/u,
+        (_, erased) => `"uniques":${String(Number(erased) - released)}`,
+      ),
     ),
     rows: rows.map((tables) => ({
       ...tables,
       [CLAIMS_TABLE]: (tables[CLAIMS_TABLE] ?? []).filter(
-        (claim) => !claim.includes('"deleted_at":"<ts>"'),
+        (claim) => !isReleased(claim),
       ),
     })),
   };
+}
+
+const RULE_REFUSALS = ["UniquenessError", "ValidationError"].map((refused) =>
+  JSON.stringify({ refused }),
+);
+
+/**
+ * Whether the operation that ends unit `index` inserts an id that is taken and
+ * a name that another item holds. Which of the two a refusal names depends on
+ * the path that wrote it.
+ */
+async function breaksBothRules(
+  { history, units }: Workload,
+  index: number,
+): Promise<boolean> {
+  const { store } = await openStore(undefined, history);
+  for (const step of units.slice(0, index)) {
+    await runUnit(store, step).catch(() => "refused");
+  }
+  const step = requireDefined(units[index]);
+  const operations =
+    step.kind === "single" ? [step.operation] : step.operations;
+  let breaksBoth = false;
+  async function run(surface: OracleSurface): Promise<void> {
+    for (const member of operations) {
+      const held = await surface.nodes.Item.find();
+      const inserted =
+        member.kind === "createItem" ? [member.input]
+        : member.kind === "createItems" || member.kind === "insertItems" ?
+          member.inputs
+        : [];
+      const names = [...held, ...inserted];
+      breaksBoth =
+        inserted.some(({ id }) => held.some((other) => other.id === id)) &&
+        inserted.some(({ id, name }) =>
+          names.some((other) => other.name === name && other.id !== id),
+        );
+      await runOperation(surface, member);
+    }
+  }
+  await (
+    step.kind === "single" ?
+      run(store)
+    : store.transaction((tx) => run(tx))).catch(() => "refused");
+  return breaksBoth;
+}
+
+/** `actual`, with the other refusal wherever an insert breaks both rules. */
+async function alignRefusals(
+  workload: Workload,
+  expected: readonly string[],
+  actual: readonly string[],
+): Promise<readonly string[]> {
+  const aligned = [...actual];
+  for (const [index, result] of actual.entries()) {
+    const reference = expected[index];
+    if (
+      reference !== undefined &&
+      reference !== result &&
+      RULE_REFUSALS.includes(reference) &&
+      RULE_REFUSALS.includes(result) &&
+      (await breaksBothRules(workload, index))
+    )
+      aligned[index] = reference;
+  }
+  return aligned;
 }
 
 /** Throws where the portable forms did anything the default ones did not. */
@@ -551,9 +624,15 @@ async function compareForms(
 ): Promise<void> {
   const reference = await observe(undefined, workload);
   const observed = await observe(capabilities, workload);
-  const expected = unfused ? withoutFusedPrograms(reference) : reference;
-  const actual = unfused ? withoutFusedPrograms(observed) : observed;
-  expect(actual.results).toEqual(expected.results);
+  const expected = unfused ? withoutReleasedClaims(reference) : reference;
+  const actual = unfused ? withoutReleasedClaims(observed) : observed;
+  const workloadStatements = sent;
+  expect(
+    unfused ?
+      await alignRefusals(workload, expected.results, actual.results)
+    : actual.results,
+  ).toEqual(expected.results);
+  sent = workloadStatements;
   expect(
     expected.rows.map((rows, index) =>
       tableDiff(rows, requireDefined(actual.rows[index])),
@@ -755,6 +834,37 @@ describe.runIf(process.env["POSTGRES_URL"])(
       expect(largest).toBeLessThanOrEqual(PROTOCOL_MAX_PARAMETERS);
       expect(await store.nodes.Item.count()).toBe(count);
     }, 120_000);
+
+    it.each([
+      { breaks: "the id alone", id: "item-0", name: "gamma", both: false },
+      { breaks: "the name alone", id: "fresh", name: "seed-1", both: false },
+      { breaks: "both", id: "item-0", name: "seed-1", both: true },
+    ])(
+      "accepts the other refusal for an insert that breaks $breaks: $both",
+      async ({ id, name, both }) => {
+        const workload: Workload = {
+          history: false,
+          units: [
+            ...EVERY_SITE.slice(0, 1),
+            {
+              kind: "single",
+              operation: {
+                kind: "createItem",
+                input: { id: id as "item-0", name, label: "alpha" },
+              },
+            },
+          ],
+        };
+        const [first, second] = RULE_REFUSALS.map((refusal) => ["", refusal]);
+        expect(
+          await alignRefusals(
+            workload,
+            requireDefined(first),
+            requireDefined(second),
+          ),
+        ).toEqual(both ? first : second);
+      },
+    );
 
     it("reports a value the portable form stores differently", async () => {
       mutate = (text, parameters) => {

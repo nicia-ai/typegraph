@@ -106,7 +106,7 @@
     "SurfaceLifetime": {
       "files": {
         "src/backend/bundled-member-trust.ts": "efcb92e4e0f4d61492cc30521a53f49d2062f2e001bf7988018d63ee66c3ed61",
-        "src/backend/capabilities/atomic-mutation-program.ts": "c322d9360a3f3dfab2b1b0695d357241d6d8a1384083ed04df6bc8fcc37a7ce6",
+        "src/backend/capabilities/atomic-mutation-program.ts": "dd11a9132e925045efce137a1c044a591ffa59bb5609ad7f2d6570a3fb7e76c8",
         "src/backend/derive-backend.ts": "27a0fed8ece73a209bf05fc7dd064c8993bcb67f8d80d1b05ac8d797ebea3080",
         "src/backend/drizzle/engine/root-call-admission.ts": "70f5d1b715bccd11e87a75c6b604d2f0310e82ff976a482364859518fa5d19c9",
         "src/backend/lazy-backend.ts": "b1cadee3d4c2141f890a04a8eeea6932a5ede08c7dc6b039d7acfa11f5ab861e",

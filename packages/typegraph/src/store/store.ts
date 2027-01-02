@@ -6271,7 +6271,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         { dialect: txBackend.dialect },
       );
     }
-    // Before the recorded graph-write lock below, as every managed write.
+    // Before the recorded graph-write lock below, as every managed write. The
+    // member takes it too, but behind that lock.
     if (!statementCarriesSchemaFence(resolveWriteFencePlan(txBackend))) {
       await lockSchemaVersionForStoreWrite(
         { graphId: this.graphId, schemaVersion },

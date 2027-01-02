@@ -13,8 +13,9 @@
  * - A managed write waits for a schema change and refuses the version it
  *   replaced. The fence is a statement of its own, so no fused program may run
  *   without it. MUTATION CHECK: make `statementCarriesSchemaFence` accept
- *   `row`. Six root writes and the heterogeneous upsert batch commit against a
- *   schema version that is being replaced.
+ *   `row`. Six root writes and the heterogeneous upsert batch, through the store
+ *   and on the backend itself, commit against a schema version that is being
+ *   replaced.
  *
  * Skipped automatically when `POSTGRES_URL` is unset.
  */
@@ -32,8 +33,11 @@ import {
   defineGraph,
   defineNode,
 } from "../../../src";
+import { hasAtomicMutationProgramRegistration } from "../../../src/backend/capabilities/atomic-mutation-program";
+import { hasAtomicSqlProgramRegistration } from "../../../src/backend/capabilities/atomic-sql-program";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
+import type { TransactionBackend } from "../../../src/backend/types";
 import { sql as portableSql } from "../../../src/query/sql-fragment";
 import { asCompiledStatementSql } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
@@ -86,12 +90,22 @@ function requirePools(): NonNullable<typeof pools> {
   return requireDefined(pools, "PostgreSQL pools were not initialized");
 }
 
+const ROW_FENCE = {
+  writeFence: { mechanism: "row", drain: "table-lock", conflict: "wait" },
+} as const;
+
 function rowFencedBackend(pool: Pool) {
   return createPostgresBackend(drizzle(pool), {
     vector: false,
-    capabilities: {
-      writeFence: { mechanism: "row", drain: "table-lock", conflict: "wait" },
-    },
+    capabilities: ROW_FENCE,
+  });
+}
+
+function readRegistrations(target: TransactionBackend) {
+  return Promise.resolve({
+    declares: target.capabilities.execution.atomicBatch,
+    transport: hasAtomicSqlProgramRegistration(target),
+    programs: hasAtomicMutationProgramRegistration(target),
   });
 }
 
@@ -234,6 +248,33 @@ describe.runIf(process.env["POSTGRES_URL"])(
       expect(await offered(bundled)).toEqual([true, true]);
     });
 
+    it.each([
+      { fence: "a row fence", capabilities: ROW_FENCE, programs: false },
+      { fence: "the bundled fence", capabilities: {}, programs: true },
+    ])(
+      "keeps the atomic statement transport on every transaction wrapper under $fence",
+      async ({ capabilities, programs }) => {
+        const backend = createPostgresBackend(drizzle(requirePools().first), {
+          vector: false,
+          capabilities,
+        });
+        const expected = { declares: "session", transport: true, programs };
+        expect({
+          opened: await backend.transaction(readRegistrations),
+          readOnly: await backend.transaction(readRegistrations, {
+            accessMode: "read_only",
+          }),
+          adopted: await backend.transactionWithNative((_, native) =>
+            readRegistrations(backend.adoptTransaction(native)),
+          ),
+        }).toEqual({
+          opened: expected,
+          readOnly: expected,
+          adopted: expected,
+        });
+      },
+    );
+
     describe.each([false, true])("managed writes (history: %s)", (history) => {
       async function openManaged(pool: Pool) {
         const [store] = await createAdapterStoreWithSchema(
@@ -287,6 +328,20 @@ describe.runIf(process.env["POSTGRES_URL"])(
                     props: { name: "new" },
                   },
                 ]),
+              ),
+            "heterogeneous node upsert batch on the backend itself": () =>
+              rowFencedBackend(requirePools().second).transaction((tx) =>
+                requireDefined(tx.upsertHeterogeneousNodes)({
+                  schemaFence: { graphId: managedGraph.id, expectedVersion: 1 },
+                  entries: [
+                    {
+                      kind: "Person",
+                      id: "new",
+                      props: { name: "new" },
+                      updateProps: { name: "new" },
+                    },
+                  ],
+                }),
               ),
           }
         : {}),
