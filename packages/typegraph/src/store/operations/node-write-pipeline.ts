@@ -68,6 +68,7 @@ import {
 } from "../claims/node-claims";
 import {
   requireBatchProbe,
+  resolvedNodeBatchCanMoveClaims,
   resolvedNodeUniqueSidecarBatchIsReachable,
   validateResolvedNodeClaims,
 } from "../claims/resolved-node-claims";
@@ -872,10 +873,7 @@ export async function applyResolvedNodeUpdateBatch(
   }>,
   backend: Backend,
 ): Promise<readonly NodeRow[] | undefined> {
-  if (
-    (args.uniqueConstraints.length > 0 || args.claimMovers.size > 0) &&
-    !resolvedNodeUniqueSidecarBatchIsReachable(uniquenessContext(ctx, backend))
-  ) {
+  if (!resolvedNodeBatchCanMoveClaims(uniquenessContext(ctx, backend), args)) {
     throw new ConfigurationError(
       "Resolved node writes require batched uniqueness operations",
       { code: "RESOLVED_NODE_UNIQUENESS_UNSUPPORTED" },
@@ -929,8 +927,7 @@ export async function applyResolvedNodeUpdateBatch(
         { operation: "updateResolvedNodesBatch", rowId: row.id },
       );
     }
-    const props = rowPropsToObject(row.props);
-    if (!canonicalEqual(entry.props, props)) {
+    if (!canonicalEqual(entry.props, rowPropsToObject(row.props))) {
       throw new ConfigurationError(
         "Resolved node update batch returned props that differ from its input",
         { operation: "updateResolvedNodesBatch", rowId: row.id },
@@ -939,7 +936,9 @@ export async function applyResolvedNodeUpdateBatch(
     return {
       kind: row.kind,
       id: row.id,
-      props,
+      // The props that were judged, never the returned text parsed again: only
+      // they still know which values were dates, which decides the claim key.
+      props: entry.props,
       constraints: args.uniqueConstraints,
       uniqueConstraints: args.uniqueConstraints,
       schema: args.schema,

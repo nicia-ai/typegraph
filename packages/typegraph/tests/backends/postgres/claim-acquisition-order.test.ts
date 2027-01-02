@@ -1,0 +1,252 @@
+/**
+ * Every write that takes several uniqueness claims takes them in one order:
+ * claims on an axis that kinds share, then claims of the kind's own axis, each
+ * by target (`compareClaimAcquisitions`). `specs/LockOrder.tla` shows that one
+ * order cannot deadlock (`LockOrderNodeRestores.cfg`) and that either half of
+ * it missing can.
+ *
+ * As in `edge-write-lock-order.test.ts`, the order is observed rather than
+ * raced: another session holds one claim row, and once the write waits for that
+ * row it must hold none of the claims that come after it.
+ *
+ * The constraints are declared in another order than they are taken in, and the
+ * shared one has neither the first name nor an axis of its own, so declaration
+ * order and target order alone both differ from the order expected here.
+ */
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool, type PoolClient } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import {
+  asNodeId,
+  createStoreWithSchema,
+  defineGraph,
+  defineNode,
+  subClassOf,
+} from "../../../src";
+import { createPostgresBackend } from "../../../src/backend/postgres";
+import { provisionPostgresTestDatabase } from "../../postgres-test-database";
+import { runServerSuiteSetup } from "./server-suite-setup";
+
+const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
+
+const WRITER_APPLICATION = "typegraph-claim-order";
+const OBSERVATION_TIMEOUT_MS = 10_000;
+const POLL_INTERVAL_MS = 10;
+
+const schema = z.object({ a: z.string(), m: z.string(), z: z.string() });
+const Asset = defineNode("Asset", { schema });
+const Vehicle = defineNode("Vehicle", { schema });
+const shared = {
+  name: "m_shared",
+  fields: ["m"],
+  scope: "kindWithSubClasses",
+  collation: "binary",
+} as const;
+const own = (field: "a" | "z") =>
+  ({
+    name: `${field}_own`,
+    fields: [field],
+    scope: "kind",
+    collation: "binary",
+  }) as const;
+const graph = defineGraph({
+  id: "claim-acquisition-order",
+  nodes: {
+    Asset: { type: Asset, unique: [own("z"), own("a"), shared] },
+    Vehicle: { type: Vehicle, unique: [shared] },
+  },
+  edges: {},
+  ontology: [subClassOf(Vehicle, Asset)],
+});
+
+/** The constraints, in the order every write must take their claims. */
+const ACQUISITION_ORDER = ["m_shared", "a_own", "z_own"] as const;
+
+function openStore(pool: Pool, history: boolean) {
+  return createStoreWithSchema(
+    graph,
+    createPostgresBackend(drizzle(pool), { vector: false }),
+    { history },
+  );
+}
+type Store = Awaited<ReturnType<typeof openStore>>[0];
+type Write = (store: Store, id: string, value: string) => Promise<unknown>;
+
+const propsOf = (value: string) => ({ a: value, m: value, z: value });
+const other = (id: string) => ({
+  id: `${id}-other`,
+  props: propsOf(`${id}-other`),
+});
+
+/** Each takes all three claims of `value` for the node `id`. */
+const WRITES: Readonly<
+  Record<string, Readonly<{ stored: "none" | "deleted" | "live"; run: Write }>>
+> = {
+  "a create": {
+    stored: "none",
+    run: (store, id, value) => store.nodes.Asset.create(propsOf(value), { id }),
+  },
+  "a create in a transaction": {
+    stored: "none",
+    run: (store, id, value) =>
+      store.transaction((tx) => tx.nodes.Asset.create(propsOf(value), { id })),
+  },
+  "a batch of creates": {
+    stored: "none",
+    run: (store, id, value) =>
+      store.nodes.Asset.bulkCreate([{ id, props: propsOf(value) }, other(id)]),
+  },
+  "an update": {
+    stored: "live",
+    run: (store, id, value) =>
+      store.nodes.Asset.update(asNodeId(id), propsOf(value)),
+  },
+  "a batch of updates": {
+    stored: "live",
+    run: (store, id, value) =>
+      store.nodes.Asset.bulkUpsertById([
+        { id, props: propsOf(value) },
+        other(id),
+      ]),
+  },
+  "a restore": {
+    stored: "deleted",
+    run: (store, id, value) => store.nodes.Asset.upsertById(id, propsOf(value)),
+  },
+  "a restore in a transaction": {
+    stored: "deleted",
+    run: (store, id, value) =>
+      store.transaction((tx) => tx.nodes.Asset.upsertById(id, propsOf(value))),
+  },
+  "a batch of restores": {
+    stored: "deleted",
+    run: (store, id, value) =>
+      store.nodes.Asset.bulkUpsertById([
+        { id, props: propsOf(value) },
+        other(id),
+      ]),
+  },
+};
+
+async function holdClaim(
+  holder: PoolClient,
+  value: string,
+  constraint: string,
+): Promise<void> {
+  const held = await holder.query(
+    `SELECT 1 FROM typegraph_node_uniques
+     WHERE key = $1 AND constraint_name = $2 FOR UPDATE`,
+    [value, constraint],
+  );
+  expect(held.rowCount).toBe(1);
+}
+
+describe.runIf(process.env["POSTGRES_URL"])("claim acquisition order", () => {
+  let writer: Pool;
+  let observer: Pool;
+  let nextValue = 0;
+
+  beforeAll(async () => {
+    writer = new Pool({
+      connectionString: TEST_DATABASE_URL,
+      max: 2,
+      application_name: WRITER_APPLICATION,
+    });
+    observer = new Pool({ connectionString: TEST_DATABASE_URL, max: 2 });
+    await runServerSuiteSetup(
+      "claim-acquisition-order",
+      [writer, observer],
+      async () => {
+        const backend = createPostgresBackend(drizzle(observer), {
+          vector: false,
+        });
+        await backend.bootstrapTables?.();
+      },
+    );
+  });
+
+  afterAll(async () => {
+    await writer.end();
+    await observer.end();
+  });
+
+  async function waitUntilWriterWaits(write: Promise<unknown>): Promise<void> {
+    const settled = write.then(
+      () => "settled",
+      () => "settled",
+    );
+    const deadline = Date.now() + OBSERVATION_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      const waiting = await observer.query(
+        `SELECT 1 FROM pg_stat_activity
+         WHERE datname = current_database() AND application_name = $1
+           AND wait_event_type = 'Lock'`,
+        [WRITER_APPLICATION],
+      );
+      if (waiting.rowCount === 1) return;
+      const outcome = await Promise.race([
+        settled,
+        new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS)),
+      ]);
+      if (outcome === "settled")
+        throw new Error(
+          "The write finished without waiting for the held claim",
+        );
+    }
+    throw new Error("The write never waited for the held claim");
+  }
+
+  /** The constraints whose claim rows of `value` no transaction has locked. */
+  async function freeClaims(value: string): Promise<readonly string[]> {
+    const { rows } = await observer.query<{ name: string }>(
+      `SELECT constraint_name AS name FROM typegraph_node_uniques
+       WHERE key = $1 FOR UPDATE SKIP LOCKED`,
+      [value],
+    );
+    return rows.map(({ name }) => name).toSorted();
+  }
+
+  describe.each([false, true])("with history: %s", (history) => {
+    it.each(Object.entries(WRITES))("%s", async (_, { stored, run }) => {
+      const [store] = await openStore(writer, history);
+      for (const [index, constraint] of ACQUISITION_ORDER.entries()) {
+        nextValue += 1;
+        const value = `value-${String(nextValue)}`;
+        const id = `node-${String(nextValue)}`;
+        // A deleted node leaves the claim rows of `value`, which anyone may
+        // take over.
+        await store.nodes.Asset.create(propsOf(value), { id: `${id}-first` });
+        await store.nodes.Asset.delete(asNodeId(`${id}-first`));
+        if (stored !== "none") {
+          for (const stem of [id, `${id}-other`]) {
+            const before = { id: stem, props: propsOf(`${stem}-before`) };
+            await store.nodes.Asset.create(before.props, { id: stem });
+            if (stored === "deleted")
+              await store.nodes.Asset.delete(asNodeId(stem));
+          }
+        }
+        const holder = await observer.connect();
+        try {
+          await holder.query("BEGIN");
+          await holdClaim(holder, value, constraint);
+          const written = run(store, id, value);
+          await waitUntilWriterWaits(written);
+
+          const free = await freeClaims(value);
+          await holder.query("COMMIT");
+          await written;
+
+          expect(free).toEqual(
+            expect.arrayContaining(ACQUISITION_ORDER.slice(index + 1)),
+          );
+        } finally {
+          // Ends the transaction when an assertion or a write failed inside it.
+          await holder.query("ROLLBACK");
+          holder.release();
+        }
+      }
+    });
+  });
+});

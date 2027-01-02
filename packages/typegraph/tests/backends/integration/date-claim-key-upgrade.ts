@@ -486,6 +486,53 @@ export function registerDateClaimKeyUpgradeIntegrationTests(
       });
     });
 
+    // A batch rebuilds the claims of the nodes it restores or moves from one
+    // returned row write. Keyed from the returned text, a field whose schema
+    // the key walk does not read as a date would take the unquoted key.
+    describe.each(
+      [
+        ...UNCHANGED_SHAPES,
+        ...SELF_CONSISTENT_SHAPES,
+        ...SELF_DISAGREEING_SHAPES,
+      ].map((shape) => [shape.label, shape] as const),
+    )("%s", (label, shape) => {
+      it.each(["restored", "live"] as const)(
+        "%s nodes written as a batch claim the key a create claims",
+        async (state) => {
+          const store = await context.createStore(
+            buildGraph(
+              `date_claim_batch_${state}_${label.replaceAll(/\W+/g, "_")}`,
+              shape,
+            ),
+          );
+          const collection = store.nodes[KIND];
+          const inputs = [LEGACY, OTHER].map((instant, index) => ({
+            id: `slot-${String(index)}`,
+            props: { title: "written", at: shape.input(instant) },
+          }));
+          for (const [index, { id }] of inputs.entries()) {
+            const before = new Date(FRESH.getTime() + index);
+            await collection.create(
+              { title: "before", at: shape.input(before) },
+              { id },
+            );
+            if (state === "restored") await collection.delete(asNodeId(id));
+          }
+
+          await collection.bulkUpsertById(inputs);
+
+          for (const { id, props } of inputs) {
+            expect(await liveKey(store.backend, store.graphId, id)).toBe(
+              legacyKey(shape, props),
+            );
+            expect(await outcome(() => collection.create(props))).toBe(
+              "UniquenessError",
+            );
+          }
+        },
+      );
+    });
+
     describe.each([
       [
         "an own toJSON",

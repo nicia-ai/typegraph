@@ -43,7 +43,7 @@
       "files": {
         "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
         "src/backend/drizzle/contribution-materializations.ts": "b992e6c78e1378ec46822f0f8912825dabe61c33a273210bb05e8f8d7b6769b1",
-        "src/backend/drizzle/operation-backend-core.ts": "5ec08e01e51360a4a7f26973a7065aebc8e914ea753f4dd5519703df7950297e",
+        "src/backend/drizzle/operation-backend-core.ts": "baeec32f595bebc684e721be187f19806d4d80387acfdaf59b7a03db1709183d",
         "src/backend/drizzle/operations/atomic-node-claims.ts": "c5275a2930afe838c01f0f38ae7b6c1050d247f549afb538eea3c254cab6fe8c",
         "src/backend/drizzle/operations/edges.ts": "16b24041e1b1a45b44ce7182abaa32b36efccbbdac0c4c9d288f99e93321a9e8",
         "src/backend/drizzle/operations/node-projections.ts": "1fa31701778e1d4bb4c24b0b41c80f00a22e33fc4f827fe732ca6fc41faac429",

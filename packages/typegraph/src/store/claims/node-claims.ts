@@ -54,9 +54,9 @@ import {
 import { constraintFenceRefusal } from "../operations/write-transaction";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import {
+  type ClaimAcquisition,
   type ClaimOwner,
-  type ClaimTarget,
-  compareClaimTargets,
+  compareClaimAcquisitions,
   isSameClaimOwner,
   uniquenessProbeKinds,
 } from "./axis";
@@ -680,11 +680,11 @@ function isNodeCreateUniquenessVerdict(
 }
 
 /** One row's claim, with the owner it will be written under. */
-type PlacedClaim = Readonly<{
-  item: NodeClaimItem;
-  entry: NodeClaimEntry;
-  target: ClaimTarget;
-}>;
+type PlacedClaim = ClaimAcquisition &
+  Readonly<{
+    item: NodeClaimItem;
+    entry: NodeClaimEntry;
+  }>;
 
 /** The complete, canonically ordered claim portion of one node insert plan. */
 export type NodeCreateClaimPlan = Readonly<{
@@ -707,13 +707,19 @@ type ClaimIssuer = (
   onIssued?: (issued: readonly PlacedClaim[]) => void,
 ) => Promise<void>;
 
-function claimTarget(graphId: string, entry: NodeClaimEntry): ClaimTarget {
+function claimAcquisition(
+  graphId: string,
+  entry: NodeClaimEntry,
+): ClaimAcquisition {
   return {
-    relation: "uniques",
-    graphId,
-    axis: entry.axis,
-    constraintName: entry.constraintName,
-    key: entry.key,
+    sharedAxis: entry.refusalReason !== "nodeUniquenessClaim",
+    target: {
+      relation: "uniques",
+      graphId,
+      axis: entry.axis,
+      constraintName: entry.constraintName,
+      key: entry.key,
+    },
   };
 }
 
@@ -746,7 +752,7 @@ function placedNodeCreateClaims(
     ).map((entry) => ({
       item,
       entry,
-      target: claimTarget(ctx.graphId, entry),
+      ...claimAcquisition(ctx.graphId, entry),
     })),
   );
 }
@@ -768,12 +774,9 @@ export function planNodeCreateClaims(
 ): NodeCreateClaimPlan {
   const placed = placedNodeCreateClaims(ctx, [item]);
   if (placed.length === 0) return NO_CREATE_CLAIMS;
-  const ordered = placed.toSorted((left, right) => {
-    if (left.entry.placement !== right.entry.placement) {
-      return left.entry.placement === "pre-insert" ? -1 : 1;
-    }
-    return compareClaimTargets(left.target, right.target);
-  });
+  const ordered = placed.toSorted((left, right) =>
+    compareClaimAcquisitions(left, right),
+  );
   const verdicts = ordered.map((claim) => {
     const baseClaim = {
       axis: claim.entry.axis,
@@ -936,10 +939,11 @@ async function claimGroupThenWrite<T>(
  *     compensates it, because the row it belongs to is already written and
  *     visible.
  *
- * Each group is sorted by {@link compareClaimTargets} and the pre-insert group
- * is always issued first, so every writer of a given row computes the same
- * acquisition order. A row owing claims in both groups therefore emits two
- * claim statements where one placement alone emits one.
+ * Each group is sorted by {@link compareClaimAcquisitions} and the pre-insert
+ * group, which is exactly the shared-axis one, is always issued first, so a
+ * create acquires its claims in the order every other node write does. A row
+ * owing claims in both groups therefore emits two claim statements where one
+ * placement alone emits one.
  */
 async function withNodeCreateClaimsIssuedBy<T>(
   ctx: NodeClaimContext,
@@ -964,9 +968,7 @@ async function withNodeCreateClaimsIssuedBy<T>(
   const inPlacement = (placement: ClaimPlacement): readonly PlacedClaim[] =>
     claims
       .filter((claim) => claim.entry.placement === placement)
-      .toSorted((left, right) =>
-        compareClaimTargets(left.target, right.target),
-      );
+      .toSorted((left, right) => compareClaimAcquisitions(left, right));
 
   const result = await claimGroupThenWrite(
     claimContext,
@@ -1507,8 +1509,16 @@ async function claimUniqueKeysThen<T>(
   heldByRow: ClaimsTheRowHolds | undefined,
 ): Promise<T> {
   const claimed: ClaimedKey[] = [];
+  // The plan probed its keys in declaration order, which decides the refusal a
+  // caller sees. They are acquired in the one order every node write takes.
+  const claims = plan.claims.toSorted((left, right) =>
+    compareClaimAcquisitions(
+      claimAcquisition(ctx.graphId, left),
+      claimAcquisition(ctx.graphId, right),
+    ),
+  );
   try {
-    for (const claim of plan.claims) {
+    for (const claim of claims) {
       await issuingClaims([claim], () =>
         ctx.backend.insertUnique({
           graphId: ctx.graphId,

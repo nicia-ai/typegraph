@@ -124,6 +124,26 @@ export function resolvedNodeUniqueSidecarBatchIsReachable(
 }
 
 /**
+ * THE admission of a resolved row batch by its claims: whoever chooses the
+ * batch asks it, and the batch itself asks it again before its first
+ * statement. A set of a kind with unique constraints needs the batch members
+ * whether or not it moves a claim; any other needs them for the disjointness
+ * claims it moves.
+ */
+export function resolvedNodeBatchCanMoveClaims(
+  ctx: Parameters<typeof resolvedNodeUniqueSidecarBatchIsReachable>[0],
+  batch: Readonly<{
+    uniqueConstraints: readonly UniqueConstraint[];
+    claimMovers: ReadonlySet<string>;
+  }>,
+): boolean {
+  return (
+    (batch.uniqueConstraints.length === 0 && batch.claimMovers.size === 0) ||
+    resolvedNodeUniqueSidecarBatchIsReachable(ctx)
+  );
+}
+
+/**
  * Which nodes of a set of live-row updates move a uniqueness claim, or
  * `undefined` when the updates' order decides what the set stores.
  *

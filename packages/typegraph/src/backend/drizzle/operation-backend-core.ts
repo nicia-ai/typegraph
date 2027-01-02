@@ -20,7 +20,9 @@ import type {
 } from "../../query/sql-intent";
 import { asCompiledStatementSql } from "../../query/sql-intent";
 import {
+  type ClaimAcquisition,
   type ClaimOwner,
+  compareClaimAcquisitions,
   compareClaimTargets,
   isSameClaimOwner,
 } from "../../store/claims/axis";
@@ -2696,6 +2698,28 @@ export function createCommonOperationFamilies(
           families: operationStrategy.atomicNodeProjectionFamilies,
         } satisfies AtomicNodeProjectionSupport);
 
+        function atomicNodeClaimAcquisition({
+          entry,
+          claim,
+        }: Pick<
+          AtomicNodeClaimEntry<AtomicNodePostimageEntry>,
+          "entry" | "claim"
+        >): ClaimAcquisition {
+          return {
+            // A uniqueness claim is probed at every kind its scope covers.
+            sharedAxis:
+              claim.verdict.kind === "disjointness" ||
+              claim.verdict.probeAxes.length > 1,
+            target: {
+              relation: "uniques",
+              graphId: entry.params.graphId,
+              axis: claim.axis,
+              constraintName: claim.constraintName,
+              key: claim.key,
+            },
+          };
+        }
+
         function orderedAtomicNodeClaims<
           TEntry extends AtomicNodePostimageEntry,
         >(entries: readonly TEntry[]): readonly AtomicNodeClaimEntry<TEntry>[] {
@@ -2708,24 +2732,12 @@ export function createCommonOperationFamilies(
                 claim,
               })),
             )
-            .toSorted((left, right) => {
-              return compareClaimTargets(
-                {
-                  relation: "uniques",
-                  graphId: left.entry.params.graphId,
-                  axis: left.claim.axis,
-                  constraintName: left.claim.constraintName,
-                  key: left.claim.key,
-                },
-                {
-                  relation: "uniques",
-                  graphId: right.entry.params.graphId,
-                  axis: right.claim.axis,
-                  constraintName: right.claim.constraintName,
-                  key: right.claim.key,
-                },
-              );
-            });
+            .toSorted((left, right) =>
+              compareClaimAcquisitions(
+                atomicNodeClaimAcquisition(left),
+                atomicNodeClaimAcquisition(right),
+              ),
+            );
         }
 
         function atomicNodeClaimTargetKey(

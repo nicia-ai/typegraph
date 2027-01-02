@@ -6,7 +6,7 @@
  * shape below is one that could bring back a statement per node.
  *
  * REVERT CHECK: without `writeRestoringNodeUpdateSet` every shape issues at
- * least one UPDATE per node; without `nodeUpdateSetReader` the shapes with a
+ * least one UPDATE per node; without `prefetchNodeUpdateSet` the shapes with a
  * unique or disjoint kind issue at least one SELECT per node.
  */
 import { describe, expect, it } from "vitest";

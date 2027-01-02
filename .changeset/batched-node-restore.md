@@ -2,7 +2,11 @@
 "@nicia-ai/typegraph": patch
 ---
 
-`bulkUpsertById()` now restores soft-deleted nodes as a batch. Before, a restored node with a unique constraint took about five statements of its own, so restoring 500 of them sent about 2,500. The same call now sends about ten statements, plus more only when a batch is too large for the database's bind-parameter limit. Results, errors, validity windows and history rows are unchanged.
+`bulkUpsertById()` now restores soft-deleted nodes as a batch. Before, a restored node with a unique constraint took about five statements of its own, so restoring 500 of them sent about 2,500. The same call now sends about ten statements, plus more only when a batch is too large for the database's bind-parameter limit. Results, errors, validity windows and history rows are unchanged, and the schema still runs once for each restored node.
+
+`bulkUpsertById()` updates of live nodes now write the unique key a create would write when the constraint covers a date field whose stored value reads back in another form. Before, such an update could leave a key that did not match a later create of the same value, so the duplicate was accepted.
+
+On PostgreSQL, updating or restoring one node with several unique constraints could deadlock with a bulk write of the same keys, because the two locked the keys in different orders. So could a bulk create of a kind that has both a constraint shared with other kinds and one of its own. Every node write now locks its keys in one order.
 
 If a concurrent writer takes one of the unique keys while such a batch is being written, the enclosing transaction can no longer commit. Updates of live nodes through the same call already behaved this way.
 
