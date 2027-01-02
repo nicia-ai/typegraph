@@ -93,6 +93,11 @@ export class NodeOperationPort<G extends GraphDef = GraphDef> {
       context.coalesceUnchangedUpsertsEnabled;
   }
 
+  /** What a write member of `kind` rejects with when it failed with `error`. */
+  explainWriteFailure(kind: string, error: unknown): unknown {
+    return this.#context.explainWriteFailure(error, { node: [kind] });
+  }
+
   upsertDirtyCheck(
     kind: string,
     id: string,

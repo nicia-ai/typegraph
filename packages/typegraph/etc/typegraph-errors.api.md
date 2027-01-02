@@ -817,6 +817,33 @@ type IndexEntity = "node" | "edge" | "vector" | "system";
 // @public
 type IndexOrigin = "compile-time" | "runtime";
 
+// @public
+export class IndexRowTooLargeError extends TypeGraphError {
+    constructor(message: string, details: IndexRowTooLargeErrorDetails, options: Readonly<{
+        suggestion: string;
+        cause: unknown;
+    }>);
+    // (undocumented)
+    readonly details: IndexRowTooLargeErrorDetails;
+}
+
+// @public
+export type IndexRowTooLargeErrorDetails = Readonly<{
+    operation: "write" | "build";
+    reportedIndex?: string;
+    indexes: readonly IndexRowTooLargeIndex[];
+    writtenKinds: readonly string[];
+}>;
+
+// @public
+export type IndexRowTooLargeIndex = Readonly<{
+    physicalName: string;
+    indexName: string;
+    entity: KindEntity;
+    kind: string;
+    fields: readonly string[];
+}>;
+
 // @public (undocumented)
 type IndexScope =
 /**

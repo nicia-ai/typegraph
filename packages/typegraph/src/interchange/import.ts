@@ -120,6 +120,7 @@ import {
   isIdentityTransitionRestore,
 } from "../identity/service";
 import { identityTransitionLogUnavailableError } from "../identity/transition-log";
+import { explainIndexRowTooLarge } from "../indexes/row-too-large";
 import { type SqlSchema } from "../query/compiler/schema";
 import { orientCompositionEndpoints } from "../registry/composition-relation";
 import { type KindRegistry } from "../registry/kind-registry";
@@ -731,6 +732,12 @@ export async function runImportWritePlanAttempt<G extends GraphDef>(
   return { result, errors, importedNodeIds };
 }
 
+function distinctKinds(
+  rows: readonly Readonly<{ kind: string }>[],
+): readonly string[] {
+  return [...new Set(rows.map(({ kind }) => kind))];
+}
+
 async function importGraphData<G extends GraphDef>(
   store: Store<G>,
   data: GraphData,
@@ -907,7 +914,17 @@ async function importGraphData<G extends GraphDef>(
         transactionMode,
         lock,
       ),
-  );
+  ).catch((error: unknown) => {
+    throw explainIndexRowTooLarge(error, {
+      backend,
+      declarations: graph.indexes,
+      registry,
+      written: {
+        node: distinctKinds(data.nodes),
+        edge: distinctKinds(data.edges),
+      },
+    });
+  });
 
   // A bulk load runs against stale planner statistics until ANALYZE runs
   // (documented regressions: 0.5ms → 5ms traversals on Postgres, 0.9ms →

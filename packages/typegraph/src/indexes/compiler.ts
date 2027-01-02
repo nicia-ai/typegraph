@@ -294,6 +294,76 @@ export function indexNeedsOwnKind(
   );
 }
 
+/** Value types whose index key is always short. */
+const SHORT_KEY_VALUE_TYPES: ReadonlySet<ValueType | undefined> = new Set([
+  "number",
+  "boolean",
+  "date",
+]);
+
+/**
+ * The properties of a B-tree index whose key can be too long for it: every key
+ * and covering property that is not a number, boolean or date. Empty for the
+ * GIN-family methods.
+ */
+export function longKeyProperties(
+  index: RelationalIndexDeclaration,
+): readonly JsonPointer[] {
+  const fields = indexPropertyReads(index)
+    .filter(
+      ({ position, valueType }) =>
+        position !== "where" && !SHORT_KEY_VALUE_TYPES.has(valueType),
+    )
+    .map(({ field }) => field);
+  return [...new Set(fields)];
+}
+
+/**
+ * Whether `index` can hold rows of `kind`: its `where` and the limit
+ * {@link compileIndexPredicate} adds do not rule the kind out.
+ */
+export function indexCoversKind(
+  index: RelationalIndexDeclaration,
+  dialect: SqlDialect,
+  kind: string,
+): boolean {
+  if (kind !== index.kind && indexNeedsOwnKind(index, dialect)) return false;
+  return index.where === undefined || whereAdmitsKind(index.where, kind);
+}
+
+/** `false` only when `expression` is certainly false for rows of `kind`. */
+function whereAdmitsKind(
+  expression: IndexWhereExpression,
+  kind: string,
+): boolean {
+  switch (expression.__type) {
+    case "index_where_and": {
+      return expression.predicates.every((predicate) =>
+        whereAdmitsKind(predicate, kind),
+      );
+    }
+    case "index_where_or": {
+      return expression.predicates.some((predicate) =>
+        whereAdmitsKind(predicate, kind),
+      );
+    }
+    case "index_where_comparison": {
+      const { left, op, right } = expression;
+      if (left.__type !== "index_operand_system" || left.column !== "kind")
+        return true;
+      const values = isIndexWhereLiteralList(right) ? right : [right];
+      const named = values.some((literal) => literal.value === kind);
+      if (op === "eq" || op === "in") return named;
+      if (op === "neq" || op === "notIn") return !named;
+      return true;
+    }
+    case "index_where_not":
+    case "index_where_null_check": {
+      return true;
+    }
+  }
+}
+
 /**
  * The `indexExpressionRevisions` of the value types `index` reads, or
  * `undefined` when none of their expressions ever changed.
