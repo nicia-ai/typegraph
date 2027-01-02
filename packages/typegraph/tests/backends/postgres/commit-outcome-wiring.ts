@@ -133,15 +133,16 @@ const SLOW_READ_SQL = "select pg_sleep(0.3)";
 const SLOW_FAILING_READ_SQL = "select (pg_sleep(0.3)::text || 'x')::int";
 
 /**
- * Holds the connection for 0.4 s, then fails on the server with a division by
- * zero (22012): long enough for a 150 ms node-postgres `query_timeout` to
- * abandon it on the client first.
+ * Holds the connection for 1.5 s, then fails on the server with a division by
+ * zero (22012): long enough for the client's `query_timeout` to abandon it
+ * first. That timeout covers every statement of the transaction, so it leaves
+ * the writes before this one a full second on a slow machine.
  */
 const ABANDONED_FAILING_READ_SQL =
-  "select 1 / (count(*)::int - 1) from pg_sleep(0.4)";
-const CLIENT_QUERY_TIMEOUT_MILLISECONDS = 150;
+  "select 1 / (count(*)::int - 1) from pg_sleep(1.5)";
+const CLIENT_QUERY_TIMEOUT_MILLISECONDS = 1000;
 /** Longer than {@link ABANDONED_FAILING_READ_SQL} runs on the server. */
-const SERVER_FAILURE_WAIT_MILLISECONDS = 700;
+const SERVER_FAILURE_WAIT_MILLISECONDS = 2000;
 
 const DEFERRED_PARENT_TABLE = "commit_outcome_deferred_parent";
 const DEFERRED_CHILD_TABLE = "commit_outcome_deferred_child";

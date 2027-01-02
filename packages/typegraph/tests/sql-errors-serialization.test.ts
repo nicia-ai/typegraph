@@ -127,6 +127,25 @@ describe("isSerializationFailure", () => {
     expect(isSerializationFailure(outer)).toBe(true);
   });
 
+  it.each([
+    // DrizzleQueryError, over a cause with no SQLSTATE of its own.
+    "Failed query: insert into notes (body) values ($1)\nparams: deadlock detected",
+    'Key "could not serialize access" matches two rows',
+  ])("does not match conflict text that a message quotes: %s", (message) => {
+    const error = new Error(message, { cause: new Error("socket closed") });
+    expect(isSerializationFailure(error)).toBe(false);
+  });
+
+  it.each([
+    "error: deadlock detected",
+    "PostgresError: could not serialize access due to concurrent update",
+  ])(
+    "matches the message of a driver error that was printed: %s",
+    (message) => {
+      expect(isSerializationFailure(new Error(message))).toBe(true);
+    },
+  );
+
   it("does not treat a bare string as message evidence", () => {
     // A bare string can never carry a `code` of its own, so the SQLSTATE
     // pass can never corroborate it; treating it as message evidence would

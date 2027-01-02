@@ -17,8 +17,10 @@
 import { ConfigurationError, TransactionConflictError } from "../../errors";
 import { delay } from "../../utils/delay";
 import {
+  isReplayRequest,
   isRetryableConflictError,
   isSerializationFailure,
+  markReplayRequest,
   markRetryableConflictError,
 } from "../../utils/sql-errors";
 import {
@@ -27,13 +29,14 @@ import {
 } from "../async-context";
 import { type BackendCapabilities } from "../types";
 
-/** A Store preflight that cannot proceed safely while its attempt holds locks. */
-class TransactionReplayRequired extends Error {}
-
 /**
  * Names a TypeGraph refusal to proceed in this transaction. The owner may
  * replay from a fresh transaction under the same explicit retry budget it
  * uses for database conflicts. No driver SQLSTATE is invented.
+ *
+ * Its cause carries a mark every copy of this package recognizes: the Store
+ * raises it, and an adapter loaded from another copy has to know it for what it
+ * is. Only the request itself is replayed ({@link isReplayRequest}).
  */
 export function transactionReplayRequired(
   operation: string,
@@ -41,7 +44,7 @@ export function transactionReplayRequired(
 ): TransactionConflictError {
   return new TransactionConflictError(
     { operation, attempts: 1 },
-    { cause: new TransactionReplayRequired(message) },
+    { cause: markReplayRequest(new Error(message)) },
   );
 }
 
@@ -187,6 +190,21 @@ export function __restoreRetriedUnitAsyncContextForTesting(): void {
 }
 
 /**
+ * THE decision whether a fresh attempt may succeed where this one failed: a
+ * conflict of the engine, or a TypeGraph refusal that asks for a fresh
+ * transaction ({@link transactionReplayRequired}). The transaction that has to
+ * keep a failure away from the retry loop
+ * (`drizzle/execution/postgres-commit-outcome.ts`) asks the same question.
+ */
+export function isReplayableFailure(error: unknown, target?: object): boolean {
+  return (
+    isReplayRequest(error) ||
+    isSerializationFailure(unwrapNestedConflict(error), target) ||
+    isSerializationFailure(error, target)
+  );
+}
+
+/**
  * The one classification a retryable failure gets, called both by the retry
  * loop itself and by {@link RetriedUnitFrame} so an attempt can learn — from
  * the very same decision, not a re-spelled copy of it — how its own failure
@@ -212,13 +230,7 @@ function classifyRetriedUnitFailure(
   options: RetriedUnitOptions,
 ): RetriedUnitFailureDisposition {
   const unwrapped = unwrapNestedConflict(error);
-  const retryable =
-    unwrapped instanceof TransactionReplayRequired ||
-    (error instanceof TransactionConflictError ?
-      isSerializationFailure(error, options.target) ||
-      isSerializationFailure(unwrapped, options.target)
-    : isSerializationFailure(unwrapped, options.target));
-  if (!retryable) {
+  if (!isReplayableFailure(error, options.target)) {
     return { retry: false, reported: error };
   }
   if (attemptNumber < options.attempts) return { retry: true };
