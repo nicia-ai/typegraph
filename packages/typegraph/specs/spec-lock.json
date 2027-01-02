@@ -60,7 +60,7 @@
         "src/store/erase.ts": "264290b383446e94c8dd816b385d921e2a24ab7da85ac5249ed90eaf088dadef",
         "src/store/materialize-removals.ts": "3b4191166f86be066802a61429ba2be40116ee8f4246eab27bce68c31dd38c69",
         "src/store/operations/autocommit-single-statement.ts": "d54f688626434e843c3b17ee0462f11f7f05f05e3405255e2c552fbcb95b91af",
-        "src/store/operations/node-operations.ts": "6e31b3ad7e61864708410ec6e92195aa50625014047dc87f28bc7118ae20bfac",
+        "src/store/operations/node-operations.ts": "8835d423984b1e0d44268e626803bbfe16dc13f9a41757338cf2f99f0fd9cdcb",
         "src/store/recorded-capture/clock.ts": "5f92e1b9e3b2f3a7404ebc293b8b2050804c93df3ecc0d249397692b05e0fca2",
         "src/store/recorded-capture/commit-statements.ts": "5d36c8069c238b6b668e07d91092e5181994b00f46a10ee9b91a0878a4bbca26"
       }

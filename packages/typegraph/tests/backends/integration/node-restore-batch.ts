@@ -115,6 +115,12 @@ const datedKey = (field: "slug" | "at") =>
     collation: "binary",
   }) as const;
 
+const DRAWN_IDS = ["A", "B", "C"] as const;
+/** A date no other node of {@link DRAWN_IDS} is given. */
+function drawnDate(id: (typeof DRAWN_IDS)[number], value: number): Date {
+  return new Date(Date.UTC(2026, DRAWN_IDS.indexOf(id), 1 + value));
+}
+
 const PARTY_KEY = {
   name: "nrb_party_key",
   fields: ["key"],
@@ -734,6 +740,242 @@ export function registerNodeRestoreBatchIntegrationTests(
         expect(keys.toSorted()).toEqual([finalKey, "other"].toSorted());
       },
     );
+
+    it("gives back a claim reserved before its update was planned a second time", async () => {
+      const root = context.getBackend();
+      let flipped = 0;
+      let evaluations = 0;
+      const NrbTwice = defineNode("NrbTwice", {
+        schema: z.object({
+          key: z.string().transform((key) => {
+            if (key !== "flip") return key;
+            flipped += 1;
+            return flipped === 1 ? "ghost" : "old";
+          }),
+          // Another value each time, so every plan reserves a claim.
+          slug: z.string().transform((slug) => {
+            evaluations += 1;
+            return `${slug}#${String(evaluations)}`;
+          }),
+        }),
+      });
+      const graphId = nextGraphId();
+      const [store] = await createStoreWithSchema(
+        defineGraph({
+          id: graphId,
+          nodes: {
+            NrbTwice: {
+              type: NrbTwice,
+              unique: (["key", "slug"] as const).map((field) => ({
+                name: `nrb_twice_${field}`,
+                fields: [field],
+                scope: "kind",
+                collation: "binary",
+              })),
+            },
+          },
+          edges: {},
+        }),
+        rewritingCreated(root, "A"),
+        { coalesceUnchangedUpserts: false },
+      );
+
+      const nodes = await store.nodes.NrbTwice.bulkUpsertById([
+        { id: "A", props: { key: "old", slug: "first" } },
+        { id: "B", props: { key: "other", slug: "other" } },
+        { id: "A", props: { key: "flip", slug: "second" } },
+        { id: "A", props: { key: "old", slug: "third" } },
+      ]);
+
+      const [, other, , last] = nodes;
+      expect(flipped).toBe(2);
+      expect(last?.key).toBe("old");
+      const { claims } = await stored(root, graphId, false);
+      const keys = claims.map(
+        (claim) => (JSON.parse(claim) as { key: string }).key,
+      );
+      expect(keys.toSorted()).toEqual(
+        ["old", last?.slug, "other", other?.slug].toSorted(),
+      );
+    });
+
+    it.each(["live", "deleted", "created"])(
+      "runs the schema in the order of the input when it repeats the id of a %s node",
+      async (state) => {
+        const root = context.getBackend();
+        let evaluations = 0;
+        const NrbCounted = defineNode("NrbCounted", {
+          schema: z.object({
+            stamp: z.string().transform((text) => {
+              evaluations += 1;
+              return `${text}#${String(evaluations)}`;
+            }),
+          }),
+        });
+        const [store] = await createStoreWithSchema(
+          defineGraph({
+            id: nextGraphId(),
+            nodes: {
+              NrbCounted: {
+                type: NrbCounted,
+                unique: [
+                  {
+                    name: "nrb_counted_stamp",
+                    fields: ["stamp"],
+                    scope: "kind",
+                    collation: "binary",
+                  },
+                ],
+              },
+            },
+            edges: {},
+          }),
+          root,
+          { coalesceUnchangedUpserts: false },
+        );
+        const ids = ["A", "B"].map((id) => asNodeId<typeof NrbCounted>(id));
+        for (const id of ids) {
+          if (state === "created" && id === "A") continue;
+          await store.nodes.NrbCounted.create({ stamp: id }, { id });
+        }
+        if (state === "deleted") await store.nodes.NrbCounted.bulkDelete(ids);
+
+        evaluations = 0;
+        const nodes = await store.nodes.NrbCounted.bulkUpsertById(
+          ["A", "A", "B"].map((id) => ({ id, props: { stamp: id } })),
+        );
+
+        expect(nodes.map(({ stamp }) => stamp)).toEqual(["A#1", "A#2", "B#3"]);
+      },
+    );
+
+    // MUTATION CHECK: cleaning up by the last plan alone, by the final props,
+    // or not at all each leaves a node with a claim too many or too few.
+    it("leaves each node one claim per constraint, whatever its set repeats, replans or restores", async () => {
+      const root = context.getBackend();
+      let draws: readonly number[] = [];
+      let drawn = 0;
+      // "?" stands for a value that depends on the run of the schema: drawn
+      // for a key, which may come back to the one held, and new for a slug.
+      const unstable = (valueOfRun: (run: number) => string) =>
+        z.string().transform((text) => {
+          if (!text.endsWith("?")) return text;
+          drawn += 1;
+          return text.replace("?", valueOfRun(drawn));
+        });
+      const NrbDrawn = defineNode("NrbDrawn", {
+        schema: z.object({
+          key: unstable((run) => String(draws[run % draws.length])),
+          slug: unstable((run) => `#${String(run)}`),
+          at: z.unknown().optional(),
+        }),
+      });
+      const fields = ["key", "slug", "at"] as const;
+      const entryArb = fc.record({
+        id: fc.constantFrom("A", "A", "A", "B", "C"),
+        key: fc.constantFrom("0", "?"),
+        slug: fc.constantFrom("0", "?", "?", "?"),
+        // Left out, a stored `Date` is read back as text and kept.
+        at: fc.option(fc.integer({ min: 0, max: 2 }), { nil: undefined }),
+      });
+
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(entryArb, { minLength: 1, maxLength: 5 }),
+          fc.array(fc.integer({ min: 0, max: 1 }), {
+            minLength: 2,
+            maxLength: 7,
+          }),
+          fc.constantFrom("none", "live", "deleted"),
+          async (updates, values, storedB) => {
+            // A and C are created, and A's row is then rewritten, so every
+            // update of A was judged against a row it does not find.
+            const set = [
+              { id: "A", key: "0", slug: "0", at: 0 },
+              { id: "C", key: "0", slug: "0", at: 0 },
+              ...updates,
+            ] as const;
+            draws = values;
+            const graphId = nextGraphId();
+            const [store] = await createStoreWithSchema(
+              defineGraph({
+                id: graphId,
+                nodes: {
+                  NrbDrawn: {
+                    type: NrbDrawn,
+                    unique: fields.map((field) => ({
+                      name: `nrb_drawn_${field}`,
+                      fields: [field],
+                      scope: "kind",
+                      collation: "binary",
+                    })),
+                  },
+                },
+                edges: {},
+              }),
+              rewritingCreated(root, "A"),
+              { coalesceUnchangedUpserts: false },
+            );
+            // Values belong to one node each, so no set is refused.
+            if (storedB !== "none") {
+              const props = { key: "B0", slug: "B0", at: drawnDate("B", 0) };
+              await store.nodes.NrbDrawn.create(props, { id: "B" });
+              if (storedB === "deleted")
+                await store.nodes.NrbDrawn.delete(asNodeId("B"));
+            }
+
+            const live = new Set<string>(storedB === "live" ? ["B"] : []);
+            const nodes = await store.nodes.NrbDrawn.bulkUpsertById(
+              set.map(({ id, key, slug, at }) => {
+                // A node that holds no claim yet has to state its date.
+                const date = at ?? (live.has(id) ? undefined : 0);
+                live.add(id);
+                return {
+                  id,
+                  props: {
+                    key: `${id}${key}`,
+                    slug: `${id}${slug}`,
+                    ...(date === undefined ? {} : { at: drawnDate(id, date) }),
+                  },
+                };
+              }),
+            );
+
+            const { claims } = await stored(root, graphId, false);
+            const held = claims.map(
+              (claim) =>
+                JSON.parse(claim) as Readonly<{
+                  constraint_name: string;
+                  node_id: string;
+                  key: string;
+                }>,
+            );
+            const keysOf = (id: string, field: string) =>
+              held
+                .filter(
+                  (claim) =>
+                    claim.node_id === id &&
+                    claim.constraint_name === `nrb_drawn_${field}`,
+                )
+                .map(({ key }) => key);
+            for (const node of new Map(
+              nodes.map((written) => [written.id, written]),
+            ).values()) {
+              expect(keysOf(node.id, "key")).toEqual([node.key]);
+              expect(keysOf(node.id, "slug")).toEqual([node.slug]);
+              // Keyed by the `Date` as it was stated, not by the stored text.
+              expect(keysOf(node.id, "at")).toEqual([
+                JSON.stringify(new Date(node.at as string | Date)),
+              ]);
+            }
+          },
+        ),
+        {
+          numRuns: propertyRuns({ ci: 150, local: 100 }),
+          endOnFailure: true,
+        },
+      );
+    });
 
     it("keeps the claim an earlier write of a repeated id took and a later one left alone", async () => {
       const root = context.getBackend();

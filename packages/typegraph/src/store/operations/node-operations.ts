@@ -2112,11 +2112,15 @@ type NodeUpdateDecision = Readonly<{
   /** The row the image was resolved against. */
   stored: BackendNodeRow;
   image: SettledNodeUpdateImage;
-  /** Claims taken ahead of the write, and the image they were planned from. */
-  reserved?: Readonly<{
+  /**
+   * Claims taken ahead of the write, each time the entry was planned with the
+   * image that plan was made from: an entry may be planned again, and take
+   * claims again, before it is written.
+   */
+  reserved?: readonly Readonly<{
     image: SettledNodeUpdateImage;
     claims: readonly NodeClaimReservation[];
-  }>;
+  }>[];
 }>;
 
 /**
@@ -2684,7 +2688,10 @@ type PreparedNodeUpdateSet = Readonly<{
  *
  * The claims to read follow from the props each entry will store, so those are
  * settled here ({@link settleNodeUpdateImage}). An entry whose props do not
- * validate is refused when its turn comes.
+ * validate is refused when its turn comes. A schema may count its runs, so they
+ * are settled in the order of the set, and only up to the first entry for a node
+ * written earlier in it: that one's props follow from the earlier write. The
+ * claims of the entries from there on are read one at a time.
  *
  * The reader is `target` itself when an entry's row was not read beforehand: its
  * claims are then judged from reads that follow the held read of that row.
@@ -2708,10 +2715,15 @@ async function prefetchNodeUpdateSet<G extends GraphDef>(
     ...created,
     props: created.validatedProps,
   }));
+  // `let` earns its place: one pass, in the order the schemas must run in.
+  let settlesImages = true;
   for (const entry of entries) {
     const { kind, id } = entry.input;
     const ref = nodeRefKey({ kind, id });
-    if (writtenEarlier.has(ref)) continue;
+    if (writtenEarlier.has(ref)) {
+      settlesImages = false;
+      continue;
+    }
     writtenEarlier.add(ref);
     const stored = sources.storedRows?.get(id);
     if (stored === undefined) return target;
@@ -2723,7 +2735,7 @@ async function prefetchNodeUpdateSet<G extends GraphDef>(
       }
     }
     const uniqueConstraints = getNodeRegistration(ctx.graph, kind).unique ?? [];
-    if (uniqueConstraints.length === 0) continue;
+    if (!settlesImages || uniqueConstraints.length === 0) continue;
     const image = settleNodeUpdateImage(ctx, entry, stored);
     if (!image.success) continue;
     const { existingProps, validatedProps: props } = image.data;
@@ -2961,10 +2973,10 @@ function updateClaimsToReserve(
     const decision = requireDefined(nodeUpdateDecisions.get(input));
     nodeUpdateDecisions.set(input, {
       ...decision,
-      reserved: {
-        image: decision.image,
-        claims: [...(decision.reserved?.claims ?? []), ...claims],
-      },
+      reserved: [
+        ...(decision.reserved ?? []),
+        { image: decision.image, claims },
+      ],
     });
   }
   return reserved;
@@ -2985,8 +2997,8 @@ async function releaseReplannedClaims<G extends GraphDef>(
     const decision = nodeUpdateDecisions.get(input);
     return decision === undefined ? [] : [decision];
   });
-  const replanned = decisions.flatMap(({ image, reserved }) =>
-    reserved === undefined || reserved.image === image ? [] : reserved.claims,
+  const replanned = decisions.flatMap(({ image, reserved = [] }) =>
+    reserved.flatMap((plan) => (plan.image === image ? [] : plan.claims)),
   );
   if (replanned.length === 0) return;
   // Each image is the one its entry was written by, over the row it names.
