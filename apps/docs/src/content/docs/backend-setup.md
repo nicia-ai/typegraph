@@ -1452,8 +1452,12 @@ Base-schema versions after 10 follow semver, as `major.minor`:
 
 | Change | What it does | A worker of the previous release |
 | ------ | ------------ | -------------------------------- |
-| Minor (10.0 to 10.1) | Adds a table, an index, or a column that is nullable or has a default | Keeps opening, reading and writing the database |
-| Major (10.1 to 11.0) | Anything else | Refuses the database with `reason: "newer"` |
+| Minor (10.0 to 10.1) | Adds a table or an index | Keeps opening, reading and writing the database, also on connections it already holds |
+| Major (10.1 to 11.0) | Anything else, for example a new column | Refuses to open the database, with `reason: "newer"` |
+
+A new column is a major change even when it is nullable. TypeGraph sends prepared statements that
+return whole rows, and PostgreSQL refuses to run one again after the columns of its table changed
+(`cached plan must not change result type`), so workers that are already connected would fail.
 
 A patch release of the package never changes the base schema. A minor or major release can, and its
 release notes name the new version.
@@ -1467,6 +1471,9 @@ To deploy a release that raises the minor version without stopping workers:
 
 Rolling the workers back is the same in reverse, and leaves the database as it is. For a major
 version, stop the old workers, migrate, then start the new ones.
+
+Creating an index on a large table blocks its writers until the index is built. Build it first with
+`CREATE INDEX CONCURRENTLY`, as the release's notes describe, to keep the workers writing.
 
 Three limits apply:
 

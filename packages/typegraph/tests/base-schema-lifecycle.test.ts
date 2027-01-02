@@ -5,7 +5,6 @@ import {
   assertBaseSchemaVersionNotNewer,
   BASE_SCHEMA_RELEASES,
   createBaseSchemaLifecycle,
-  CURRENT_BASE_SCHEMA_VERSION,
 } from "../src/backend/drizzle/base-schema";
 import {
   BaseSchemaMigrationError,
@@ -37,22 +36,25 @@ function coveredStep(version: number) {
 }
 
 describe("base schema lifecycle state machine", () => {
-  it.each([0, 1.5])("refuses invalid current version %s", (currentVersion) => {
-    expect(() =>
-      createBaseSchemaLifecycle({
-        currentVersion,
-        readVersion: () => Promise.resolve(0),
-        ensureVersionTable: resolvedVoid,
-        writeVersion: (version) => Promise.resolve(version),
-        steps: [],
-      }),
-    ).toThrow(CompilerInvariantError);
-  });
+  it.each([[[]], [[0]], [[1.5]], [[2]], [[1, 3]], [[1, 2, 2]]])(
+    "refuses the release ledger %j",
+    (releases) => {
+      expect(() =>
+        createBaseSchemaLifecycle({
+          releases,
+          readVersion: () => Promise.resolve(0),
+          ensureVersionTable: resolvedVoid,
+          writeVersion: (version) => Promise.resolve(version),
+          steps: releases.map((version) => coveredStep(version)),
+        }),
+      ).toThrow(CompilerInvariantError);
+    },
+  );
 
   it("requires one contiguous adoption step per version", () => {
     expect(() =>
       createBaseSchemaLifecycle({
-        currentVersion: 3,
+        releases: [1, 2, 3],
         readVersion: () => Promise.resolve(0),
         ensureVersionTable: resolvedVoid,
         writeVersion: (version) => Promise.resolve(version),
@@ -61,10 +63,25 @@ describe("base schema lifecycle state machine", () => {
     ).toThrow(CompilerInvariantError);
   });
 
+  it("refuses a registry that skips a released version between two majors", () => {
+    // 1 to 10, then 11000: each is a legal next version, but a database at 10
+    // would be stamped 11.0 without the 10.1 step ever running.
+    const before = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    expect(() =>
+      createBaseSchemaLifecycle({
+        releases: [...before, 10_001, 11_000],
+        readVersion: () => Promise.resolve(10),
+        ensureVersionTable: resolvedVoid,
+        writeVersion: (version) => Promise.resolve(version),
+        steps: [...before, 11_000].map((version) => coveredStep(version)),
+      }),
+    ).toThrow(CompilerInvariantError);
+  });
+
   it("requires the adoption registry to reach the current version", () => {
     expect(() =>
       createBaseSchemaLifecycle({
-        currentVersion: 2,
+        releases: [1, 2],
         readVersion: () => Promise.resolve(0),
         ensureVersionTable: resolvedVoid,
         writeVersion: (version) => Promise.resolve(version),
@@ -74,7 +91,7 @@ describe("base schema lifecycle state machine", () => {
   });
 
   it("refuses the real bundled release ledger's step registry if it stopped one release short", () => {
-    // Tied to the real ledger (`base-schema.ts`'s `CURRENT_BASE_SCHEMA_VERSION`)
+    // Tied to the real ledger (`BASE_SCHEMA_RELEASES`)
     // rather than a literal, so this keeps proving the same thing — a
     // registry missing its last step is refused — as the ledger grows past
     // today's version 3 ("lineage-since-index"). A bundled dialect factory
@@ -82,7 +99,6 @@ describe("base schema lifecycle state machine", () => {
     // construct ANY backend with exactly this error.
     expect(() =>
       createBaseSchemaLifecycle({
-        currentVersion: CURRENT_BASE_SCHEMA_VERSION,
         readVersion: () => Promise.resolve(0),
         ensureVersionTable: resolvedVoid,
         writeVersion: (version) => Promise.resolve(version),
@@ -99,7 +115,7 @@ describe("base schema lifecycle state machine", () => {
     [4, "newer"],
   ] as const)("assertCurrent classifies %s as %s", async (version, reason) => {
     const lifecycle = createBaseSchemaLifecycle({
-      currentVersion: 3,
+      releases: [1, 2, 3],
       readVersion: () => Promise.resolve(version),
       ensureVersionTable: resolvedVoid,
       writeVersion: (writtenVersion) => Promise.resolve(writtenVersion),
@@ -116,7 +132,7 @@ describe("base schema lifecycle state machine", () => {
     const adopted: number[] = [];
     const published: number[] = [];
     const lifecycle = createBaseSchemaLifecycle({
-      currentVersion: 3,
+      releases: [1, 2, 3],
       readVersion: () => Promise.resolve(installedVersion),
       ensureVersionTable: resolvedVoid,
       writeVersion: (version) => {
@@ -143,7 +159,7 @@ describe("base schema lifecycle state machine", () => {
   it("accepts a concurrent adopter that reaches this release and skips superseded work", async () => {
     const adopted: number[] = [];
     const lifecycle = createBaseSchemaLifecycle({
-      currentVersion: 3,
+      releases: [1, 2, 3],
       readVersion: () => Promise.resolve(0),
       ensureVersionTable: resolvedVoid,
       writeVersion: () => Promise.resolve(3),
@@ -165,7 +181,7 @@ describe("base schema lifecycle state machine", () => {
   it("refuses a concurrent adopter from a newer release without a diagnostic reread", async () => {
     const readVersion = vi.fn(() => Promise.resolve(0));
     const lifecycle = createBaseSchemaLifecycle({
-      currentVersion: 3,
+      releases: [1, 2, 3],
       readVersion,
       ensureVersionTable: resolvedVoid,
       writeVersion: () => Promise.resolve(4),
@@ -185,7 +201,7 @@ describe("base schema lifecycle state machine", () => {
     "refuses a step publication that observes %s as %s",
     async (observedVersion, reason) => {
       const lifecycle = createBaseSchemaLifecycle({
-        currentVersion: 1,
+        releases: [1],
         readVersion: () => Promise.resolve(0),
         ensureVersionTable: resolvedVoid,
         writeVersion: () => Promise.resolve(observedVersion),
@@ -203,7 +219,7 @@ describe("base schema lifecycle state machine", () => {
     const regularAdopt = vi.fn(resolvedVoid);
     const afterBootstrapAdopt = vi.fn(resolvedVoid);
     const lifecycle = createBaseSchemaLifecycle({
-      currentVersion: 2,
+      releases: [1, 2],
       readVersion: () => Promise.resolve(0),
       ensureVersionTable: resolvedVoid,
       writeVersion: (version) => Promise.resolve(version),
@@ -280,23 +296,24 @@ function lifecycleAt(
 ) {
   const adopted: number[] = [];
   const published: number[] = [];
+  const releases = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10_001, 10_002, 11_000,
+  ].filter((version) => version <= currentVersion);
   const lifecycle = createBaseSchemaLifecycle({
-    currentVersion,
+    releases,
     readVersion: () => Promise.resolve(installed),
     ensureVersionTable: resolvedVoid,
     writeVersion: (version) => {
       published.push(version);
       return Promise.resolve(write(version));
     },
-    steps: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10_001, 10_002, 11_000]
-      .filter((version) => version <= currentVersion)
-      .map((version) => ({
-        ...coveredStep(version),
-        adopt: () => {
-          adopted.push(version);
-          return Promise.resolve();
-        },
-      })),
+    steps: releases.map((version) => ({
+      ...coveredStep(version),
+      adopt: () => {
+        adopted.push(version);
+        return Promise.resolve();
+      },
+    })),
   });
   return { lifecycle, adopted, published };
 }

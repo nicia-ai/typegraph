@@ -27,6 +27,7 @@ import {
   parseBaseSchemaVersion,
 } from "../src/utils/base-schema-version";
 import {
+  additions,
   type BaseSchemaRuntime,
   type DatabaseLocation,
   provision,
@@ -95,7 +96,7 @@ async function installedVersion(at: DatabaseLocation): Promise<number> {
   return Number(row?.["version"]);
 }
 
-/** Every kind of change a minor version may make, on every base table. */
+/** Every kind of change a minor version may make. */
 async function applyAdditions(
   at: DatabaseLocation,
   version: number,
@@ -116,12 +117,7 @@ async function applyAdditions(
     ]),
   );
   await runSql(at, [
-    ...names.flatMap((name) => [
-      `ALTER TABLE "${name}" ADD COLUMN "added_nullable" TEXT`,
-      `ALTER TABLE "${name}" ADD COLUMN "added_default" INTEGER NOT NULL DEFAULT 0`,
-      `CREATE INDEX "${name}_added_idx" ON "${name}" ("added_nullable")`,
-    ]),
-    'CREATE TABLE "typegraph_added" ("graph_id" TEXT PRIMARY KEY NOT NULL)',
+    ...additions(names),
     `UPDATE ${MARKER_TABLE} SET version = ${String(version)}`,
   ]);
 }
@@ -237,32 +233,36 @@ const LAST_EXACT_RELEASE = "0.78.0";
 describe.each(["sqlite", "pglite"] as const)(
   "the published previous release [%s]",
   (dialect) => {
-    it("keeps working on a database this release migrated, unless the major version changed", async () => {
-      const previous = previousManifest().version;
-      const own = newDatabase(dialect);
-      const at = newDatabase(dialect);
-      await runPrevious({ ...own, task: "provision", writer: "previous" });
-      await provision(current, at);
-      const previousVersion = await installedVersion(own);
+    it.each(["this release created", "it created and this release migrated"])(
+      "keeps working on a database %s, unless the major version changed",
+      async (origin) => {
+        const previous = previousManifest().version;
+        const own = newDatabase(dialect);
+        await runPrevious({ ...own, task: "provision", writer: "previous" });
+        const previousVersion = await installedVersion(own);
+        const at =
+          origin === "this release created" ? newDatabase(dialect) : own;
+        await provision(current, at);
+        expect(await installedVersion(at)).toBe(CURRENT_BASE_SCHEMA_VERSION);
 
-      const outcome = await runPrevious({
-        ...at,
-        task: "work",
-        writer: "previous",
-      });
-      const compatible =
-        previousVersion === CURRENT_BASE_SCHEMA_VERSION ||
-        (previous !== LAST_EXACT_RELEASE &&
-          parseBaseSchemaVersion(previousVersion).major === major);
-      expect(outcome).toEqual(
-        compatible ? worked("previous") : REFUSED_AS_NEWER,
-      );
-      if (!compatible) return;
-      // And this release reads and writes what the previous one left behind.
-      const after = await work(current, at, "current");
-      expect(after).toEqual(worked("previous"));
-      expect(after).toEqual(worked("current"));
-    });
+        const outcome = await runPrevious({
+          ...at,
+          task: "work",
+          writer: "previous",
+        });
+        const compatible =
+          previousVersion === CURRENT_BASE_SCHEMA_VERSION ||
+          (previous !== LAST_EXACT_RELEASE &&
+            parseBaseSchemaVersion(previousVersion).major === major);
+        expect(outcome).toEqual(
+          compatible ? worked("previous") : REFUSED_AS_NEWER,
+        );
+        // This release reads and writes what the previous one left behind.
+        const after = await work(current, at, "current");
+        const writers = compatible ? ["previous", "current"] : ["current"];
+        for (const writer of writers) expect(after).toEqual(worked(writer));
+      },
+    );
   },
 );
 

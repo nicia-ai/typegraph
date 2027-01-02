@@ -69,25 +69,99 @@ async function openBackend(runtime: BaseSchemaRuntime, at: DatabaseLocation) {
     : await runtime.pglite({ dataDir: at.path, vector: false });
 }
 
-/** Creates the database with this release's own DDL and one person in it. */
+/**
+ * The privileged open: creates an empty database with this release's own DDL,
+ * and migrates one an earlier release left behind.
+ */
+export async function migrate(
+  runtime: BaseSchemaRuntime,
+  backend: Core.GraphBackend,
+) {
+  const [store] = await runtime.core.createStoreWithSchema(
+    graphFor(runtime.core),
+    backend,
+    { history: true },
+  );
+  return store;
+}
+
+/** Migrates the database at `at`, and puts one person in it if it is new. */
 export async function provision(
   runtime: BaseSchemaRuntime,
   at: DatabaseLocation,
 ): Promise<void> {
   const { backend } = await openBackend(runtime, at);
   try {
-    const [store] = await runtime.core.createStoreWithSchema(
-      graphFor(runtime.core),
-      backend,
-      { history: true },
-    );
-    await store.nodes.Person.create({ email: "first", name: "first" });
+    const store = await migrate(runtime, backend);
+    if ((await store.nodes.Person.count()) === 0)
+      await store.nodes.Person.create({ email: "first", name: "first" });
   } finally {
     await backend.close();
   }
 }
 
-/** Opens the database without DDL, then writes and reads as `writer`. */
+/** The zero-DDL open of a worker. */
+export async function openWorker(
+  runtime: BaseSchemaRuntime,
+  backend: Core.GraphBackend,
+) {
+  const [store] = await runtime.createVerifiedStore(
+    graphFor(runtime.core),
+    backend,
+    { history: true },
+  );
+  return store;
+}
+type WorkerStore = Awaited<ReturnType<typeof openWorker>>;
+
+/** Writes and reads as `writer`, and returns everyone in the graph. */
+export async function useStore(
+  store: WorkerStore,
+  writer: string,
+): Promise<readonly string[]> {
+  const anchor = await store.recordedNow();
+  if (anchor === undefined) throw new Error("The database has no history");
+
+  const created = await store.nodes.Person.create({
+    email: `${writer}-created`,
+    name: "before",
+  });
+  await store.nodes.Person.update(created.id, { name: writer });
+  const reread = await store.nodes.Person.getById(created.id);
+  if (reread?.name !== writer) throw new Error(`Lost the update of ${writer}`);
+  const batch = await store.nodes.Person.bulkCreate(
+    ["kept", "deleted"].map((name) => ({
+      props: { email: `${writer}-${name}`, name: writer },
+    })),
+  );
+  await store.transaction(async (tx) => {
+    for (const person of batch)
+      await tx.edges.knows.create(created, person, { since: writer });
+  });
+  const deleted = batch[1];
+  if (deleted === undefined) throw new Error("bulkCreate returned one row");
+  await store.nodes.Person.delete(deleted.id);
+  // The unique claim of a deleted person is free again.
+  await store.nodes.Person.create({
+    email: `${writer}-deleted`,
+    name: "again",
+  });
+
+  const people = await store.nodes.Person.find();
+  const before = await store.asOfRecorded(anchor).nodes.Person.scan();
+  const emails = before.data.map((person) => person.email);
+  if (
+    !emails.includes("first") ||
+    emails.some((email) => email.startsWith(writer))
+  )
+    throw new Error(`Wrong history before ${writer}: ${emails.join(", ")}`);
+  const edges = await store.edges.knows.find();
+  if (edges.filter((edge) => edge.since === writer).length !== 1)
+    throw new Error(`Expected one edge of ${writer}`);
+  return people.map((person) => `${person.email}=${person.name}`).toSorted();
+}
+
+/** Opens the database without DDL, then uses it as `writer`. */
 export async function work(
   runtime: BaseSchemaRuntime,
   at: DatabaseLocation,
@@ -97,54 +171,8 @@ export async function work(
   try {
     // The managed SQLite factory reads the marker itself and may refuse here.
     ({ backend } = await openBackend(runtime, at));
-    const [store] = await runtime.createVerifiedStore(
-      graphFor(runtime.core),
-      backend,
-      { history: true },
-    );
-    const anchor = await store.recordedNow();
-    if (anchor === undefined) throw new Error("The database has no history");
-
-    const created = await store.nodes.Person.create({
-      email: `${writer}-created`,
-      name: "before",
-    });
-    await store.nodes.Person.update(created.id, { name: writer });
-    const batch = await store.nodes.Person.bulkCreate(
-      ["kept", "deleted"].map((name) => ({
-        props: { email: `${writer}-${name}`, name: writer },
-      })),
-    );
-    await store.transaction(async (tx) => {
-      for (const person of batch)
-        await tx.edges.knows.create(created, person, { since: writer });
-    });
-    const deleted = batch[1];
-    if (deleted === undefined) throw new Error("bulkCreate returned one row");
-    await store.nodes.Person.delete(deleted.id);
-    // The unique claim of a deleted person is free again.
-    await store.nodes.Person.create({
-      email: `${writer}-deleted`,
-      name: "again",
-    });
-
-    const people = await store.nodes.Person.find();
-    const before = await store.asOfRecorded(anchor).nodes.Person.scan();
-    const emails = before.data.map((person) => person.email);
-    if (
-      !emails.includes("first") ||
-      emails.some((email) => email.startsWith(writer))
-    )
-      throw new Error(`Wrong history before ${writer}: ${emails.join(", ")}`);
-    const edges = await store.edges.knows.find();
-    if (edges.filter((edge) => edge.since === writer).length !== 1)
-      throw new Error(`Expected one edge of ${writer}`);
-    return {
-      opened: true,
-      people: people
-        .map((person) => `${person.email}=${person.name}`)
-        .toSorted(),
-    };
+    const store = await openWorker(runtime, backend);
+    return { opened: true, people: await useStore(store, writer) };
   } catch (error) {
     if (!(error instanceof Error) || error.name !== "BaseSchemaMigrationError")
       throw error;
@@ -156,4 +184,14 @@ export async function work(
   } finally {
     await backend?.close();
   }
+}
+
+/** The changes a minor version may make to each base table, and a new table. */
+export function additions(tables: readonly string[]): readonly string[] {
+  return [
+    ...tables.map(
+      (table) => `CREATE INDEX "${table}_added_idx" ON "${table}" ((1))`,
+    ),
+    'CREATE TABLE "typegraph_added" ("graph_id" TEXT PRIMARY KEY NOT NULL)',
+  ];
 }

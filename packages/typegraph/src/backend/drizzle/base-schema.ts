@@ -14,10 +14,14 @@ import {
  * registry does not reach the same version.
  *
  * `version` is the stored integer (`utils/base-schema-version.ts`). After 10
- * (10.0) comes 10001 (10.1) for an addition, which the previous release keeps
- * working with, or 11000 (11.0) for anything else.
- * `tests/base-schema-previous-release.test.ts` runs the previous release
- * against an addition.
+ * (10.0) comes 10001 (10.1) for a new table or index, which the previous
+ * release keeps working with, or 11000 (11.0) for anything else. A new column
+ * is not an addition: TypeGraph reads whole rows with `SELECT *`, and
+ * PostgreSQL refuses to run such a prepared statement again on a connection
+ * that outlives the change ("cached plan must not change result type").
+ * `tests/base-schema-previous-release.test.ts` runs the previous release on a
+ * migrated database, and `tests/backends/postgres/base-schema-rolling-deploy.test.ts`
+ * keeps a connection open across an addition.
  */
 export const BASE_SCHEMA_RELEASES = [
   {
@@ -160,8 +164,11 @@ type BaseSchemaStep = Readonly<{
 }>;
 
 type BaseSchemaLifecycleOptions = Readonly<{
-  /** Override only for isolated state-machine tests. Bundled backends omit it. */
-  currentVersion?: number;
+  /**
+   * The released versions in order; `steps` has exactly one for each. Override
+   * only for isolated state-machine tests. Bundled backends omit it.
+   */
+  releases?: readonly number[];
   readVersion(): Promise<number | undefined>;
   ensureVersionTable(): Promise<void>;
   /** Monotonically stamp `version` and return the version observed afterward. */
@@ -226,37 +233,36 @@ export function assertBaseSchemaVersionCurrent(
 export function createBaseSchemaLifecycle(
   options: BaseSchemaLifecycleOptions,
 ): BaseSchemaLifecycle {
-  const currentVersion = options.currentVersion ?? CURRENT_BASE_SCHEMA_VERSION;
-  if (!Number.isSafeInteger(currentVersion) || currentVersion < 1) {
-    throw new CompilerInvariantError(
-      "The current base schema version must be a positive safe integer.",
-      { currentVersion },
-    );
+  const releases =
+    options.releases ?? BASE_SCHEMA_RELEASES.map((release) => release.version);
+  for (const [index, version] of releases.entries()) {
+    const previous = releases[index - 1];
+    const follows =
+      previous === undefined ?
+        version === 1
+      : isNextBaseSchemaVersion(previous, version);
+    if (!follows) {
+      throw new CompilerInvariantError(
+        "Base schema releases must start at version 1, each the next minor or major version.",
+        { previousVersion: previous, actualVersion: version },
+      );
+    }
+  }
+  const currentVersion = releases.at(-1);
+  if (currentVersion === undefined) {
+    throw new CompilerInvariantError("The base schema has no release.");
   }
   const steps = options.steps.toSorted(
     (left, right) => left.version - right.version,
   );
-  for (const [index, step] of steps.entries()) {
-    const previous = steps[index - 1];
-    const follows =
-      previous === undefined ?
-        step.version === 1
-      : isNextBaseSchemaVersion(previous.version, step.version);
-    if (!follows) {
-      throw new CompilerInvariantError(
-        "Base schema adoption steps must be contiguous and start at version 1.",
-        { previousVersion: previous?.version, actualVersion: step.version },
-      );
-    }
-  }
-  const lastStep = steps.at(-1);
-  if (lastStep?.version !== currentVersion) {
+  const registered = steps.map((step) => step.version);
+  if (
+    registered.length !== releases.length ||
+    registered.some((version, index) => version !== releases[index])
+  ) {
     throw new CompilerInvariantError(
-      "The base schema adoption registry must end at the current version.",
-      {
-        currentVersion,
-        lastRegisteredVersion: lastStep?.version,
-      },
+      "The base schema adoption registry must have one step for every released version.",
+      { releases, registered },
     );
   }
 

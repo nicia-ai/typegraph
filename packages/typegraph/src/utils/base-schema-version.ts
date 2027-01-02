@@ -1,10 +1,9 @@
 /**
  * The base-schema version is `major.minor`, stored as one integer.
  *
- * A minor version only adds to the one before it: a table, an index, or a
- * column that is nullable or has a default, which a release that does not know
- * about it can ignore and still read and write correctly. Anything else is a
- * new major version. A release therefore opens a database of its own major
+ * A minor version only adds tables and indexes, which a release that does not
+ * know about them can ignore and still read and write correctly. Anything else,
+ * a new column included, is a new major version. A release therefore opens a database of its own major
  * version whose minor version is its own or later.
  *
  * Versions 1 to 10 predate this and are major versions: 10 is 10.0. Every later
