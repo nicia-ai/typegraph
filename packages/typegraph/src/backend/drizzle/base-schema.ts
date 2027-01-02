@@ -1,4 +1,8 @@
 import { BaseSchemaMigrationError, CompilerInvariantError } from "../../errors";
+import {
+  isNextBaseSchemaVersion,
+  parseBaseSchemaVersion,
+} from "../../utils/base-schema-version";
 
 /**
  * Immutable release ledger for TypeGraph-owned physical storage.
@@ -8,6 +12,16 @@ import { BaseSchemaMigrationError, CompilerInvariantError } from "../../errors";
  * bundled backend. The ordered-shape ratchet tests compare the latest entry
  * with generated base DDL, while the lifecycle refuses a backend whose step
  * registry does not reach the same version.
+ *
+ * `version` is the stored integer (`utils/base-schema-version.ts`). After 10
+ * (10.0) comes 10001 (10.1) for a new table or index, which the previous
+ * release keeps working with, or 11000 (11.0) for anything else. A new column
+ * is not an addition: TypeGraph reads whole rows with `SELECT *`, and
+ * PostgreSQL refuses to run such a prepared statement again on a connection
+ * that outlives the change ("cached plan must not change result type").
+ * `tests/base-schema-previous-release.test.ts` runs the previous release on a
+ * migrated database, and `tests/backends/postgres/base-schema-rolling-deploy.test.ts`
+ * keeps a connection open across an addition.
  */
 export const BASE_SCHEMA_RELEASES = [
   {
@@ -114,17 +128,22 @@ export const BASE_SCHEMA_RELEASES = [
   },
 ] as const;
 
-function currentBaseSchemaVersion(): number {
-  const release = BASE_SCHEMA_RELEASES.at(-1);
-  if (release === undefined) {
+const RELEASED_BASE_SCHEMA_VERSIONS: readonly number[] =
+  BASE_SCHEMA_RELEASES.map((release) => release.version);
+
+function latestVersion(releases: readonly number[]): number {
+  const version = releases.at(-1);
+  if (version === undefined) {
     throw new CompilerInvariantError(
       "The base schema release ledger must not be empty.",
     );
   }
-  return release.version;
+  return version;
 }
 
-export const CURRENT_BASE_SCHEMA_VERSION = currentBaseSchemaVersion();
+export const CURRENT_BASE_SCHEMA_VERSION = latestVersion(
+  RELEASED_BASE_SCHEMA_VERSIONS,
+);
 
 export type BaseSchemaLifecycle = Readonly<{
   adopt(): Promise<void>;
@@ -150,8 +169,11 @@ type BaseSchemaStep = Readonly<{
 }>;
 
 type BaseSchemaLifecycleOptions = Readonly<{
-  /** Override only for isolated state-machine tests. Bundled backends omit it. */
-  currentVersion?: number;
+  /**
+   * The released versions in order; `steps` has exactly one for each. Override
+   * only for isolated state-machine tests. Bundled backends omit it.
+   */
+  releases?: readonly number[];
   readVersion(): Promise<number | undefined>;
   ensureVersionTable(): Promise<void>;
   /** Monotonically stamp `version` and return the version observed afterward. */
@@ -159,14 +181,20 @@ type BaseSchemaLifecycleOptions = Readonly<{
   steps: readonly BaseSchemaStep[];
 }>;
 
+/**
+ * THE decision whether a release whose own version is `currentVersion` can use
+ * a database at `installedVersion`. An installed version of the same major and
+ * a later minor only adds to what this release knows, and counts as current.
+ */
 function classifyVersion(
   installedVersion: number | undefined,
   currentVersion: number,
 ): "current" | "missing" | "newer" | "stale" {
   if (installedVersion === undefined) return "missing";
-  if (installedVersion === currentVersion) return "current";
-  if (installedVersion > currentVersion) return "newer";
-  return "stale";
+  if (installedVersion < currentVersion) return "stale";
+  const installed = parseBaseSchemaVersion(installedVersion);
+  const current = parseBaseSchemaVersion(currentVersion);
+  return installed.major === current.major ? "current" : "newer";
 }
 
 function migrationError(
@@ -183,9 +211,9 @@ function migrationError(
 
 /**
  * Refuses with `BaseSchemaMigrationError` unless `installedVersion` is this
- * release's base schema. The one verdict both the root backend's
- * `assertBaseSchemaCurrent` and a schema-write adoption (which reads the
- * marker on the caller's own transaction) apply.
+ * release's base schema or a later minor version of it. The one verdict both
+ * the root backend's `assertBaseSchemaCurrent` and a schema-write adoption
+ * (which reads the marker on the caller's own transaction) apply.
  */
 export function assertBaseSchemaVersionCurrent(
   installedVersion: number | undefined,
@@ -210,31 +238,32 @@ export function assertBaseSchemaVersionCurrent(
 export function createBaseSchemaLifecycle(
   options: BaseSchemaLifecycleOptions,
 ): BaseSchemaLifecycle {
-  const currentVersion = options.currentVersion ?? CURRENT_BASE_SCHEMA_VERSION;
-  if (!Number.isSafeInteger(currentVersion) || currentVersion < 1) {
-    throw new CompilerInvariantError(
-      "The current base schema version must be a positive safe integer.",
-      { currentVersion },
-    );
+  const releases = options.releases ?? RELEASED_BASE_SCHEMA_VERSIONS;
+  const currentVersion = latestVersion(releases);
+  for (const [index, version] of releases.entries()) {
+    const previous = releases[index - 1];
+    const follows =
+      previous === undefined ?
+        version === 1
+      : isNextBaseSchemaVersion(previous, version);
+    if (!follows) {
+      throw new CompilerInvariantError(
+        "Base schema releases must start at version 1, each the next minor or major version.",
+        { previousVersion: previous, actualVersion: version },
+      );
+    }
   }
   const steps = options.steps.toSorted(
     (left, right) => left.version - right.version,
   );
-  for (const [index, step] of steps.entries()) {
-    if (step.version !== index + 1) {
-      throw new CompilerInvariantError(
-        "Base schema adoption steps must be contiguous and start at version 1.",
-        { expectedVersion: index + 1, actualVersion: step.version },
-      );
-    }
-  }
-  if (steps.length !== currentVersion) {
+  const registered = steps.map((step) => step.version);
+  if (
+    registered.length !== releases.length ||
+    registered.some((version, index) => version !== releases[index])
+  ) {
     throw new CompilerInvariantError(
-      "The base schema adoption registry must end at the current version.",
-      {
-        currentVersion,
-        registeredSteps: steps.length,
-      },
+      "The base schema adoption registry must have one step for every released version.",
+      { releases, registered },
     );
   }
 

@@ -39,6 +39,11 @@ authoring entrypoints, `/backend` and `/adapters/drizzle/engine`, are not part
 of it. Using a first-party backend through the application API never depends
 on the authoring surface staying stable.
 
+While the package is below 1.0, semver puts breaking changes in minor releases:
+0.78 to 0.79 may break, 0.78.0 to 0.78.1 does not. Storage has its own version,
+which says whether releases can share a database during a deploy (see
+[Base-schema versions and rolling deploys](/backend-setup/#base-schema-versions-and-rolling-deploys)).
+
 ## What a profile is
 
 A `SqlEngineProfile` is the data and dialect closures one SQL engine

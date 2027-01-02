@@ -286,7 +286,7 @@
     "sqlite-vec": "^0.1.9",
     "tsd": "^0.33.0",
     "tsup": "^9.0.0",
-    "typegraph-previous": "npm:@nicia-ai/typegraph@0.76.0",
+    "typegraph-previous": "npm:@nicia-ai/typegraph@0.78.0",
     "typescript": "^5.9.3",
     "vitest": "^5.1.2",
     "zod": "^4.6.7"

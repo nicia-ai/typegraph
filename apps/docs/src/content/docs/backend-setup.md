@@ -1428,7 +1428,8 @@ numbered privileged adoption lifecycle runs.
 
 `createVerifiedStore`, `assertSchemaCurrent`, and the DML-only graph-template
 APIs read this marker and throw `BaseSchemaMigrationError` when it is missing,
-stale, or newer than the running library. They never attempt repair. Every
+stale, or of a [later major version](#base-schema-versions-and-rolling-deploys)
+than the running library's. They never attempt repair. Every
 schema commit reads it too, so `store.evolve()`, `store.removeKinds()` and
 `withEvolvedTransaction()` on a store a plain `createStore` attached refuse
 the same way before writing, rather than committing a schema document onto a
@@ -1444,6 +1445,49 @@ a breaking graph-schema change while that edge kind has any physical rows,
 including tombstones. Export the affected edges, hard-delete them, publish the
 new schema, and import them again so every row receives a key under the new
 declaration.
+
+### Base-schema versions and rolling deploys
+
+Base-schema versions after 10 follow semver, as `major.minor`:
+
+| Change | What it does | A worker of the previous release |
+| ------ | ------------ | -------------------------------- |
+| Minor (10.0 to 10.1) | Adds a table or an index | Keeps opening, reading and writing the database, also on connections it already holds |
+| Major (10.1 to 11.0) | Anything else, for example a new column | Refuses to open the database, with `reason: "newer"` |
+
+A new column is a major change even when it is nullable. TypeGraph sends prepared statements that
+return whole rows, and PostgreSQL refuses to run one again after the columns of its table changed
+(`cached plan must not change result type`), so workers that are already connected would fail.
+
+A patch release of the package never changes the base schema. A minor or major release can, and its
+release notes name the new version.
+
+To deploy a release that raises the minor version without stopping workers:
+
+1. Run the migration: a privileged `createStoreWithSchema()` of the new release, or the published
+   DDL. Running workers and workers of the old release that start afterwards keep working.
+2. Replace the workers. The new release refuses a database that step 1 has not reached, so the
+   migration always comes first.
+
+Rolling the workers back is the same in reverse, and leaves the database as it is. For a major
+version, stop the old workers, migrate, then start the new ones.
+
+Creating an index on a large table blocks its writers until the index is built. Build it first with
+`CREATE INDEX CONCURRENTLY`, as the release's notes describe, to keep the workers writing.
+
+Three limits apply:
+
+- TypeGraph 0.78 and earlier open only the exact version they were built for. The first base-schema
+  change after them still needs the order of a major version when 0.78 workers are running.
+- An old worker does not maintain what it does not know. Wait until every worker runs the new release
+  before you use a feature that depends on the new storage. This matters most for `store.erase()`: an
+  older release cannot erase data from a table it has never heard of.
+- Cloning a [PostgreSQL working copy](/graph-merge/#postgresql-table-backed-working-copies) needs
+  a source at exactly the running release's version, because the clone copies every column.
+
+The marker stores one integer. Versions up to 10 are stored as they are, and later ones as
+`major * 1000 + minor`, so 10.1 is `10001` and 11.0 is `11000`. Externally managed DDL writes that
+integer, and `BaseSchemaMigrationError.details` reports it.
 
 ### Base-schema version 10: the erasure floor
 

@@ -2492,7 +2492,7 @@ try {
     console.log(error.details);
     // {
     //   installedVersion: undefined,
-    //   requiredVersion: 9,
+    //   requiredVersion: 10,
     //   reason: "missing"
     // }
   }
@@ -2502,7 +2502,11 @@ try {
 `reason` is `"missing"`, `"stale"`, or `"newer"`. For missing or stale
 storage, run `createStoreWithSchema()` or `createAdapterStoreWithSchema()` once
 under a DDL-capable role, or apply the published external base-schema migration.
-A newer marker requires a TypeGraph release that supports that version.
+`"newer"` means a later major version, and requires a TypeGraph release that
+supports it. A later minor version only adds storage and is not an error (see
+[Base-schema versions and rolling deploys](/backend-setup/#base-schema-versions-and-rolling-deploys)).
+The two versions are stored integers: after 10, `major * 1000 + minor`, so
+`10001` is version 10.1.
 
 ## Query Errors
 
