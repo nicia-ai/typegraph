@@ -12,6 +12,8 @@ import {
   GraphAlgorithmConvergenceError,
   UnsupportedBackendCapabilityError,
 } from "../../errors";
+import type { TraversalExpansion } from "../../query/ast";
+import type { DefaultAliasExpansionAxis } from "../../query/builder/alias-expansion";
 import { compileKindFilter } from "../../query/compiler/predicate-utils";
 import {
   compileTemporalFilter,
@@ -56,18 +58,41 @@ import {
   resolveReadSchema,
   resolveTemporalOptions,
 } from "./context";
+import {
+  resolveOrientedEdgeKinds,
+  resolveSemanticEdgeMembers,
+  resolveSemanticNodeKinds,
+  type SemanticEdgeMember,
+} from "./semantic";
 import type { PathNode, TraversalDirection } from "./types";
 
 type WorkingTableIdentifier = ReturnType<typeof sql.identifier>;
 type CapturedFailure = Readonly<{ error: unknown }>;
 
+/**
+ * One bind-budget-sized slice of oriented physical edge kinds:
+ * `forwardEdgeKinds` traverse physically `from -> to`, while
+ * `reverseEdgeKinds` traverse physically `to -> from`.
+ */
+export type OrientedEdgeChunk = Readonly<{
+  forwardEdgeKinds: readonly string[];
+  reverseEdgeKinds: readonly string[];
+}>;
+
 export type IterativeGraphOperation = Readonly<{
   backend: StatementBackend;
   ctx: AlgorithmContext;
   edgeKindChunks: readonly (readonly string[])[];
+  semanticEdgeMembers: readonly SemanticEdgeMember[];
+  expand: TraversalExpansion;
+  expansion: DefaultAliasExpansionAxis;
+  resolveIdentity: boolean;
+  maxEdgeKindsPerQuery: number;
   direction: TraversalDirection;
   maxWorkingSetSize: number;
   nodeTemporalFilter: ReturnType<typeof compileTemporalFilter>;
+  sourceNodeTemporalFilter: ReturnType<typeof compileTemporalFilter>;
+  targetNodeTemporalFilter: ReturnType<typeof compileTemporalFilter>;
   edgeTemporalFilter: ReturnType<typeof compileTemporalFilter>;
   schema: ReturnType<typeof resolveReadSchema>;
   /**
@@ -154,7 +179,12 @@ export async function seedWorkingTableFromNodes(
   nodeKinds: readonly string[] | undefined,
   seedColumns: readonly WorkingTableNodeSeedColumn[],
 ): Promise<void> {
-  if (nodeKinds?.length === 0) return;
+  const resolvedNodeKinds = resolveSemanticNodeKinds(
+    context.operation.ctx,
+    nodeKinds,
+    context.operation.expansion,
+  );
+  if (resolvedNodeKinds?.length === 0) return;
   const additionalColumns =
     seedColumns.length === 0 ?
       sql.empty()
@@ -169,7 +199,33 @@ export async function seedWorkingTableFromNodes(
         seedColumns.map((column) => column.value),
         sql`, `,
       )}`;
+  const kindColumn =
+    context.operation.resolveIdentity ?
+      sql.raw("n_src.kind")
+    : sql.raw("n.kind");
   const compileSeedStatement = (nodeKindFilter: SqlFragment): SqlFragment => {
+    if (context.operation.resolveIdentity) {
+      return sql`
+        INSERT INTO ${context.workingTable}
+          (graph_id, run_id, node_id, node_kind${additionalColumns})
+        SELECT ${context.graphId}, ${context.runId}, n.id, n.kind${additionalValues}
+        FROM (
+          SELECT DISTINCT
+            COALESCE(c.class_id, n_src.id) AS id,
+            COALESCE(c.class_kind, n_src.kind) AS kind
+          FROM ${context.operation.schema.nodesTable} n_src
+          LEFT JOIN ${context.operation.schema.identityClosureTable} c
+            ON c.graph_id = ${context.graphId}
+            AND c.member_kind = n_src.kind
+            AND c.member_id = n_src.id
+          WHERE n_src.graph_id = ${context.graphId}
+            AND ${nodeKindFilter}
+            AND ${context.operation.sourceNodeTemporalFilter}
+        ) n
+        WHERE TRUE
+        ON CONFLICT (graph_id, run_id, node_kind, node_id) DO NOTHING
+      `;
+    }
     return sql`
       INSERT INTO ${context.workingTable}
         (graph_id, run_id, node_id, node_kind${additionalColumns})
@@ -189,24 +245,21 @@ export async function seedWorkingTableFromNodes(
   // The full-graph seed carries no kind binds and only has to fit; a scoped
   // seed also needs room for at least one kind bind before it can be chunked.
   const kindBindBudget = parameterLimit - fixedParameterCount;
-  if (kindBindBudget < (nodeKinds === undefined ? 0 : 1)) {
+  if (kindBindBudget < (resolvedNodeKinds === undefined ? 0 : 1)) {
     throw new ConfigurationError(
       "An iterative graph operation cannot fit its node-kind initialization within the backend bind-parameter limit.",
       { fixedParameterCount, parameterLimit },
     );
   }
 
-  if (nodeKinds === undefined) {
+  if (resolvedNodeKinds === undefined) {
     await context.executeTemporary(fixedStatement);
     return;
   }
 
-  const normalizedKinds = [...new Set(nodeKinds)].toSorted((left, right) =>
-    compareCodePoints(left, right),
-  );
-  for (const kindChunk of chunkValues(normalizedKinds, kindBindBudget)) {
+  for (const kindChunk of chunkValues(resolvedNodeKinds, kindBindBudget)) {
     await context.executeTemporary(
-      compileSeedStatement(compileKindFilter(sql.raw("n.kind"), kindChunk)),
+      compileSeedStatement(compileKindFilter(kindColumn, kindChunk)),
     );
   }
 }
@@ -681,7 +734,10 @@ export async function fetchVisibleWorkingNodes(
       ),
       sql` OR `,
     );
-    const query = sql`SELECT n.id, n.kind FROM ${operation.schema.nodesTable} n WHERE n.graph_id = ${operation.ctx.graphId} AND (${endpointFilter}) AND ${operation.nodeTemporalFilter}`;
+    const query =
+      operation.resolveIdentity ?
+        sql`SELECT DISTINCT COALESCE(c.class_id, n.id) AS id, COALESCE(c.class_kind, n.kind) AS kind FROM ${operation.schema.nodesTable} n LEFT JOIN ${operation.schema.identityClosureTable} c ON c.graph_id = ${operation.ctx.graphId} AND c.member_kind = n.kind AND c.member_id = n.id WHERE n.graph_id = ${operation.ctx.graphId} AND (${endpointFilter}) AND ${operation.nodeTemporalFilter}`
+      : sql`SELECT n.id, n.kind FROM ${operation.schema.nodesTable} n WHERE n.graph_id = ${operation.ctx.graphId} AND (${endpointFilter}) AND ${operation.nodeTemporalFilter}`;
     const rows = await operation.backend.execute<VisibleNodeRow>(
       asCompiledReadRowsSql(query),
     );
@@ -690,6 +746,50 @@ export async function fetchVisibleWorkingNodes(
   return [...nodes.values()].toSorted((left, right) =>
     compareNodeIdentity(left, right),
   );
+}
+
+/**
+ * Splits oriented physical edge kinds into bind-budget chunks for the given
+ * traversal direction, respecting `implies` and `inverseOf` orientation flips.
+ */
+export function orientedEdgeChunksFor(
+  operation: IterativeGraphOperation,
+  direction: TraversalDirection,
+): readonly OrientedEdgeChunk[] {
+  const oriented = resolveOrientedEdgeKinds(
+    operation.semanticEdgeMembers,
+    direction,
+  );
+  if (
+    oriented.forwardEdgeKinds.length > 0 &&
+    oriented.reverseEdgeKinds.length > 0 &&
+    oriented.forwardEdgeKinds.length === oriented.reverseEdgeKinds.length &&
+    oriented.forwardEdgeKinds.every(
+      (kind, index) => kind === oriented.reverseEdgeKinds[index],
+    )
+  ) {
+    return chunkValues(
+      oriented.forwardEdgeKinds,
+      operation.maxEdgeKindsPerQuery,
+    ).map((chunk) => ({
+      forwardEdgeKinds: chunk,
+      reverseEdgeKinds: chunk,
+    }));
+  }
+  const chunks: OrientedEdgeChunk[] = [];
+  for (const chunk of chunkValues(
+    oriented.forwardEdgeKinds,
+    operation.maxEdgeKindsPerQuery,
+  )) {
+    chunks.push({ forwardEdgeKinds: chunk, reverseEdgeKinds: [] });
+  }
+  for (const chunk of chunkValues(
+    oriented.reverseEdgeKinds,
+    operation.maxEdgeKindsPerQuery,
+  )) {
+    chunks.push({ forwardEdgeKinds: [], reverseEdgeKinds: chunk });
+  }
+  return chunks;
 }
 
 /**
@@ -706,11 +806,11 @@ export async function reduceExpandedWorkingSet<T>(
 ): Promise<ReadonlyMap<NodeIdentityKey, T>> {
   const reduced = new Map<NodeIdentityKey, T>();
   const workingSetRelations = compileWorkingSetRelations(operation, workingSet);
-  for (const edgeKinds of operation.edgeKindChunks) {
+  for (const edgeChunk of orientedEdgeChunksFor(operation, direction)) {
     for (const relation of workingSetRelations) {
       const rows = await operation.backend.execute<ExpansionRow>(
         asCompiledReadRowsSql(
-          compileExpansionQuery(operation, relation, direction, edgeKinds),
+          compileExpansionQuery(operation, relation, edgeChunk),
         ),
       );
       for (const row of rows) {
@@ -819,30 +919,48 @@ const INCOMING_DIRECTION_FIELDS = {
   targetKindField: "from_kind",
 } as const satisfies DirectionFields;
 
-function fieldsForDirection(
-  direction: TraversalDirection,
-): readonly DirectionFields[] {
-  switch (direction) {
-    case "out": {
-      return [OUTGOING_DIRECTION_FIELDS];
-    }
-    case "in": {
-      return [INCOMING_DIRECTION_FIELDS];
-    }
-    case "both": {
-      return [OUTGOING_DIRECTION_FIELDS, INCOMING_DIRECTION_FIELDS];
-    }
+function compileOrientedUnion(
+  edgeChunk: OrientedEdgeChunk,
+  compileBranch: (
+    fields: DirectionFields,
+    edgeKinds: readonly string[],
+  ) => SqlFragment,
+): SqlFragment {
+  const branches: SqlFragment[] = [];
+  if (edgeChunk.forwardEdgeKinds.length > 0) {
+    branches.push(
+      compileBranch(OUTGOING_DIRECTION_FIELDS, edgeChunk.forwardEdgeKinds),
+    );
   }
+  if (edgeChunk.reverseEdgeKinds.length > 0) {
+    branches.push(
+      compileBranch(INCOMING_DIRECTION_FIELDS, edgeChunk.reverseEdgeKinds),
+    );
+  }
+  return sql.join(branches, sql` UNION ALL `);
 }
 
-function compileDirectionUnion(
+function normalizeOrientedEdgeChunk(
   direction: TraversalDirection,
-  compileDirection: (fields: DirectionFields) => SqlFragment,
-): SqlFragment {
-  return sql.join(
-    fieldsForDirection(direction).map((fields) => compileDirection(fields)),
-    sql` UNION ALL `,
-  );
+  edgeSelection: OrientedEdgeChunk | readonly string[],
+): OrientedEdgeChunk {
+  if (!Array.isArray(edgeSelection)) {
+    return edgeSelection as OrientedEdgeChunk;
+  }
+  switch (direction) {
+    case "out": {
+      return { forwardEdgeKinds: edgeSelection, reverseEdgeKinds: [] };
+    }
+    case "in": {
+      return { forwardEdgeKinds: [], reverseEdgeKinds: edgeSelection };
+    }
+    case "both": {
+      return {
+        forwardEdgeKinds: edgeSelection,
+        reverseEdgeKinds: edgeSelection,
+      };
+    }
+  }
 }
 
 /**
@@ -909,12 +1027,11 @@ function compileWorkingSetValues(workingSet: readonly PathNode[]): SqlFragment {
 function compileExpansionQuery(
   operation: IterativeGraphOperation,
   workingSetRelation: SqlFragment,
-  direction: TraversalDirection,
-  edgeKinds: readonly string[],
+  edgeChunk: OrientedEdgeChunk,
 ): ReturnType<typeof sql> {
   const workingCte = sql`WITH working_set(node_id, node_kind) AS (${workingSetRelation})`;
 
-  const expansion = compileDirectionUnion(direction, (fields) =>
+  const expansion = compileOrientedUnion(edgeChunk, (fields, edgeKinds) =>
     compileDirectionalExpansion(
       operation,
       sql`working_set`,
@@ -934,9 +1051,10 @@ export function compileWorkingTableExpansion(
   workingTable: WorkingTableIdentifier,
   sourceFilter: SqlFragment,
   direction: TraversalDirection,
-  edgeKinds: readonly string[],
+  edgeSelection: OrientedEdgeChunk | readonly string[],
 ): SqlFragment {
-  return compileDirectionUnion(direction, (fields) =>
+  const edgeChunk = normalizeOrientedEdgeChunk(direction, edgeSelection);
+  return compileOrientedUnion(edgeChunk, (fields, edgeKinds) =>
     compileDirectionalExpansion(
       operation,
       workingTable,
@@ -962,10 +1080,11 @@ export function compileWorkingTableEdgeExpansion(
   workingTable: WorkingTableIdentifier,
   sourceFilter: SqlFragment,
   direction: TraversalDirection,
-  edgeKinds: readonly string[],
+  edgeSelection: OrientedEdgeChunk | readonly string[],
   sourceProjection?: SqlFragment,
 ): SqlFragment {
-  return compileDirectionUnion(direction, (fields) =>
+  const edgeChunk = normalizeOrientedEdgeChunk(direction, edgeSelection);
+  return compileOrientedUnion(edgeChunk, (fields, edgeKinds) =>
     compileDirectionalEdgeExpansion(
       operation,
       workingTable,
@@ -1000,6 +1119,10 @@ function compileDirectionalExpansion(
     targetField,
     targetKindField,
   );
+  if (operation.resolveIdentity) {
+    // Physical endpoint visibility is already enforced inside edgeExpansion.
+    return edgeExpansion;
+  }
   const weightColumn =
     operation.weightExpression === undefined ? sql`` : sql`, expanded.weight`;
   return sql`SELECT expanded.source_id, expanded.source_kind, n.id AS target_id, n.kind AS target_kind${weightColumn} FROM (${edgeExpansion}) expanded JOIN ${operation.schema.nodesTable} n ON n.graph_id = ${operation.ctx.graphId} AND n.id = expanded.target_id AND n.kind = expanded.target_kind WHERE ${operation.nodeTemporalFilter}`;
@@ -1023,6 +1146,9 @@ function compileDirectionalEdgeExpansion(
     : sql`, ${operation.weightExpression} AS weight`;
   const sourceColumns =
     sourceProjection === undefined ? sql`` : sql`, ${sourceProjection}`;
+  if (operation.resolveIdentity) {
+    return sql`SELECT w.node_id AS source_id, w.node_kind AS source_kind${sourceColumns}, COALESCE(c_tgt.class_id, e.${sql.raw(targetField)}) AS target_id, COALESCE(c_tgt.class_kind, e.${sql.raw(targetKindField)}) AS target_kind${weightColumn} FROM ${workingRelation} w LEFT JOIN ${operation.schema.identityClosureTable} c_w ON c_w.graph_id = ${operation.ctx.graphId} AND c_w.class_kind = w.node_kind AND c_w.class_id = w.node_id JOIN ${operation.schema.edgesTable} e ON e.graph_id = ${operation.ctx.graphId} AND e.${sql.raw(joinField)} = COALESCE(c_w.member_id, w.node_id) AND e.${sql.raw(joinKindField)} = COALESCE(c_w.member_kind, w.node_kind) JOIN ${operation.schema.nodesTable} n_src ON n_src.graph_id = ${operation.ctx.graphId} AND n_src.id = e.${sql.raw(joinField)} AND n_src.kind = e.${sql.raw(joinKindField)} JOIN ${operation.schema.nodesTable} n_tgt ON n_tgt.graph_id = ${operation.ctx.graphId} AND n_tgt.id = e.${sql.raw(targetField)} AND n_tgt.kind = e.${sql.raw(targetKindField)} LEFT JOIN ${operation.schema.identityClosureTable} c_tgt ON c_tgt.graph_id = ${operation.ctx.graphId} AND c_tgt.member_kind = e.${sql.raw(targetKindField)} AND c_tgt.member_id = e.${sql.raw(targetField)} WHERE ${sourceFilter} AND ${edgeKindFilter} AND ${operation.edgeTemporalFilter} AND ${operation.sourceNodeTemporalFilter} AND ${operation.targetNodeTemporalFilter}`;
+  }
   return sql`SELECT w.node_id AS source_id, w.node_kind AS source_kind${sourceColumns}, e.${sql.raw(targetField)} AS target_id, e.${sql.raw(targetKindField)} AS target_kind${weightColumn} FROM ${workingRelation} w JOIN ${operation.schema.edgesTable} e ON e.${sql.raw(joinField)} = w.node_id AND e.${sql.raw(joinKindField)} = w.node_kind AND e.graph_id = ${operation.ctx.graphId} WHERE ${sourceFilter} AND ${edgeKindFilter} AND ${operation.edgeTemporalFilter}`;
 }
 
@@ -1044,26 +1170,21 @@ function createOperation(
 ): IterativeGraphOperation {
   const temporal = resolveTemporalOptions(ctx, options);
   const currentTimestamp = currentReadInstant();
-  const nodeTemporalFilter = compileTemporalFilter({
-    mode: temporal.temporalMode,
-    ...(temporal.asOf === undefined ? {} : { asOf: temporal.asOf }),
-    ...(temporal.recordedAsOf === undefined ?
-      {}
-    : { recordedAsOf: temporal.recordedAsOf }),
-    tableAlias: "n",
-    currentTimestamp,
-    recordedReadBinding: ctx.recordedReadBinding,
-  });
-  const edgeTemporalFilter = compileTemporalFilter({
-    mode: temporal.temporalMode,
-    ...(temporal.asOf === undefined ? {} : { asOf: temporal.asOf }),
-    ...(temporal.recordedAsOf === undefined ?
-      {}
-    : { recordedAsOf: temporal.recordedAsOf }),
-    tableAlias: "e",
-    currentTimestamp,
-    recordedReadBinding: ctx.recordedReadBinding,
-  });
+  const buildTemporalFilter = (tableAlias: string) =>
+    compileTemporalFilter({
+      mode: temporal.temporalMode,
+      ...(temporal.asOf === undefined ? {} : { asOf: temporal.asOf }),
+      ...(temporal.recordedAsOf === undefined ?
+        {}
+      : { recordedAsOf: temporal.recordedAsOf }),
+      tableAlias,
+      currentTimestamp,
+      recordedReadBinding: ctx.recordedReadBinding,
+    });
+  const nodeTemporalFilter = buildTemporalFilter("n");
+  const sourceNodeTemporalFilter = buildTemporalFilter("n_src");
+  const targetNodeTemporalFilter = buildTemporalFilter("n_tgt");
+  const edgeTemporalFilter = buildTemporalFilter("e");
   const weightExpression =
     options.weightProperty === undefined ?
       undefined
@@ -1072,12 +1193,26 @@ function createOperation(
         options.weightProperty,
         options.defaultWeight,
       );
+  const expand: TraversalExpansion = options.expand ?? "none";
+  const expansion: DefaultAliasExpansionAxis = options.expansion ?? "exact";
+  const resolveIdentity = options.resolveIdentity === true;
   const direction = options.direction ?? "out";
-  const branchCount = direction === "both" ? 2 : 1;
+  const semanticEdgeMembers = resolveSemanticEdgeMembers(
+    ctx,
+    options.edges,
+    expand,
+  );
+  const oriented = resolveOrientedEdgeKinds(semanticEdgeMembers, direction);
+  const hasBothBranches =
+    direction === "both" ||
+    (oriented.forwardEdgeKinds.length > 0 &&
+      oriented.reverseEdgeKinds.length > 0);
+  const branchCount = hasBothBranches ? 2 : 1;
   const parameterLimit =
     backend.capabilities.maxBindParameters ?? DEFAULT_MAX_BIND_PARAMETERS;
   const reservedPerBranch =
     RESERVED_TEMPORAL_BIND_PARAMETERS_PER_BRANCH +
+    (resolveIdentity ? 12 : 0) +
     (weightExpression === undefined ? 0 : (
       RESERVED_WEIGHT_BIND_PARAMETERS_PER_BRANCH
     ));
@@ -1091,12 +1226,13 @@ function createOperation(
     );
   }
   const edgeKindChunks = chunkValues(
-    [...new Set(options.edges)].toSorted((left, right) =>
+    [...oriented.allEdgeKinds].toSorted((left, right) =>
       compareStrings(left, right),
     ),
     maxEdgeKindsPerQuery,
   );
   const largestEdgeKindChunk = Math.max(
+    1,
     ...edgeKindChunks.map((chunk) => chunk.length),
   );
   const maxWorkingSetSize = Math.floor(
@@ -1115,9 +1251,16 @@ function createOperation(
     backend,
     ctx,
     edgeKindChunks,
+    semanticEdgeMembers,
+    expand,
+    expansion,
+    resolveIdentity,
+    maxEdgeKindsPerQuery,
     direction,
     maxWorkingSetSize,
     nodeTemporalFilter,
+    sourceNodeTemporalFilter,
+    targetNodeTemporalFilter,
     edgeTemporalFilter,
     schema: resolveReadSchema(ctx, options),
     workingMemory: resolveWorkingMemory(options.workingMemory),

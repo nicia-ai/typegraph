@@ -10,6 +10,7 @@ import {
   ConfigurationError,
   UnsupportedBackendCapabilityError,
 } from "../../errors";
+import type { DefaultAliasExpansionAxis } from "../../query/builder/alias-expansion";
 import { MAX_EXPLICIT_RECURSIVE_DEPTH } from "../../query/compiler/recursive";
 import {
   type RecordedReadBinding,
@@ -32,6 +33,7 @@ import type {
   AlgorithmCyclePolicy,
   NodeIdentifier,
   PathNode,
+  SemanticAlgorithmOptions,
   TraversalDirection,
 } from "./types";
 
@@ -58,8 +60,10 @@ export type InternalTemporalOptions = Readonly<{
 }>;
 
 export type InternalTraversalOptions = InternalTemporalOptions &
+  SemanticAlgorithmOptions &
   Readonly<{
     edges: readonly string[];
+    expansion?: DefaultAliasExpansionAxis | undefined;
     maxHops?: number;
     direction?: TraversalDirection;
     cyclePolicy?: AlgorithmCyclePolicy;

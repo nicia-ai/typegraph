@@ -96,7 +96,42 @@ The unweighted traversal methods share the following options. Weighted methods l
 | `cyclePolicy` | `"prevent" \| "allow"` | `"prevent"` | Compatibility option; both values use set-based node de-duplication |
 | `temporalMode` | `TemporalMode` | `graph.defaults.temporalMode` | Filter applied to nodes and edges along the traversal — see [Temporal Behavior](#temporal-behavior) |
 | `asOf` | `string` (ISO-8601) | *(none)* | Snapshot timestamp, required when `temporalMode: "asOf"` |
+| `expand` | `"none" \| "implying" \| "inverse" \| "all"` | `"none"` | Ontology edge expansion mode — see [Ontology Expansion and Identity Resolution](#ontology-expansion-and-identity-resolution) |
+| `resolveIdentity` | `boolean` | `false` | Collapse `sameAs` equivalence classes via `identityClosure` (supported in `"current"` valid-time mode only) |
 | `workingMemory` | `string` | *(inherits server `work_mem`)* | Opt-in, transaction-scoped `work_mem` override for iterative rounds on PostgreSQL (`SET LOCAL` semantics); validated as `<digits>kB\|MB\|GB` within 64kB–2147483647kB, ignored by SQLite |
+
+### Ontology Expansion and Identity Resolution
+
+Every algorithm accepts `expand` and `resolveIdentity`, and the whole-graph
+algorithms that take `nodeKinds` (`weaklyConnectedComponents`,
+`stronglyConnectedComponents`, `findCycles`, `labelPropagation`, `pageRank`,
+and `personalizedPageRank`) also accept `expansion`:
+
+- **`expand`** (`"none" | "implying" | "inverse" | "all"`, default **`"none"`**)
+  expands `edges` through declared `implies` and `inverseOf` ontology relations.
+  Unlike `query().traverse()`, which defaults to `"inverse"` and reads
+  `queryDefaults.traversalExpansion`, algorithms default to `"none"` and do
+  **not** inherit `queryDefaults`.
+  - `"none"` — only the listed edge kinds.
+  - `"implying"` — adds edge kinds that transitively imply the listed kinds
+    without flipping direction.
+  - `"inverse"` — adds declared inverse edge kinds in the opposite physical
+    direction (single inverse step).
+  - `"all"` — repeats `implies` and `inverseOf` to a fixpoint (for example,
+    `inverseOf(A, B), implies(C, B), inverseOf(C, D)` also reaches `D`).
+- **`expansion`** (`"exact" | "subclasses"`, default **`"exact"`**) controls
+  whether `nodeKinds` expands through `subClassOf` and `equivalentTo`. Unlike
+  `query().from()`, which defaults to `"subclasses"` and reads
+  `queryDefaults.expansion`, algorithms default to `"exact"` and do **not**
+  inherit `queryDefaults`. Passing `expansion: "subclasses"` without `nodeKinds`
+  or passing `"narrower"` throws `ConfigurationError`.
+- **`resolveIdentity`** (`boolean`, default `false`) collapses
+  `sameAs`-equivalent nodes onto their canonical `(class_kind, class_id)`
+  representative via `identityClosure` so edges incident to any alias
+  participate in the traversal or induced subgraph. Because `identityClosure`
+  materializes only the live `"current"` state, `resolveIdentity: true` is
+  refused with `ConfigurationError` under `"asOf"`, `"includeEnded"`,
+  `"includeTombstones"`, or `recordedAsOf`.
 
 Every algorithm rejects with `KindNotFoundError` when `edges`, or the
 `nodeKinds` scope of `labelPropagation`, `weaklyConnectedComponents`,
@@ -356,11 +391,11 @@ iteration but teleports to weighted seed nodes instead of uniformly across the
 graph. Both methods operate on the visible induced graph; `nodeKinds` can narrow
 that graph without allowing transitions through excluded nodes.
 
-Every algorithm's `nodeKinds` matches each listed kind exactly. Unlike a query
-source, which is polymorphic by default, it does not include a kind's
-`subClassOf` or `equivalentTo` kinds: `nodeKinds: ["Party"]` excludes `Person`
-nodes even where `Person` is a subclass of `Party`. List every kind the induced
-graph should hold (see [Scope at a glance](/queries/source#scope-at-a-glance)).
+By default, every algorithm's `nodeKinds` matches each listed kind exactly
+(`expansion: "exact"`). Unlike a query source, which is polymorphic by default
+and reads `queryDefaults.expansion`, algorithms do not include `subClassOf` or
+`equivalentTo` kinds unless you pass `expansion: "subclasses"` alongside
+`nodeKinds` (see [Scope at a glance](/queries/source#scope-at-a-glance)).
 
 ```typescript
 const globalScores = await store.algorithms.pageRank({
@@ -537,15 +572,20 @@ const cyclicMemberships = await store.algorithms.stronglyConnectedComponents({
 // [{ id, kind, componentId, componentKind, size, hasCycle }, ...]
 ```
 
-`edges` requires at least one registered edge kind. `nodeKinds` matches exact
-kinds and defaults to all visible nodes. An edge participates when both
+`edges` requires at least one registered edge kind. `nodeKinds` defaults to all
+visible nodes and matches exact kinds unless `expansion: "subclasses"` is set.
+An edge participates when both
 endpoints are in the selection and the edge is visible at the same temporal
 coordinate. As in WCC, the component identity is the smallest `(id, kind)` member
 under portable binary ordering, `size` counts the component's visible nodes, and
 memberships are ordered by `(componentId, componentKind)`, then by the member's
 `(id, kind)`. Joining an SCC result to a WCC result on `(componentKind,
 componentId)` therefore needs no translation. `hasCycle` is true when the
-component has multiple members or a visible self-loop.
+component has multiple members or a visible self-loop (note that under
+`expand: "inverse"` or `"all"` with a self-inverse edge such as
+`inverseOf(peer, peer)`, a single physical edge makes its endpoints mutually
+reachable so `hasCycle` can be `true` even though `findCycles` excludes 2-cycles
+that reuse one physical edge).
 
 One SQL statement reads the selected node and edge rows at a consistent
 snapshot, including on adapters without a temporary-table capability. TypeGraph
@@ -584,7 +624,11 @@ Each cycle starts at its smallest node by `(id, kind)` in binary order.
 `edges[i]` connects `nodes[i]` to `nodes[(i + 1) % length]`, so an edge
 closing a cycle requires no repeated node. A self-loop has length 1. When
 selected parallel edges connect the same two nodes, the hop uses the smallest
-edge ID in binary order, with edge kind breaking ties.
+edge ID in binary order, with edge kind breaking ties. Cycles that reuse the
+same physical edge more than once (such as traversing a single
+`inverseOf(peer, peer)` edge forward and backward as a 2-cycle) are excluded and
+do not count toward `maxCycles` or `truncated`; real 2-cycles made of two
+distinct edges and length-1 self-loops are kept.
 
 The result is sorted by length and then by the canonical node sequence, which
 compares nodes by `(id, kind)`. When `maxCycles` truncates, the result is the

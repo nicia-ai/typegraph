@@ -1,4 +1,5 @@
 import { GraphAlgorithmWorkingSetLimitError } from "../../errors";
+import type { DefaultAliasExpansionAxis } from "../../query/builder/alias-expansion";
 import { compileKindFilter } from "../../query/compiler/predicate-utils";
 import { withPinnedReadInstant } from "../../query/compiler/temporal";
 import type { DialectAdapter } from "../../query/dialect/types";
@@ -19,15 +20,23 @@ import {
   type NodeIdentityKey,
   nodeIdentityKey,
 } from "./iterative-graph-operation";
+import {
+  assertSemanticOptionsSupported,
+  resolveOrientedEdgeKinds,
+  resolveSemanticEdgeMembers,
+  resolveSemanticNodeKinds,
+} from "./semantic";
 import { findStronglyConnectedComponents } from "./tarjan";
-import type { PathEdge, PathNode } from "./types";
+import type { PathEdge, PathNode, SemanticAlgorithmOptions } from "./types";
 
 const DEFAULT_MAX_WORKING_SET_SIZE = 100_000;
 
 type WorkingSetOptions = InternalTemporalOptions &
+  SemanticAlgorithmOptions &
   Readonly<{
     edges: readonly string[];
     nodeKinds?: readonly string[];
+    expansion?: DefaultAliasExpansionAxis | undefined;
     maxWorkingSetSize?: number;
   }>;
 
@@ -59,6 +68,7 @@ export async function loadDirectedWorkingGraph(
   options: WorkingSetOptions,
   algorithm: string,
 ): Promise<Iterable<WorkingNode>> {
+  assertSemanticOptionsSupported(ctx, options, algorithm);
   assertEdgeKinds(ctx, options.edges);
   assertNodeKindScope(ctx, options.nodeKinds);
   assertPositiveSafeIntegerOption(
@@ -70,7 +80,7 @@ export async function loadDirectedWorkingGraph(
     options.maxWorkingSetSize ?? DEFAULT_MAX_WORKING_SET_SIZE;
 
   const query = withPinnedReadInstant(() =>
-    compileWorkingSet(ctx, options, maxWorkingSetSize + 1),
+    compileWorkingSet(ctx, options, maxWorkingSetSize + 1, algorithm),
   );
   const rows = await ctx.backend.execute<WorkingRow>(
     asCompiledReadRowsSql(query),
@@ -104,43 +114,151 @@ function compileWorkingSet(
   ctx: AlgorithmContext,
   options: WorkingSetOptions,
   rowLimit: number,
+  algorithm: string,
 ): SqlFragment {
-  const { nodesTable, edgesTable } = resolveReadSchema(ctx, options);
-  const nodeKindFilter =
-    options.nodeKinds === undefined ?
-      sql.empty()
-    : sql`AND ${compileSelectedKinds(ctx.dialect, sql`n.kind`, options.nodeKinds)}`;
-  const edgeKindFilter = compileSelectedKinds(
-    ctx.dialect,
-    sql`e.kind`,
-    options.edges,
+  const { nodesTable, edgesTable, identityClosureTable } = resolveReadSchema(
+    ctx,
+    options,
   );
+  const resolveIdentity = options.resolveIdentity === true;
+  const resolvedNodeKinds = resolveSemanticNodeKinds(
+    ctx,
+    options.nodeKinds,
+    options.expansion,
+    algorithm,
+  );
+  const members = resolveSemanticEdgeMembers(
+    ctx,
+    options.edges,
+    options.expand,
+    algorithm,
+  );
+  const oriented = resolveOrientedEdgeKinds(members, "out");
 
-  // The node CTE never materializes more than the overflow threshold. If it
-  // reaches the threshold, its own rows already prove that the result cannot
-  // fit. Otherwise it contains every selected node, so joining it at both
-  // endpoints gives exactly the induced edges. The outer limit bounds the
-  // combined rows handed to the driver, with one extra row to prove overflow.
-  return sql`
-    WITH selected_nodes AS (
+  const nodeKindFilter =
+    resolvedNodeKinds === undefined ?
+      sql.empty()
+    : sql`AND ${compileSelectedKinds(ctx.dialect, sql`n.kind`, resolvedNodeKinds)}`;
+
+  const selectedNodesCte =
+    resolveIdentity ?
+      sql`
+        SELECT DISTINCT
+          COALESCE(c.class_id, n.id) AS id,
+          COALESCE(c.class_kind, n.kind) AS kind
+        FROM ${nodesTable} n
+        LEFT JOIN ${identityClosureTable} c
+          ON c.graph_id = ${ctx.graphId}
+          AND c.member_kind = n.kind
+          AND c.member_id = n.id
+        WHERE n.graph_id = ${ctx.graphId}
+          AND ${resolveTemporalFilter(ctx, options, "n")}
+          ${nodeKindFilter}
+        LIMIT ${rowLimit}
+      `
+    : sql`
       SELECT n.id, n.kind
       FROM ${nodesTable} n
       WHERE n.graph_id = ${ctx.graphId}
         AND ${resolveTemporalFilter(ctx, options, "n")}
         ${nodeKindFilter}
       LIMIT ${rowLimit}
+    `;
+
+  const compileEdgeBranch = (
+    edgeKinds: readonly string[],
+    reversed: boolean,
+  ): SqlFragment => {
+    const edgeKindFilter = compileSelectedKinds(
+      ctx.dialect,
+      sql`e.kind`,
+      edgeKinds,
+    );
+    const sourceId = reversed ? sql.raw("e.to_id") : sql.raw("e.from_id");
+    const sourceKind = reversed ? sql.raw("e.to_kind") : sql.raw("e.from_kind");
+    const targetId = reversed ? sql.raw("e.from_id") : sql.raw("e.to_id");
+    const targetKind = reversed ? sql.raw("e.from_kind") : sql.raw("e.to_kind");
+
+    if (resolveIdentity) {
+      return sql`
+        SELECT
+          'edge' AS row_type,
+          source.id,
+          source.kind,
+          target.id AS target_id,
+          target.kind AS target_kind,
+          e.id AS edge_id,
+          e.kind AS edge_kind
+        FROM ${edgesTable} e
+        JOIN ${nodesTable} n_src
+          ON n_src.graph_id = ${ctx.graphId}
+          AND n_src.kind = ${sourceKind}
+          AND n_src.id = ${sourceId}
+        JOIN ${nodesTable} n_tgt
+          ON n_tgt.graph_id = ${ctx.graphId}
+          AND n_tgt.kind = ${targetKind}
+          AND n_tgt.id = ${targetId}
+        LEFT JOIN ${identityClosureTable} c_src
+          ON c_src.graph_id = ${ctx.graphId}
+          AND c_src.member_kind = ${sourceKind}
+          AND c_src.member_id = ${sourceId}
+        LEFT JOIN ${identityClosureTable} c_tgt
+          ON c_tgt.graph_id = ${ctx.graphId}
+          AND c_tgt.member_kind = ${targetKind}
+          AND c_tgt.member_id = ${targetId}
+        JOIN selected_nodes source
+          ON source.kind = COALESCE(c_src.class_kind, ${sourceKind})
+          AND source.id = COALESCE(c_src.class_id, ${sourceId})
+        JOIN selected_nodes target
+          ON target.kind = COALESCE(c_tgt.class_kind, ${targetKind})
+          AND target.id = COALESCE(c_tgt.class_id, ${targetId})
+        WHERE e.graph_id = ${ctx.graphId}
+          AND ${resolveTemporalFilter(ctx, options, "e")}
+          AND ${resolveTemporalFilter(ctx, options, "n_src")}
+          AND ${resolveTemporalFilter(ctx, options, "n_tgt")}
+          AND ${edgeKindFilter}
+      `;
+    }
+
+    return sql`
+      SELECT
+        'edge' AS row_type,
+        ${sourceId} AS id,
+        ${sourceKind} AS kind,
+        ${targetId} AS target_id,
+        ${targetKind} AS target_kind,
+        e.id AS edge_id,
+        e.kind AS edge_kind
+      FROM ${edgesTable} e
+      JOIN selected_nodes source
+        ON source.kind = ${sourceKind} AND source.id = ${sourceId}
+      JOIN selected_nodes target
+        ON target.kind = ${targetKind} AND target.id = ${targetId}
+      WHERE e.graph_id = ${ctx.graphId}
+        AND ${resolveTemporalFilter(ctx, options, "e")}
+        AND ${edgeKindFilter}
+    `;
+  };
+
+  const branches: SqlFragment[] = [
+    sql`
+      SELECT 'node' AS row_type, id, kind, NULL AS target_id, NULL AS target_kind,
+             NULL AS edge_id, NULL AS edge_kind
+      FROM selected_nodes
+    `,
+  ];
+  if (oriented.forwardEdgeKinds.length > 0) {
+    branches.push(compileEdgeBranch(oriented.forwardEdgeKinds, false));
+  }
+  if (oriented.reverseEdgeKinds.length > 0) {
+    branches.push(compileEdgeBranch(oriented.reverseEdgeKinds, true));
+  }
+
+  return sql`
+    WITH selected_nodes AS (
+      ${selectedNodesCte}
     )
-    SELECT 'node' AS row_type, id, kind, NULL AS target_id, NULL AS target_kind,
-           NULL AS edge_id, NULL AS edge_kind
-    FROM selected_nodes
-    UNION ALL
-    SELECT 'edge' AS row_type, e.from_id, e.from_kind, e.to_id, e.to_kind, e.id, e.kind
-    FROM ${edgesTable} e
-    JOIN selected_nodes source ON source.kind = e.from_kind AND source.id = e.from_id
-    JOIN selected_nodes target ON target.kind = e.to_kind AND target.id = e.to_id
-    WHERE e.graph_id = ${ctx.graphId}
-      AND ${resolveTemporalFilter(ctx, options, "e")}
-      AND ${edgeKindFilter}
+    ${sql.join(branches, sql` UNION ALL `)}
     LIMIT ${rowLimit}
   `;
 }

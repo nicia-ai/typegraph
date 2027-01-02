@@ -7,6 +7,7 @@ import {
   resolveMaxHops,
   resolveNodeEndpoint,
 } from "./context";
+import { assertSemanticOptionsSupported } from "./semantic";
 import type { NodeIdentifier, ShortestPathResult } from "./types";
 
 export async function executeShortestPath(
@@ -15,6 +16,7 @@ export async function executeShortestPath(
   to: NodeIdentifier,
   options: InternalTraversalOptions,
 ): Promise<ShortestPathResult | undefined> {
+  assertSemanticOptionsSupported(ctx, options, "shortestPath");
   assertEdgeKinds(ctx, options.edges);
   const maxHops = resolveMaxHops(
     options.maxHops,

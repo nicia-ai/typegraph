@@ -468,6 +468,7 @@ export type {
   PersonalizedPageRankSeed,
   ReachableNode,
   ReachableOptions,
+  SemanticAlgorithmOptions,
   ShortestPathOptions,
   ShortestPathResult,
   StronglyConnectedComponentMembership,
