@@ -11,6 +11,10 @@ import type {
   AtomicNodePostimageEntry,
 } from "../../capabilities/atomic-mutation-program";
 import type { NodeRowLockTarget } from "../../capabilities/node-row-lock-plan";
+import {
+  statementFormsOf,
+  type StatementTarget,
+} from "../../capabilities/statement-forms";
 import type {
   InsertNodeParams,
   NodeInsertClaim,
@@ -252,7 +256,7 @@ function paramsOf(
 
 function claimInputCte(
   tables: Tables,
-  dialect: SqlDialect,
+  statementTarget: StatementTarget,
   entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
   alias: string,
 ): SQL {
@@ -286,7 +290,7 @@ function claimInputCte(
           ];
         }),
     },
-    dialect,
+    statementTarget,
   );
   return sql`${sql.identifier(alias)} (${columns}) AS (${rows})`;
 }
@@ -338,12 +342,13 @@ function claimOwnerMatches(tables: Tables, dialect: SqlDialect): SQL {
  */
 export function buildAtomicNodeClaimUpsertWithSchemaFence(
   tables: Tables,
-  dialect: SqlDialect,
+  statementTarget: StatementTarget,
   entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
   ownerRowLocks: readonly SQL[] = [],
 ): SQL {
+  const { dialect } = statementFormsOf(statementTarget);
   assertClaimEntries(entries, schemaFence);
   const { uniques } = tables;
   const columns = sql.raw(
@@ -383,7 +388,7 @@ export function buildAtomicNodeClaimUpsertWithSchemaFence(
   return sql`
     WITH
       ${schemaFenceCte(tables, schemaFence, schemaLockClause)}${ownerRowCteList},
-      ${claimInputCte(tables, dialect, entries, CLAIM_INPUT_ALIAS)}
+      ${claimInputCte(tables, statementTarget, entries, CLAIM_INPUT_ALIAS)}
     INSERT INTO ${uniques} (${columns})
     SELECT
       ${inputColumn("graph_id")},
@@ -434,7 +439,7 @@ export function buildAtomicNodeClaimUpsertWithSchemaFence(
  */
 export function buildAtomicNodeClaimGatePredicateWithSchemaFence(
   tables: Tables,
-  dialect: SqlDialect,
+  statementTarget: StatementTarget,
   entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
@@ -457,7 +462,7 @@ export function buildAtomicNodeClaimGatePredicateWithSchemaFence(
     EXISTS (
       WITH
         ${schemaFenceCte(tables, schemaFence, schemaLockClause)},
-        ${claimInputCte(tables, dialect, entries, CLAIM_INPUT_ALIAS)}
+        ${claimInputCte(tables, statementTarget, entries, CLAIM_INPUT_ALIAS)}
       SELECT 1
       FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)}
       WHERE NOT EXISTS (
@@ -493,7 +498,7 @@ export function buildAtomicNodeClaimGatePredicateWithSchemaFence(
  */
 export function buildAtomicNodeClaimCleanupWithSchemaFence(
   tables: Tables,
-  dialect: SqlDialect,
+  statementTarget: StatementTarget,
   entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
@@ -513,7 +518,7 @@ export function buildAtomicNodeClaimCleanupWithSchemaFence(
   return sql`
     WITH
       ${schemaFenceCte(tables, schemaFence, schemaLockClause)},
-      ${claimInputCte(tables, dialect, entries, CLAIM_INPUT_ALIAS)},
+      ${claimInputCte(tables, statementTarget, entries, CLAIM_INPUT_ALIAS)},
       ${unused} AS MATERIALIZED (
         SELECT * FROM ${input}
         WHERE (
@@ -617,7 +622,7 @@ const KEPT_CLAIM_ALIAS = "atomic_node_kept_claim";
  */
 export function buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
   tables: Tables,
-  dialect: SqlDialect,
+  statementTarget: StatementTarget,
   input: Readonly<{
     graphId: string;
     kind: string;
@@ -643,7 +648,7 @@ export function buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
   const keptCte =
     input.kept.length === 0 ?
       sql.empty()
-    : sql`, ${claimInputCte(tables, dialect, input.kept, KEPT_CLAIM_ALIAS)}`;
+    : sql`, ${claimInputCte(tables, statementTarget, input.kept, KEPT_CLAIM_ALIAS)}`;
   const keepsClaim =
     input.kept.length === 0 ?
       sql.empty()

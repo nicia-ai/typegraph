@@ -1733,7 +1733,7 @@ declared surface disagrees with what TypeGraph can safely execute:
 
 | `details.code` | Raised when |
 | --- | --- |
-| `CAPABILITY_DECLARATION_CONTRADICTION` | `recursiveTraversal.supported` and its `reason` contradict each other: unsupported without a reason, or supported with a dangling reason. |
+| `CAPABILITY_DECLARATION_CONTRADICTION` | `recursiveTraversal.supported` and its `reason` contradict each other: unsupported without a reason, or supported with a dangling reason. Also raised when a declared [statement form](/backend-authoring#declining-a-statement-form) does not fit the dialect or another declared capability; `details.members` then names each capability to change. |
 | `RECURSIVE_TRAVERSAL_UNSUPPORTED` | A backend declares recursive traversal unsupported and a recursive query, subgraph read, or historical identity operation needs it. `details.operation` names the refusing path and `details.reason` echoes the backend declaration. |
 | `CONSTRAINT_CLAIM_SURFACE_MISMATCH` | The `constraintClaims` declaration and the claim members implemented by the backend disagree in either direction. |
 | `BUNDLE_PORT_SURFACE_MISMATCH` | A non-claim capability bundle resolves a required member as present, but the backend port used by the operation cannot reach it. Fallback-disposition members degrade through their documented fallback instead of throwing this code. |
@@ -2492,7 +2492,7 @@ try {
     console.log(error.details);
     // {
     //   installedVersion: undefined,
-    //   requiredVersion: 9,
+    //   requiredVersion: 10,
     //   reason: "missing"
     // }
   }
@@ -2502,7 +2502,11 @@ try {
 `reason` is `"missing"`, `"stale"`, or `"newer"`. For missing or stale
 storage, run `createStoreWithSchema()` or `createAdapterStoreWithSchema()` once
 under a DDL-capable role, or apply the published external base-schema migration.
-A newer marker requires a TypeGraph release that supports that version.
+`"newer"` means a later major version, and requires a TypeGraph release that
+supports it. A later minor version only adds storage and is not an error (see
+[Base-schema versions and rolling deploys](/backend-setup/#base-schema-versions-and-rolling-deploys)).
+The two versions are stored integers: after 10, `major * 1000 + minor`, so
+`10001` is version 10.1.
 
 ## Query Errors
 

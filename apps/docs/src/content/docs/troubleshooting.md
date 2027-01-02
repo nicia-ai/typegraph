@@ -386,13 +386,14 @@ role. See
 ### `BaseSchemaMigrationError` from a zero-DDL runtime path
 
 **Cause:** `createVerifiedStore`, `assertSchemaCurrent`, or graph-template
-registration/instantiation found a missing, stale, or newer deployment-wide
-base-schema marker. These paths deliberately do not repair physical storage.
+registration/instantiation found a deployment-wide base-schema marker that is
+missing, stale, or of a later major version. These paths deliberately do not repair physical storage.
 
 **Solution:** For a missing or stale marker, run
 `createStoreWithSchema(graph, adminBackend)` once under a DDL-capable role, or
 apply the published external base-schema migration and stamp its marker last.
-For a newer marker, deploy a TypeGraph release that supports that version.
+For a newer marker, deploy a TypeGraph release that supports that version. See
+[Base-schema versions and rolling deploys](/backend-setup/#base-schema-versions-and-rolling-deploys).
 The error details include `installedVersion`, `requiredVersion`, and `reason`.
 
 ### `MigrationError` from `createVerifiedStore` / `assertSchemaCurrent`

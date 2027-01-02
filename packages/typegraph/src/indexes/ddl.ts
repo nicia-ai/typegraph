@@ -131,7 +131,7 @@ function generateTableIndexDDL(
  * query compiler emits for the field (`jsonExtract` → `"props" #> ARRAY[…]`
  * for containment, `jsonExtractText` → `#>>` for text), because Postgres
  * matches expression indexes structurally: `(props #> ARRAY['tags']) @> $1`
- * and `(props #>> ARRAY['name']) ILIKE $1 ESCAPE '\'` both hit their GIN
+ * and `(props #>> ARRAY['name']) ILIKE $1` both hit their GIN
  * (verified against parameterized prepared statements). No scope prefix
  * columns, uniqueness, or partial clause: a GIN indexes one expression, and
  * the query's `graph_id` / `kind` equality filters apply as residual

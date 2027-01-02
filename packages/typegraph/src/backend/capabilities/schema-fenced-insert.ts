@@ -29,9 +29,19 @@ function markSchemaFencedInsertEligible<T extends object>(target: T): T {
 }
 
 /**
+ * THE decision whether a statement that checks the schema version beside its
+ * write also excludes a concurrent schema change. `lock` embeds `FOR SHARE`,
+ * and serialized writers leave nothing to exclude. Otherwise the schema fence
+ * has to be taken before the write, or the write refused.
+ */
+export function statementCarriesSchemaFence(plan: WriteFencePlan): boolean {
+  return plan.kind !== "unfenced" && plan.kind !== "row";
+}
+
+/**
  * Marks `target` schema-fenced-insert eligible only when `fencePlan` fences
  * concurrent writers with a mechanism the fused insert can actually compose
- * itself into — `kind !== "unfenced"` AND `kind !== "row"`. A `row` plan's
+ * itself into ({@link statementCarriesSchemaFence}). A `row` plan's
  * keyed exclusion is a full standalone statement against the fences relation
  * (`FenceStatements.acquireKeyed`, an `INSERT ... RETURNING`), not a bare
  * expression like `row`'s `lock` sibling supplies: there is no fragment to
@@ -47,7 +57,7 @@ export function markSchemaFencedInsertEligibleUnderFence<T extends object>(
   target: T,
   fencePlan: WriteFencePlan,
 ): T {
-  if (fencePlan.kind !== "unfenced" && fencePlan.kind !== "row") {
+  if (statementCarriesSchemaFence(fencePlan)) {
     markSchemaFencedInsertEligible(target);
   }
   return target;

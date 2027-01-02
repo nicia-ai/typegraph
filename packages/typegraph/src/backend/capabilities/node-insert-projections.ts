@@ -9,6 +9,7 @@ import {
   type AtomicNodeClaimSupport,
   supportsAtomicNodeClaims,
 } from "./atomic-mutation-program";
+import { resolveStatementForms } from "./statement-forms";
 
 export type NodeProjectionInsertTarget = BackendIdentity &
   Pick<GraphBackend, "commands">;
@@ -22,7 +23,9 @@ export function supportsNodeInsertProjectionRequirements(
   target: NodeProjectionInsertTarget,
   requirements: NodeInsertProjectionRequirements,
 ): boolean {
+  if (!requirements.fulltext && !requirements.embedding) return true;
   return (
+    resolveStatementForms(target).writesInWith &&
     (!requirements.fulltext ||
       target.fulltextStrategy?.buildSyncFromInsertedNode !== undefined) &&
     (!requirements.embedding ||

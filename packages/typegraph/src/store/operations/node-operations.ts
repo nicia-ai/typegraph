@@ -8542,6 +8542,9 @@ async function writeRestoringNodeUpdateSet<G extends GraphDef>(
       .map(({ id }) => id),
   );
   if (
+    // Asked before the batch is tried, so the set judged here is the one that
+    // is written: preparing it again would evaluate each schema twice.
+    operationEntryBackend(frame).updateResolvedNodesBatch === undefined ||
     !restoringSetMayBeBatched(ctx, entries, prepared, storedRows) ||
     !resolvedNodeBatchCanMoveClaims(createUniquenessContext(ctx, target), {
       uniqueConstraints,
