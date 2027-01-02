@@ -37,10 +37,11 @@ import {
   alreadyAppliedRowWrite,
   createUniquenessContext,
   isUniquenessClaimEntry,
-  keepsEveryNodeClaim,
   type LiveNodeClaimTransition,
   type NodeClaimContext,
   nodeClaimEntries,
+  type NodeClaimMove,
+  nodeClaimMove,
   nodeClaimsToAcquire,
   type UniquenessClaimEntry,
   type UniquenessContext,
@@ -134,17 +135,17 @@ export function resolvedNodeBatchCanMoveClaims(
   ctx: Parameters<typeof resolvedNodeUniqueSidecarBatchIsReachable>[0],
   batch: Readonly<{
     uniqueConstraints: readonly UniqueConstraint[];
-    claimMovers: ReadonlySet<string>;
+    claimMoves: ReadonlyMap<string, NodeClaimMove>;
   }>,
 ): boolean {
   return (
-    (batch.uniqueConstraints.length === 0 && batch.claimMovers.size === 0) ||
+    (batch.uniqueConstraints.length === 0 && batch.claimMoves.size === 0) ||
     resolvedNodeUniqueSidecarBatchIsReachable(ctx)
   );
 }
 
 /**
- * Which nodes of a set of live-row updates move a uniqueness claim, or
+ * The claims each node of a set of live-row updates moves, by id, or
  * `undefined` when the updates' order decides what the set stores.
  *
  * A set of updates is sequential by contract. Order matters only where a node
@@ -152,13 +153,17 @@ export function resolvedNodeBatchCanMoveClaims(
  * release and is refused before it. Every other set stores the same rows and
  * claims in any order, so it can be written as a whole.
  */
-export function movedClaimOwners(
+export function liveNodeClaimMoves(
   registry: UniquenessContext["registry"],
   updates: readonly LiveNodeClaimTransition[],
-): ReadonlySet<string> | undefined {
-  const moved = updates.filter(
-    (update) => !keepsEveryNodeClaim(registry, update),
+): ReadonlyMap<string, NodeClaimMove> | undefined {
+  const moves = new Map(
+    updates.flatMap((update) => {
+      const move = nodeClaimMove(registry, update);
+      return move === undefined ? [] : [[update.id, move] as const];
+    }),
   );
+  const moved = updates.filter(({ id }) => moves.has(id));
   const claimRowKeys = (
     { kind, id, constraints }: LiveNodeClaimTransition,
     props: Record<string, unknown>,
@@ -179,7 +184,7 @@ export function movedClaimOwners(
       return holder !== undefined && holder !== update.id;
     }),
   );
-  return takesAnothersKey ? undefined : new Set(moved.map(({ id }) => id));
+  return takesAnothersKey ? undefined : moves;
 }
 
 /** The claim rows two proposals share a competition for. */

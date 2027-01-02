@@ -43,7 +43,10 @@ import {
   deriveBackend,
   projectBackendWithout,
 } from "../../../src/backend/derive-backend";
-import type { GraphBackend } from "../../../src/backend/types";
+import type {
+  GraphBackend,
+  InsertUniqueParams,
+} from "../../../src/backend/types";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
@@ -463,75 +466,225 @@ export function registerNodeRestoreBatchIntegrationTests(
       expect(claims).toHaveLength(3);
     });
 
-    it("evaluates each entry's schema once, and stores what that evaluation gave", async () => {
-      const root = context.getBackend();
-      const graphId = nextGraphId();
-      let evaluations = 0;
-      const refused = new Set<string>();
-      const NrbStamped = defineNode("NrbStamped", {
-        schema: z.object({
-          stamp: z.string().transform((text) => {
-            evaluations += 1;
-            return `${text}#${String(evaluations)}`;
-          }),
-          // Refuses a value the first time it is seen, and only then.
-          fickle: z
-            .string()
-            .optional()
-            .refine((value) => {
-              if (value === undefined || refused.has(value)) return true;
-              refused.add(value);
-              return false;
-            }),
-        }),
-      });
-      const [store] = await createStoreWithSchema(
-        defineGraph({
-          id: graphId,
-          nodes: {
-            NrbStamped: {
-              type: NrbStamped,
-              unique: [
-                {
-                  name: "nrb_stamp",
-                  fields: ["stamp"],
-                  scope: "kind",
-                  collation: "binary",
+    it.each([
+      ["the backend's batch", false],
+      ["a batch that writes nothing", true],
+    ])(
+      "evaluates each entry's schema once over %s, and stores what that evaluation gave",
+      async (_, refuses) => {
+        let refusedBatches = 0;
+        const root =
+          refuses ?
+            withTransactions(context.getBackend(), (target) =>
+              deriveBackend(target, {
+                capabilities: target.capabilities,
+                updateResolvedNodesBatch: () => {
+                  refusedBatches += 1;
+                  return Promise.resolve([]);
                 },
-              ],
+              }),
+            )
+          : context.getBackend();
+        const graphId = nextGraphId();
+        let evaluations = 0;
+        const refused = new Set<string>();
+        const NrbStamped = defineNode("NrbStamped", {
+          schema: z.object({
+            stamp: z.string().transform((text) => {
+              evaluations += 1;
+              return `${text}#${String(evaluations)}`;
+            }),
+            // Refuses a value the first time it is seen, and only then.
+            fickle: z
+              .string()
+              .optional()
+              .refine((value) => {
+                if (value === undefined || refused.has(value)) return true;
+                refused.add(value);
+                return false;
+              }),
+          }),
+        });
+        const [store] = await createStoreWithSchema(
+          defineGraph({
+            id: graphId,
+            nodes: {
+              NrbStamped: {
+                type: NrbStamped,
+                unique: [
+                  {
+                    name: "nrb_stamp",
+                    fields: ["stamp"],
+                    scope: "kind",
+                    collation: "binary",
+                  },
+                ],
+              },
+            },
+            edges: {},
+          }),
+          root,
+        );
+        const ids = ["n0", "n1", "n2"];
+        const inputs = ids.map((id) => ({ id, props: { stamp: id } }));
+        await store.nodes.NrbStamped.bulkCreate(inputs);
+        const remove = () =>
+          store.nodes.NrbStamped.bulkDelete(ids.map((id) => asNodeId(id)));
+        await remove();
+
+        evaluations = 0;
+        const restored = await store.nodes.NrbStamped.bulkUpsertById(inputs);
+
+        expect(evaluations).toBe(ids.length);
+        const stamps = ["n0#1", "n1#2", "n2#3"];
+        expect(restored.map(({ stamp }) => stamp)).toEqual(stamps);
+        const after = await stored(root, graphId, false);
+        const claims = after.claims.join("\n");
+        for (const stamp of stamps) expect(claims).toContain(stamp);
+        expect(refusedBatches).toBe(refuses ? 1 : 0);
+
+        // The same where the batch creates a node too, which is its own frame.
+        await remove();
+        evaluations = 0;
+        const mixed = await store.nodes.NrbStamped.bulkUpsertById([
+          { id: "n3", props: { stamp: "n3" } },
+          ...inputs,
+        ]);
+        expect(evaluations).toBe(ids.length + 1);
+        const mixedStamps = mixed.map(({ stamp }) => stamp);
+        expect(new Set(mixedStamps).size).toBe(mixedStamps.length);
+        const mixedState = await stored(root, graphId, false);
+        expect(mixedState.claims).toHaveLength(mixedStamps.length);
+        for (const stamp of mixedStamps)
+          expect(mixedState.claims.join("\n")).toContain(stamp);
+        await store.nodes.NrbStamped.delete(asNodeId("n3"));
+
+        // And where every row is live.
+        evaluations = 0;
+        await store.nodes.NrbStamped.bulkUpsertById(inputs);
+        expect(evaluations).toBe(ids.length);
+
+        await remove();
+        await expect(
+          store.nodes.NrbStamped.bulkUpsertById(
+            inputs.map(({ id, props }) => ({
+              id,
+              props: { ...props, fickle: id },
+            })),
+          ),
+        ).rejects.toThrow(/fickle/);
+        await expect(store.nodes.NrbStamped.count()).resolves.toBe(0);
+      },
+    );
+
+    it("leaves a live node's claim that does not move as it is stored", async () => {
+      const root = context.getBackend();
+      const single = withoutMember(root, "updateResolvedNodesBatch");
+      const at = new Date("2026-03-04T05:06:07.000Z");
+      // The claim of a `Date` in a field of no declared type is keyed as the
+      // create stated it. The stored text is not a `Date`, and keys otherwise.
+      const NrbEvent = defineNode("NrbEvent", {
+        schema: z.object({ slug: z.string(), at: z.unknown().optional() }),
+      });
+      const unique = ["slug", "at"].map((field) => ({
+        name: `nrb_event_${field}`,
+        fields: [field] as ["slug" | "at"],
+        scope: "kind" as const,
+        collation: "binary" as const,
+      }));
+      const claims: unknown[] = [];
+      for (const backend of [root, single]) {
+        const graphId = nextGraphId();
+        const [store] = await createStoreWithSchema(
+          defineGraph({
+            id: graphId,
+            nodes: { NrbEvent: { type: NrbEvent, unique } },
+            edges: {},
+          }),
+          backend,
+        );
+        const claimKeys = async () => {
+          const rows = await stored(root, graphId, false);
+          return rows.claims
+            .map((claim) => {
+              const row = JSON.parse(claim) as Record<string, unknown>;
+              return [row["constraint_name"], row["node_id"], row["key"]];
+            })
+            .toSorted();
+        };
+        await store.nodes.NrbEvent.bulkCreate([
+          { id: "live", props: { slug: "live", at } },
+          { id: "second", props: { slug: "second", at: "second" } },
+          { id: "deleted", props: { slug: "deleted", at: "deleted" } },
+        ]);
+        const createdClaims = await claimKeys();
+        const dateClaim = createdClaims.find(
+          ([name, id]) => name === "nrb_event_at" && id === "live",
+        );
+        expect(dateClaim).toBeDefined();
+        await store.nodes.NrbEvent.delete(asNodeId("deleted"));
+
+        // A batch that restores, then one of live rows alone.
+        await store.nodes.NrbEvent.bulkUpsertById([
+          { id: "live", props: { slug: "live-1" } },
+          { id: "deleted", props: { slug: "deleted-1" } },
+        ]);
+        expect(await claimKeys()).toContainEqual(dateClaim);
+        await store.nodes.NrbEvent.bulkUpsertById([
+          { id: "live", props: { slug: "live-2" } },
+          { id: "second", props: { slug: "second-2" } },
+        ]);
+        expect(await claimKeys()).toContainEqual(dateClaim);
+        claims.push(await claimKeys());
+      }
+      expect(claims[0]).toEqual(claims[1]);
+    });
+
+    it("saves nothing of a set that loses one of its keys to a peer", async () => {
+      const root = context.getBackend();
+      let racing = false;
+      const port = withTransactions(root, (target) => {
+        // A peer takes the second node's key after the set was judged.
+        const loseKey = async (claims: readonly InsertUniqueParams[]) => {
+          const lost = claims.find(({ nodeId }) => nodeId === "n1");
+          if (!racing || lost === undefined) return;
+          racing = false;
+          await target.insertUnique({ ...lost, nodeId: "peer" });
+        };
+        return deriveBackend(
+          projectBackendWithout(target, ["updateResolvedNodesBatch"]),
+          {
+            capabilities: target.capabilities,
+            insertUnique: async (claim) => {
+              await loseKey([claim]);
+              await target.insertUnique(claim);
+            },
+            insertUniqueBatch: async (claims) => {
+              await loseKey(claims);
+              await requireDefined(target.insertUniqueBatch)(claims);
             },
           },
-          edges: {},
+        );
+      });
+      const graphId = nextGraphId();
+      const store = await openStore(port, graphId, false);
+      const inputs = ["n0", "n1"].map((id) => ({ id, props: { key: id } }));
+      await store.nodes.NrbAccount.bulkCreate(inputs);
+      await store.nodes.NrbAccount.bulkDelete([asNodeId("n0"), asNodeId("n1")]);
+      racing = true;
+
+      const outcome = await settledOutcome(() =>
+        store.transaction(async (tx) => {
+          await expect(
+            tx.nodes.NrbAccount.bulkUpsertById(inputs),
+          ).rejects.toThrow(UniquenessError);
         }),
-        root,
       );
-      const ids = ["n0", "n1", "n2"];
-      const inputs = ids.map((id) => ({ id, props: { stamp: id } }));
-      await store.nodes.NrbStamped.bulkCreate(inputs);
-      const remove = () =>
-        store.nodes.NrbStamped.bulkDelete(ids.map((id) => asNodeId(id)));
-      await remove();
-
-      evaluations = 0;
-      const restored = await store.nodes.NrbStamped.bulkUpsertById(inputs);
-
-      expect(evaluations).toBe(ids.length);
-      const stamps = ["n0#1", "n1#2", "n2#3"];
-      expect(restored.map(({ stamp }) => stamp)).toEqual(stamps);
-      const after = await stored(root, graphId, false);
-      const claims = after.claims.join("\n");
-      for (const stamp of stamps) expect(claims).toContain(stamp);
-
-      await remove();
-      await expect(
-        store.nodes.NrbStamped.bulkUpsertById(
-          inputs.map(({ id, props }) => ({
-            id,
-            props: { ...props, fickle: id },
-          })),
-        ),
-      ).rejects.toThrow(/fickle/);
-      await expect(store.nodes.NrbStamped.count()).resolves.toBe(0);
+      const { claims } = await stored(root, graphId, false);
+      expect(outcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+      // The spirit's disjointness claim alone.
+      expect(claims).toHaveLength(1);
+      await expect(store.nodes.NrbAccount.count()).resolves.toBe(0);
     });
 
     it("writes one node at a time when a port that cannot move a batch's claims finds the nodes restored already", async () => {

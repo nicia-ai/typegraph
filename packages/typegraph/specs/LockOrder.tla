@@ -244,6 +244,30 @@ ThreeClaimCreate ==
     \o << TableLock("nodes", RowExclusive), UniqueKey("nodes", "user-5") >>
     \o TakeClaims(<< "own a", "own z" >>)
 
+(* One transaction that writes several nodes takes the claims of all of      *)
+(* them in that one order too, not node by node: its second node may take a  *)
+(* claim that sorts before one the first already holds. A batch that creates *)
+(* one node and restores another therefore takes the shared claims of both   *)
+(* before the new row and the own ones of both after it, and a set written   *)
+(* one row at a time takes all its claims before its first row.              *)
+NodeCreateAndRestore ==
+  LET separately == Mutant = "restores-claim-after-creates"
+  IN << SchemaShare("g1"), TableLock("nodes", RowShare),
+        RowLock("nodes", "n1", ForNoKeyUpdate),
+        TableLock("node_uniques", RowExclusive) >>
+       \o (IF separately THEN << >> ELSE TakeClaims(<< "shared" >>))
+       \o << TableLock("nodes", RowExclusive), UniqueKey("nodes", "user-6") >>
+       \o TakeClaims(IF separately THEN << "own z", "shared", "own a" >>
+                       ELSE << "own a", "own z" >>)
+NodeRestoreRowByRow ==
+  << SchemaShare("g1"), TableLock("nodes", RowShare),
+     RowLock("nodes", "n3", ForNoKeyUpdate),
+     RowLock("nodes", "n4", ForNoKeyUpdate),
+     TableLock("node_uniques", RowExclusive) >>
+    \o TakeClaims(IF Mutant = "set-claims-row-by-row"
+                    THEN << "own z", "shared", "own a" >> ELSE ClaimsInOrder)
+    \o << TableLock("nodes", RowExclusive) >>
+
 (* One INSERT of the edge n2 -> n1, its endpoints locked FOR KEY SHARE OF  *)
 (* in (kind, id) order.                                                    *)
 FusedEdgeCreate ==
@@ -525,6 +549,7 @@ FamilyNames ==
     "ProvenanceClaimOther", "Clear", "ClaimedNodeBatch", "ClaimedNodeBatchContender",
     "ClaimedNodeSingleton", "ClaimedNodeCallback", "ClaimedNodeDisjoint",
     "NodeRestoreBatch", "NodeRestoreSingle", "ThreeClaimCreate",
+    "NodeCreateAndRestore", "NodeRestoreRowByRow",
     "SearchNodeCreate", "SearchNodeCreateOther", "SearchThenWrite",
     "UnmanagedVectorFirst", "UnmanagedVectorLast",
     "FulltextRebuildRecreate", "FulltextRebuildRecreateOther", "FulltextRebuildKeep",
@@ -573,6 +598,8 @@ Program(family) ==
     [] family = "NodeRestoreBatch" -> NodeRestoreBatch
     [] family = "NodeRestoreSingle" -> NodeRestoreSingle
     [] family = "ThreeClaimCreate" -> ThreeClaimCreate
+    [] family = "NodeCreateAndRestore" -> NodeCreateAndRestore
+    [] family = "NodeRestoreRowByRow" -> NodeRestoreRowByRow
     [] family = "SearchNodeCreate" -> SearchNodeCreate("g1")
     [] family = "SearchNodeCreateOther" -> SearchNodeCreate("g2")
     [] family = "SearchThenWrite" -> SearchThenWrite

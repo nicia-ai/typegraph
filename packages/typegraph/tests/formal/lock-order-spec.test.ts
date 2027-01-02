@@ -52,6 +52,7 @@ const SAFE_CONFIGS = [
   "LockOrderFulltextRebuild.cfg",
   "LockOrderVectorDrop.cfg",
   "LockOrderNodeRestores.cfg",
+  "LockOrderNodeSets.cfg",
   "LockOrderProposed.cfg",
 ] as const;
 const NODE_CLAIM_CONFIG = "LockOrderClaimedNodeCreates.cfg";
@@ -185,6 +186,16 @@ const MUTANTS: readonly MutantExpectation[] = [
     mutant: "claims-by-target-alone",
     rule: "a restore takes claims on a shared axis first, as a create must",
     config: "LockOrderNodeRestores.cfg",
+  },
+  {
+    mutant: "restores-claim-after-creates",
+    rule: "a batch takes the claims of the nodes it restores with those of the nodes it creates",
+    config: "LockOrderNodeSets.cfg",
+  },
+  {
+    mutant: "set-claims-row-by-row",
+    rule: "a set written one row at a time takes every claim before its first row",
+    config: "LockOrderNodeSets.cfg",
   },
   {
     mutant: "node-batch-claims-before-ids",

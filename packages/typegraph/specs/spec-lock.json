@@ -55,6 +55,8 @@
         "src/backend/schema-clear-fence.ts": "d55cc0deff6c5c43334955e73343d68fce9de742141af50457b765b44753aa05",
         "src/graph-merge/provenance-store.ts": "25b19851a17c5613dba9cf1e333ffb08adb8b9d8eca03ca433e07af32dcd05ae",
         "src/identity/service-read.ts": "9ee630d8e193a26856f627fbb14cfc9f373ac41f75eb2329f0226728c1cfef53",
+        "src/store/claims/axis.ts": "9acbb6c57aeaf71ccf5ebeee289b3c0e785228b1c47a14f666042a223523d8d7",
+        "src/store/claims/node-claims.ts": "86cfcb7eca86f0a54839d741239481c7d86ed875d17bcc0ce1e26b79adee8030",
         "src/store/erase.ts": "264290b383446e94c8dd816b385d921e2a24ab7da85ac5249ed90eaf088dadef",
         "src/store/materialize-removals.ts": "3b4191166f86be066802a61429ba2be40116ee8f4246eab27bce68c31dd38c69",
         "src/store/operations/autocommit-single-statement.ts": "d54f688626434e843c3b17ee0462f11f7f05f05e3405255e2c552fbcb95b91af",

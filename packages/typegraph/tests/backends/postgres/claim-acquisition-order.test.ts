@@ -9,6 +9,13 @@
  * raced: another session holds one claim row, and once the write waits for that
  * row it must hold none of the claims that come after it.
  *
+ * A write of several nodes takes the claims of all of them in that one order,
+ * whichever node each belongs to. The cases that split `value` over two nodes
+ * give the node written first the claim that comes last.
+ *
+ * MUTATION CHECK: `claimsToReserve` (node-operations.ts) answering with no
+ * claims makes each of those cases fail.
+ *
  * The constraints are declared in another order than they are taken in, and the
  * shared one has neither the first name nor an axis of its own, so declaration
  * order and target order alone both differ from the order expected here.
@@ -80,7 +87,19 @@ const other = (id: string) => ({
   props: propsOf(`${id}-other`),
 });
 
-/** Each takes all three claims of `value` for the node `id`. */
+/** Of the claims of `value`, those that come first in the order. */
+const leading = (id: string, value: string) => ({
+  a: value,
+  m: value,
+  z: `${id}-leading`,
+});
+/** The claim of `value` that comes last, which the other node takes. */
+const last = (id: string, value: string) => ({
+  ...propsOf(`${id}-last`),
+  z: value,
+});
+
+/** Each takes all three claims of `value`, for the node `id` unless split. */
 const WRITES: Readonly<
   Record<string, Readonly<{ stored: "none" | "deleted" | "live"; run: Write }>>
 > = {
@@ -126,6 +145,56 @@ const WRITES: Readonly<
       store.nodes.Asset.bulkUpsertById([
         { id, props: propsOf(value) },
         other(id),
+      ]),
+  },
+  "a batch that creates one node and restores another": {
+    stored: "deleted",
+    run: (store, id, value) =>
+      store.nodes.Asset.bulkUpsertById([
+        { id: `${id}-new`, props: last(id, value) },
+        { id, props: leading(id, value) },
+      ]),
+  },
+  "a batch that creates one node and updates another": {
+    stored: "live",
+    run: (store, id, value) =>
+      store.nodes.Asset.bulkUpsertById([
+        { id: `${id}-new`, props: last(id, value) },
+        { id, props: leading(id, value) },
+      ]),
+  },
+  "a replacement batch that creates one node and restores another": {
+    stored: "deleted",
+    run: (store, id, value) =>
+      store.nodes.Asset.bulkReplaceById([
+        { id: `${id}-new`, props: last(id, value) },
+        { id, props: leading(id, value) },
+      ]),
+  },
+  "a batch of creates, one of a deleted node": {
+    stored: "deleted",
+    run: (store, id, value) =>
+      store.nodes.Asset.bulkCreate([
+        { id: `${id}-new`, props: last(id, value) },
+        { id, props: leading(id, value) },
+      ]),
+  },
+  "a batch of inserts, one of a deleted node": {
+    stored: "deleted",
+    run: (store, id, value) =>
+      store.nodes.Asset.bulkInsert([
+        { id: `${id}-new`, props: last(id, value) },
+        { id, props: leading(id, value) },
+      ]),
+  },
+  // A repeated id makes the set's order matter, so it is written row by row.
+  "a set of restores written one row at a time": {
+    stored: "deleted",
+    run: (store, id, value) =>
+      store.nodes.Asset.bulkUpsertById([
+        { id: `${id}-other`, props: last(id, value) },
+        { id, props: leading(id, value) },
+        { id, props: leading(id, value) },
       ]),
   },
 };

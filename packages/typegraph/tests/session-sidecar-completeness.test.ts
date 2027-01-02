@@ -523,10 +523,19 @@ type SelfRecordingMethod =
   | "retireRecordedEdge";
 
 /**
+ * Takes the claims of rows that other methods then write; checked by
+ * `tests/backends/postgres/claim-acquisition-order.test.ts`.
+ */
+type ClaimOnlyMethod = "reserveNodeClaims";
+
+/**
  * Exhaustive over the session by type: a method with no case here does not
  * compile.
  */
-const CASES: Record<Exclude<keyof WriteSession, SelfRecordingMethod>, Case> = {
+const CASES: Record<
+  Exclude<keyof WriteSession, SelfRecordingMethod | ClaimOnlyMethod>,
+  Case
+> = {
   createNode: {
     run: () =>
       Promise.resolve((session) => session.createNode(createWork("a"))),
@@ -592,7 +601,7 @@ const CASES: Record<Exclude<keyof WriteSession, SelfRecordingMethod>, Case> = {
   createNodes: {
     run: () =>
       Promise.resolve((session) =>
-        session.createNodes([createWork("c"), createWork("d")]),
+        session.createNodes([createWork("c"), createWork("d")], []),
       ),
     sidecars: [
       "insertUniqueBatch",
@@ -607,7 +616,7 @@ const CASES: Record<Exclude<keyof WriteSession, SelfRecordingMethod>, Case> = {
   createNodesNoReturn: {
     run: () =>
       Promise.resolve((session) =>
-        session.createNodesNoReturn([createWork("e"), createWork("f")]),
+        session.createNodesNoReturn([createWork("e"), createWork("f")], []),
       ),
     sidecars: [
       "insertUniqueBatch",
@@ -808,7 +817,9 @@ const CASES: Record<Exclude<keyof WriteSession, SelfRecordingMethod>, Case> = {
         session.reviseResolvedNodes({
           schema,
           uniqueConstraints,
-          claimMovers: new Set([row.id]),
+          claimMoves: new Map([
+            [row.id, { constraints: uniqueConstraints, whole: true }],
+          ]),
           entries: [
             {
               graphId: GRAPH_ID,

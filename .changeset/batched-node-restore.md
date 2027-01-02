@@ -6,7 +6,9 @@
 
 `bulkUpsertById()` updates of live nodes now write the unique key a create would write when the constraint covers a date field whose stored value reads back in another form. Before, such an update could leave a key that did not match a later create of the same value, so the duplicate was accepted.
 
-On PostgreSQL, updating or restoring one node with several unique constraints could deadlock with a bulk write of the same keys, because the two locked the keys in different orders. So could a bulk create of a kind that has both a constraint shared with other kinds and one of its own. Every node write now locks its keys in one order.
+On PostgreSQL, updating or restoring one node with several unique constraints could deadlock with a bulk write of the same keys, because the two locked the keys in different orders. So could a bulk create of a kind that has both a constraint shared with other kinds and one of its own. A call that created some nodes and updated or restored others could deadlock in the same way, because it locked the keys of the new nodes first. Every node write now locks its keys in one order, and a call that writes several nodes locks the keys of all of them in that order.
+
+When `bulkUpsertById()` changes one unique key of a live node, it no longer rewrites the others. Before, a key that did not change could be stored in another form, for example for a `Date` in a field declared as `z.unknown()`.
 
 If a concurrent writer takes one of the unique keys while such a batch is being written, the enclosing transaction can no longer commit. Updates of live nodes through the same call already behaved this way.
 

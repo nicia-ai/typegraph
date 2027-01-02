@@ -58,8 +58,10 @@ import {
   type ClaimsTheRowHolds,
   createUniquenessContext,
   hardDeleteClaimsByNodeIds,
+  moveNodeClaimsBatch,
   type NodeClaimContext,
   nodeClaimEntries,
+  type NodeClaimMove,
   type NodeClaimTransition,
   planNodeClaimTransition,
   releaseNodeClaims,
@@ -829,15 +831,20 @@ export async function applyNodeUpdate(
 /** Whether no node, in the set or outside it, holds a key `movers` take. */
 async function resolvedClaimsAreAvailable(
   ctx: NodeWriteContext,
-  constraints: readonly UniqueConstraint[],
   movers: readonly ResolvedNodeUpdateBatchEntry[],
+  claimMoves: ReadonlyMap<string, NodeClaimMove>,
   backend: Backend,
 ): Promise<boolean> {
   if (movers.length === 0) return true;
   try {
     await validateResolvedNodeClaims(
       createUniquenessContext(ctx, backend),
-      movers.map(({ kind, id, props }) => ({ kind, id, props, constraints })),
+      movers.map(({ kind, id, props }) => ({
+        kind,
+        id,
+        props,
+        constraints: requireDefined(claimMoves.get(id)).constraints,
+      })),
     );
     return true;
   } catch (error) {
@@ -849,7 +856,7 @@ async function resolvedClaimsAreAvailable(
 /**
  * Applies distinct, already-resolved node replacements, of live rows and of
  * soft-deleted ones to restore, as one row write per bind budget, moves the
- * claims of the nodes in `claimMovers`, and rebuilds the projections. A claim
+ * claims `claimMoves` states for each node, and rebuilds the projections. A claim
  * that does not move is left as it stands, as a single update leaves it.
  *
  * A caller that has already judged every claim the set takes states
@@ -866,7 +873,7 @@ export async function applyResolvedNodeUpdateBatch(
   args: Readonly<{
     schema: z.ZodType<Record<string, unknown>>;
     uniqueConstraints: readonly UniqueConstraint[];
-    claimMovers: ReadonlySet<string>;
+    claimMoves: ReadonlyMap<string, NodeClaimMove>;
     claimsJudged?: boolean;
     entries: readonly ResolvedNodeUpdateBatchEntry[];
   }>,
@@ -880,15 +887,10 @@ export async function applyResolvedNodeUpdateBatch(
   }
   const updateResolvedNodesBatch = backend.updateResolvedNodesBatch;
   if (updateResolvedNodesBatch === undefined) return;
-  const movers = args.entries.filter((entry) => args.claimMovers.has(entry.id));
+  const movers = args.entries.filter((entry) => args.claimMoves.has(entry.id));
   if (
     args.claimsJudged !== true &&
-    !(await resolvedClaimsAreAvailable(
-      ctx,
-      args.uniqueConstraints,
-      movers,
-      backend,
-    ))
+    !(await resolvedClaimsAreAvailable(ctx, movers, args.claimMoves, backend))
   )
     return;
   const capacity = resolvedNodeUpdateBatchCapacity(
@@ -943,21 +945,15 @@ export async function applyResolvedNodeUpdateBatch(
       schema: args.schema,
     };
   });
-  const moved = items.filter((item) => args.claimMovers.has(item.id));
-  if (moved.length > 0) {
-    await hardDeleteClaimsByNodeIds(
-      uniquenessContext(ctx, backend),
-      requireDefined(moved[0]).kind,
-      moved.map((item) => item.id),
-      { liveOnly: true },
-    );
-    await withNodeCreateClaimsBatch(
-      ctx,
-      moved,
-      backend,
-      alreadyAppliedRowWrite,
-    );
-  }
+  await moveNodeClaimsBatch(
+    ctx,
+    requireDefined(items[0]).kind,
+    items.flatMap(({ id, props }) => {
+      const move = args.claimMoves.get(id);
+      return move === undefined ? [] : [{ id, props, move }];
+    }),
+    backend,
+  );
   await applyNodeInsertSyncFansBatch(ctx, items, backend);
   return rows;
 }
@@ -1369,7 +1365,7 @@ export function refuseNodeSetUpdateTarget(
     if (
       !resolvedNodeBatchCanMoveClaims(uniqueness, {
         uniqueConstraints,
-        claimMovers: new Set(),
+        claimMoves: new Map(),
       })
     ) {
       throw new ConfigurationError(

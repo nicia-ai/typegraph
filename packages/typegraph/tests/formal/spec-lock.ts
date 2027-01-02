@@ -91,6 +91,8 @@ export const SPEC_SOURCES = {
     "src/backend/drizzle/postgres-schema-write-fence.ts",
     "src/graph-merge/provenance-store.ts",
     "src/identity/service-read.ts",
+    "src/store/claims/axis.ts",
+    "src/store/claims/node-claims.ts",
     "src/store/erase.ts",
     "src/store/materialize-removals.ts",
     "src/store/operations/autocommit-single-statement.ts",
