@@ -204,6 +204,7 @@ import {
   planNodeCreateClaims,
   probeUniqueKey,
   refuseNodeCreateClaimError,
+  reservationsNotOwed,
 } from "../claims/node-claims";
 import {
   liveNodeClaimMoves,
@@ -2969,55 +2970,40 @@ function updateClaimsToReserve(
   return reserved;
 }
 
-function reservationKey({ owner, entry }: NodeClaimReservation): string {
-  return encodeTupleKey([
-    owner.kind,
-    owner.id,
-    entry.axis,
-    entry.constraintName,
-    entry.key,
-  ]);
-}
-
 /**
  * Gives back what was reserved for entries that were then planned afresh,
  * because the row they were written over was not the one they were judged
- * against: a claim the node, as the set leaves it, does not owe. An entry
- * written by the image it was judged by leaves nothing to give back.
+ * against: a claim that the writes, as they were made, leave the node without.
+ * An entry written by the image it was judged by leaves nothing to give back.
  */
 async function releaseReplannedClaims<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   session: NodeWriteSession,
   entries: readonly NodeUpsertUpdateBatchEntry[],
 ): Promise<void> {
-  const replanned = entries.flatMap(({ input }) => {
+  const decisions = entries.flatMap(({ input }) => {
     const decision = nodeUpdateDecisions.get(input);
-    const reserved = decision?.reserved;
-    return reserved === undefined || reserved.image === decision?.image ?
-        []
-      : reserved.claims;
+    return decision === undefined ? [] : [decision];
   });
+  const replanned = decisions.flatMap(({ image, reserved }) =>
+    reserved === undefined || reserved.image === image ? [] : reserved.claims,
+  );
   if (replanned.length === 0) return;
-  const finalProps = new Map<string, Record<string, unknown>>();
-  for (const { input } of entries) {
-    const image = nodeUpdateDecisions.get(input)?.image;
-    if (image?.success === true)
-      finalProps.set(nodeRefKey(input), image.data.validatedProps);
-  }
-  const owed = new Set(
-    replanned.flatMap(({ owner }) =>
-      nodeClaimEntries(
-        ctx.registry,
-        owner.kind,
-        owner.id,
-        requireDefined(finalProps.get(nodeRefKey(owner))),
-        getNodeRegistration(ctx.graph, owner.kind).unique ?? [],
-        "create",
-      ).map((entry) => reservationKey({ owner, entry })),
-    ),
+  // Each image is the one its entry was written by, over the row it names.
+  const written = decisions.flatMap(({ stored, image }) =>
+    image.success ?
+      [
+        nodeClaimTransition(
+          stored,
+          image.data.existingProps,
+          image.data.validatedProps,
+          getNodeRegistration(ctx.graph, stored.kind).unique ?? [],
+        ),
+      ]
+    : [],
   );
   await session.releaseReservedNodeClaims(
-    replanned.filter((claim) => !owed.has(reservationKey(claim))),
+    reservationsNotOwed(ctx.registry, written, replanned),
   );
 }
 
@@ -8622,12 +8608,9 @@ async function writeNodeUpsertUpdates<G extends GraphDef>(
 ): Promise<readonly Node[]> {
   const first = requireDefined(entries[0]);
   // The set's planning read, every row locked in id order until the
-  // write transaction ends (`lockNodeRowsById`).
-  const resolvedRows =
-    (
-      target.capabilities.execution.interactiveTransactions &&
-      distinctIds.size === entries.length
-    ) ?
+  // write transaction ends (`lockNodeRowsById`), a repeated id's once.
+  const storedRows =
+    target.capabilities.execution.interactiveTransactions ?
       await lockNodeRowsById(
         target,
         ctx.graphId,
@@ -8645,6 +8628,10 @@ async function writeNodeUpsertUpdates<G extends GraphDef>(
         ctx.batchPointRead,
       )
     : undefined;
+  // A repeated id is written over what an earlier entry leaves, so only a set
+  // without one is resolved from the stored rows alone.
+  const resolvedRows =
+    distinctIds.size === entries.length ? storedRows : undefined;
   const canBatchResolvedUpdates =
     resolvedRows !== undefined &&
     resolvedNodeUpdateBatchFitsBindBudget(
@@ -8733,7 +8720,7 @@ async function writeNodeUpsertUpdates<G extends GraphDef>(
   // after the shared preimage read. The portable recovery below must start
   // from the rows that are CURRENT now: carrying the old preimage would
   // turn a partial upsert into a stale full replacement.
-  const fallbackRows = batchMissed ? undefined : resolvedRows;
+  const fallbackRows = batchMissed ? undefined : storedRows;
   return writeNodeUpdateSet(
     ctx,
     entries,

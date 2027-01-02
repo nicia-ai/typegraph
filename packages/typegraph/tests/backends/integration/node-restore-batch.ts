@@ -77,6 +77,44 @@ const NrbPage = defineNode("NrbPage", { schema });
 const NrbBook = defineNode("NrbBook", { schema });
 const nrbPageOf = defineEdge("nrbPageOf", { schema: z.object({}) });
 
+/**
+ * `root`, whose database rewrites the created row `id` once, as a trigger
+ * might: an update judged against the created row then finds another one.
+ */
+function rewritingCreated(root: GraphBackend, id: string): GraphBackend {
+  let moving = true;
+  return withTransactions(root, (target) =>
+    deriveBackend(target, {
+      capabilities: target.capabilities,
+      insertNodesBatchReturning: async (rows) => {
+        const inserted = await requireDefined(target.insertNodesBatchReturning)(
+          rows,
+        );
+        const created = rows.find((row) => row.id === id);
+        if (!moving || created === undefined) return inserted;
+        moving = false;
+        const { graphId, kind, props } = created;
+        await target.updateNode({
+          graphId,
+          kind,
+          id,
+          props,
+          incrementVersion: true,
+        });
+        return inserted;
+      },
+    }),
+  );
+}
+
+const datedKey = (field: "slug" | "at") =>
+  ({
+    name: `nrb_dated_${field}`,
+    fields: [field],
+    scope: "kind",
+    collation: "binary",
+  }) as const;
+
 const PARTY_KEY = {
   name: "nrb_party_key",
   fields: ["key"],
@@ -647,30 +685,7 @@ export function registerNodeRestoreBatchIntegrationTests(
       "holds only the key a repeated id ends with when its update %s",
       async (_, moves, flips, finalKey) => {
         const root = context.getBackend();
-        let moving = moves;
-        const port = withTransactions(root, (target) =>
-          deriveBackend(target, {
-            capabilities: target.capabilities,
-            // The database rewrites the created row, as a trigger might.
-            insertNodesBatchReturning: async (rows) => {
-              const inserted = await requireDefined(
-                target.insertNodesBatchReturning,
-              )(rows);
-              const created = rows.find(({ id }) => id === "A");
-              if (!moving || created === undefined) return inserted;
-              moving = false;
-              const { graphId, kind, id, props } = created;
-              await target.updateNode({
-                graphId,
-                kind,
-                id: requireDefined(id),
-                props,
-                incrementVersion: true,
-              });
-              return inserted;
-            },
-          }),
-        );
+        const port = moves ? rewritingCreated(root, "A") : root;
         let flipped = 0;
         const NrbFlip = defineNode("NrbFlip", {
           schema: z.object({
@@ -719,6 +734,46 @@ export function registerNodeRestoreBatchIntegrationTests(
         expect(keys.toSorted()).toEqual([finalKey, "other"].toSorted());
       },
     );
+
+    it("keeps the claim an earlier write of a repeated id took and a later one left alone", async () => {
+      const root = context.getBackend();
+      const NrbDated = defineNode("NrbDated", {
+        schema: z.object({ slug: z.string(), at: z.unknown().optional() }),
+      });
+      const graphId = nextGraphId();
+      const [store] = await createStoreWithSchema(
+        defineGraph({
+          id: graphId,
+          nodes: {
+            NrbDated: {
+              type: NrbDated,
+              unique: [datedKey("slug"), datedKey("at")],
+            },
+          },
+          edges: {},
+        }),
+        rewritingCreated(root, "A"),
+        { coalesceUnchangedUpserts: false },
+      );
+      const at = new Date("2026-01-02T03:04:05.000Z");
+
+      await store.nodes.NrbDated.bulkUpsertById([
+        { id: "A", props: { slug: "first", at: "old" } },
+        { id: "B", props: { slug: "other", at: "other" } },
+        { id: "A", props: { slug: "second", at } },
+        // Reads `at` back as text, which a claim would be keyed by otherwise.
+        { id: "A", props: { slug: "third" } },
+      ]);
+
+      const { claims } = await stored(root, graphId, false);
+      const held = claims.map((claim) => JSON.parse(claim) as { key: string });
+      expect(held).toHaveLength(4);
+      expect(held.map(({ key }) => key)).toContain("third");
+      await expect(
+        store.nodes.NrbDated.create({ slug: "fourth", at }),
+      ).rejects.toThrow(UniquenessError);
+      await store.nodes.NrbDated.create({ slug: "second", at: "old" });
+    });
 
     it("saves nothing of a set that loses one of its keys to a peer", async () => {
       const root = context.getBackend();

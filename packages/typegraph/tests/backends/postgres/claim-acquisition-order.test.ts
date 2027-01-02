@@ -13,6 +13,9 @@
  * order, whichever node each belongs to. The cases that split `value` over two
  * writes, of two nodes or of one, give the first the claim that comes last.
  *
+ * The rows come before the claims, in id order, also when a set names an id
+ * twice: with the row of the lowest id held, the write holds no other row.
+ *
  * MUTATION CHECK: `claimsToReserve` (node-operations.ts) answering with no
  * claims makes each of those cases fail.
  *
@@ -294,6 +297,51 @@ describe.runIf(process.env["POSTGRES_URL"])("claim acquisition order", () => {
   }
 
   describe.each([false, true])("with history: %s", (history) => {
+    it.each(["live", "deleted"])(
+      "locks the %s rows of a set that repeats an id in id order",
+      async (stored) => {
+        const [store] = await openStore(writer, history);
+        nextValue += 1;
+        const [low, high] = ["a", "b"].map(
+          (suffix) => `row-${String(nextValue)}-${suffix}`,
+        ) as [string, string];
+        for (const id of [low, high]) {
+          await store.nodes.Asset.create(propsOf(id), { id });
+          if (stored === "deleted")
+            await store.nodes.Asset.delete(asNodeId(id));
+        }
+        const holder = await observer.connect();
+        try {
+          await holder.query("BEGIN");
+          const held = await holder.query(
+            "SELECT 1 FROM typegraph_nodes WHERE id = $1 FOR UPDATE",
+            [low],
+          );
+          expect(held.rowCount).toBe(1);
+          const written = store.nodes.Asset.bulkUpsertById(
+            [high, low, high].map((id, index) => ({
+              id,
+              props: propsOf(`${id}-${String(index)}`),
+            })),
+          );
+          await waitUntilWriterWaits(written);
+
+          const free = await observer.query(
+            "SELECT 1 FROM typegraph_nodes WHERE id = $1 FOR UPDATE SKIP LOCKED",
+            [high],
+          );
+          await holder.query("COMMIT");
+          await written;
+
+          expect(free.rowCount).toBe(1);
+        } finally {
+          // Ends the transaction when an assertion or a write failed inside it.
+          await holder.query("ROLLBACK");
+          holder.release();
+        }
+      },
+    );
+
     it.each(Object.entries(WRITES))("%s", async (_, { stored, run }) => {
       const [store] = await openStore(writer, history);
       for (const [index, constraint] of ACQUISITION_ORDER.entries()) {

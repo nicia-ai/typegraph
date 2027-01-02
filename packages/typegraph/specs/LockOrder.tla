@@ -252,7 +252,8 @@ ThreeClaimCreate ==
 (* one row at a time takes all its claims before its first row. What counts  *)
 (* is the writes that take a claim, not the nodes: one node written twice by *)
 (* a set takes the claims of both writes, and they are ordered like those of *)
-(* two nodes.                                                                *)
+(* two nodes. It locks the rows of the whole set in id order first, also     *)
+(* when the set names an id twice and is written in the order of its input.  *)
 NodeCreateAndRestore ==
   LET separately == Mutant = "restores-claim-after-creates"
   IN << SchemaShare("g1"), TableLock("nodes", RowShare),
@@ -262,10 +263,12 @@ NodeCreateAndRestore ==
        \o << TableLock("nodes", RowExclusive), UniqueKey("nodes", "user-6") >>
        \o TakeClaims(IF separately THEN << "own z", "shared", "own a" >>
                        ELSE << "own a", "own z" >>)
-NodeRestoreRowByRow ==
+NodeRestoreRowByRow(input) ==
+  LET rows == IF Mutant = "set-rows-in-input-order" THEN input
+              ELSE << "n3", "n4" >> IN
   << SchemaShare("g1"), TableLock("nodes", RowShare),
-     RowLock("nodes", "n3", ForNoKeyUpdate),
-     RowLock("nodes", "n4", ForNoKeyUpdate),
+     RowLock("nodes", rows[1], ForNoKeyUpdate),
+     RowLock("nodes", rows[2], ForNoKeyUpdate),
      TableLock("node_uniques", RowExclusive) >>
     \o TakeClaims(IF Mutant = "set-claims-row-by-row"
                     THEN << "own z", "shared", "own a" >> ELSE ClaimsInOrder)
@@ -552,7 +555,7 @@ FamilyNames ==
     "ProvenanceClaimOther", "Clear", "ClaimedNodeBatch", "ClaimedNodeBatchContender",
     "ClaimedNodeSingleton", "ClaimedNodeCallback", "ClaimedNodeDisjoint",
     "NodeRestoreBatch", "NodeRestoreSingle", "ThreeClaimCreate",
-    "NodeCreateAndRestore", "NodeRestoreRowByRow",
+    "NodeCreateAndRestore", "NodeRestoreRowByRow", "NodeRestoreRowByRowReversed",
     "SearchNodeCreate", "SearchNodeCreateOther", "SearchThenWrite",
     "UnmanagedVectorFirst", "UnmanagedVectorLast",
     "FulltextRebuildRecreate", "FulltextRebuildRecreateOther", "FulltextRebuildKeep",
@@ -602,7 +605,8 @@ Program(family) ==
     [] family = "NodeRestoreSingle" -> NodeRestoreSingle
     [] family = "ThreeClaimCreate" -> ThreeClaimCreate
     [] family = "NodeCreateAndRestore" -> NodeCreateAndRestore
-    [] family = "NodeRestoreRowByRow" -> NodeRestoreRowByRow
+    [] family = "NodeRestoreRowByRow" -> NodeRestoreRowByRow(<< "n3", "n4" >>)
+    [] family = "NodeRestoreRowByRowReversed" -> NodeRestoreRowByRow(<< "n4", "n3" >>)
     [] family = "SearchNodeCreate" -> SearchNodeCreate("g1")
     [] family = "SearchNodeCreateOther" -> SearchNodeCreate("g2")
     [] family = "SearchThenWrite" -> SearchThenWrite

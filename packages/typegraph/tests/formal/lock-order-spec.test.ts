@@ -193,6 +193,11 @@ const MUTANTS: readonly MutantExpectation[] = [
     config: "LockOrderNodeSets.cfg",
   },
   {
+    mutant: "set-rows-in-input-order",
+    rule: "a set written one row at a time locks its rows in id order, whatever order it names them in",
+    config: "LockOrderNodeSets.cfg",
+  },
+  {
     mutant: "set-claims-row-by-row",
     rule: "a set written one row at a time takes every claim before its first row",
     config: "LockOrderNodeSets.cfg",

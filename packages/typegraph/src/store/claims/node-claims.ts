@@ -1597,6 +1597,58 @@ export async function assertNodeClaimTransitionsAvailable(
   return reservations;
 }
 
+/** One node's claims under one constraint. */
+function ownedConstraintKey(
+  owner: Readonly<{ kind: string; id: string }>,
+  constraintName: string,
+): string {
+  return encodeTupleKey([owner.kind, owner.id, constraintName]);
+}
+
+/**
+ * Of the claims `reserved` ahead of a set's writes, those the nodes do not hold
+ * once `written`, the transitions as they were made, in order, are done.
+ *
+ * What a node holds under a constraint is what the last write that moved the
+ * constraint claimed. It is not derived from the node's final props: a write
+ * that leaves the constraint alone may have read the value back in another form
+ * (a `Date` as text), which renders another key. Under a constraint no write
+ * moved, a node holds what it held before the set, and that was never reserved
+ * ({@link assertNodeClaimTransitionsAvailable} returns only claims to take). A
+ * disjointness claim is keyed by the node, which the set leaves live, and stays.
+ */
+export function reservationsNotOwed(
+  registry: KindRegistry,
+  written: readonly NodeClaimTransition[],
+  reserved: readonly NodeClaimReservation[],
+): readonly NodeClaimReservation[] {
+  const owed = new Map<string, ReadonlySet<string>>();
+  for (const transition of written) {
+    const { kind, id, props } = transition;
+    for (const constraint of transitionConstraints(registry, transition)) {
+      const claims = nodeClaimEntries(
+        registry,
+        kind,
+        id,
+        props,
+        [constraint],
+        "update",
+      );
+      owed.set(
+        ownedConstraintKey(transition, constraint.name),
+        new Set(claims.map((claim) => claimIdentity(claim))),
+      );
+    }
+  }
+  return reserved.filter(
+    ({ owner, entry }) =>
+      isUniquenessClaimEntry(entry) &&
+      owed
+        .get(ownedConstraintKey(owner, entry.constraintName))
+        ?.has(claimIdentity(entry)) !== true,
+  );
+}
+
 /** A reservation a write took, with the axis it was written at. */
 type ClaimedKey = Readonly<{
   axis: string;
