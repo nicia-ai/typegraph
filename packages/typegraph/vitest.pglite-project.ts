@@ -38,6 +38,7 @@ export const PGLITE_TEST_FILES = [
   "tests/custom-command-port-sibling-savepoint-pglite.test.ts",
   "tests/decorated-execute-effect-pglite.test.ts",
   "tests/decorated-member-guard-siblings.test.ts",
+  "tests/deleted-claim-release-plan-pglite.test.ts",
   "tests/durable-edge-match-identity.test.ts",
   "tests/edge-acyclicity.test.ts",
   "tests/edge-batch-endpoint-lock-order-collation.test.ts",
