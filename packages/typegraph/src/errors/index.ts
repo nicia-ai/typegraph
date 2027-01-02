@@ -2056,10 +2056,11 @@ export type TransactionOutcomeUnknownErrorDetails = Readonly<{
    * transaction when this is `true` and its callback sends no `COMMIT`,
    * `ROLLBACK` or `BEGIN` through the native handle: nothing was saved.
    * TypeGraph cannot check that second condition, so it never re-runs such a
-   * transaction itself. Always `false` unless `reason` is
-   * `"native-handle-released"`.
+   * transaction itself. TypeGraph always sets it, to `false` unless `reason`
+   * is `"native-handle-released"`; it is optional so that code which builds
+   * these details itself keeps compiling.
    */
-  conflict: boolean;
+  conflict?: boolean;
 }>;
 
 /** The message of each {@link TransactionOutcomeUnknownErrorDetails.reason}. */
