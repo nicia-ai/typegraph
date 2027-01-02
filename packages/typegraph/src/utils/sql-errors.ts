@@ -971,9 +971,10 @@ const SERIALIZATION_FAILURE_SQL_STATES = ["40001", "40P01"] as const;
  * The shape of a SQLSTATE: five upper-case alphanumerics. Distinguishes an
  * engine verdict (`23505`) from a code some other layer minted (a
  * `TypeGraphError`'s `GRAPH_MERGE_ERROR`, a socket's `ECONNRESET`), which
- * says nothing about how the engine classified the failure.
+ * says nothing about how the engine classified the failure. `EPIPE` is the one
+ * socket code with that shape.
  */
-const SQL_STATE_SHAPE = /^[0-9A-Z]{5}$/;
+const SQL_STATE_SHAPE = /^(?!EPIPE$)[0-9A-Z]{5}$/;
 
 /**
  * Whether `error` (or anything in its `.cause` chain) carries a SQLSTATE: the
@@ -988,6 +989,27 @@ export function carriesEngineSqlState(error: unknown): boolean {
     if (typeof code === "string" && SQL_STATE_SHAPE.test(code)) return true;
   }
   return false;
+}
+
+/**
+ * SQLSTATEs that say the answer was lost rather than what it was: a connection
+ * exception, which a pooler reports for a server connection it lost, and
+ * `statement_completion_unknown`.
+ */
+const LOST_ANSWER_SQL_STATE = /^(?:08[0-9A-Z]{3}|40003)$/;
+
+/**
+ * Whether `error` leaves open what the engine did with the statement: no
+ * SQLSTATE (a client-side timeout, a closed socket), or one that says just
+ * that. The statement may have run and succeeded.
+ */
+export function leavesStatementOutcomeOpen(error: unknown): boolean {
+  if (!carriesEngineSqlState(error)) return true;
+  return [...errorChain(error)].some((link) => {
+    if (!canReadProperty(link)) return false;
+    const code: unknown = Reflect.get(link, "code");
+    return typeof code === "string" && LOST_ANSWER_SQL_STATE.test(code);
+  });
 }
 
 /**
@@ -1030,9 +1052,14 @@ export function isRefusedStatementError(error: unknown): boolean {
  * Raw string links are never candidates either — a bare string cannot carry
  * a `code` of its own, so treating it as message evidence would recognize
  * strings the SQLSTATE pass could never corroborate.
+ *
+ * The text has to begin the message, after the error name that printing an error
+ * puts there (`PostgresError: `). Further in it is quoted: a
+ * `DrizzleQueryError` repeats the statement's parameters, and TypeGraph's own
+ * messages name rows by the ids a caller chose.
  */
 const SERIALIZATION_FAILURE_MESSAGE_PATTERN =
-  /could not serialize access|deadlock detected/i;
+  /^(?:\w*error: )*(?:could not serialize access|deadlock detected)/i;
 
 /**
  * Per-backend serialization-failure classifiers a profile registers through
@@ -1086,6 +1113,8 @@ export function carrySerializationFailureClassifier(
   }
 }
 
+/** `TransactionConflictError`'s code. */
+const TRANSACTION_CONFLICT_CODE = "TRANSACTION_CONFLICT";
 /** `TransactionRolledBackError`'s code. */
 const TRANSACTION_ROLLED_BACK_CODE = "TRANSACTION_ROLLED_BACK";
 /** `TransactionOutcomeUnknownError`'s code. */
@@ -1140,6 +1169,43 @@ function typeGraphErrorCode(link: unknown): unknown {
   return Reflect.get(link, "code");
 }
 
+/** Cross-copy symbol marking the cause of a request for a fresh transaction. */
+const REPLAY_REQUEST_MARKER: unique symbol = typeGraphGlobalSymbol(
+  "transaction-replay-request-v1",
+);
+
+/**
+ * Marks `cause` as TypeGraph's reason to ask for a fresh transaction; the
+ * request is the `TransactionConflictError` that carries it.
+ *
+ * @internal
+ */
+export function markReplayRequest(cause: Error): Error {
+  Object.defineProperty(cause, REPLAY_REQUEST_MARKER, { value: true });
+  return cause;
+}
+
+/**
+ * Whether `error` itself asks for a fresh transaction. Unlike
+ * {@link markRetryableConflictError}'s mark, this one counts nowhere deeper in
+ * a cause chain: a callback that catches the request and returns has taken the
+ * retry out of TypeGraph's hands, and its transaction rejects with the
+ * `TransactionDoomedError` that names the request as its cause.
+ *
+ * @internal
+ */
+export function isReplayRequest(error: unknown): boolean {
+  if (typeGraphErrorCode(error) !== TRANSACTION_CONFLICT_CODE) return false;
+  return isReplayRequestCause(Reflect.get(error as object, "cause"));
+}
+
+/** Whether `link` is the marked cause of a request for a fresh transaction. */
+function isReplayRequestCause(link: unknown): boolean {
+  return (
+    canReadProperty(link) && Reflect.get(link, REPLAY_REQUEST_MARKER) === true
+  );
+}
+
 /**
  * Whether `error` is postgres-js 4 saying that the server answered the
  * driver's `COMMIT` with `ROLLBACK`. The driver names it with the very code
@@ -1152,14 +1218,6 @@ export function isDriverRollbackReport(error: unknown): boolean {
     Reflect.get(error, "code") === TRANSACTION_ROLLED_BACK_CODE &&
     Reflect.get(error, "details") === undefined
   );
-}
-
-/**
- * Whether `error` is a `TransactionOutcomeUnknownError`, from whichever copy
- * of this package raised it.
- */
-export function isTransactionOutcomeUnknown(error: unknown): boolean {
-  return typeGraphErrorCode(error) === TRANSACTION_OUTCOME_UNKNOWN_CODE;
 }
 
 /**
@@ -1244,7 +1302,8 @@ export function isSerializationFailure(
   // retried conflict.
   if (sawOtherSqlState) return false;
   for (const link of uncodedLinks) {
-    if (typeof link === "string") continue;
+    // A request for a fresh transaction counts by its mark alone.
+    if (typeof link === "string" || isReplayRequestCause(link)) continue;
     const message = messageProperty(link);
     if (
       typeof message === "string" &&

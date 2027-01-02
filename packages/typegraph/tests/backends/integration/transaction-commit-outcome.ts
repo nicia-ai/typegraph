@@ -43,6 +43,7 @@ import {
   ValidationError,
 } from "../../../src";
 import { resolveRegisteredAtomicSqlBatchExecutor } from "../../../src/backend/capabilities/atomic-sql-program";
+import { transactionReplayRequired } from "../../../src/backend/capabilities/retried-unit";
 import {
   backendDerivationChain,
   deriveBackend,
@@ -314,6 +315,8 @@ type Outcome =
       engineCode: string | undefined;
       /** `details.reason` of an unknown outcome. */
       reason?: unknown;
+      /** `details.conflict` of an unknown outcome. */
+      conflict?: boolean;
     }>;
 
 async function outcomeOf(promise: Promise<unknown>): Promise<Outcome> {
@@ -325,7 +328,7 @@ async function outcomeOf(promise: Promise<unknown>): Promise<Outcome> {
       errorName: error instanceof Error ? error.name : undefined,
       engineCode: engineCodeOf(error),
       ...(error instanceof TransactionOutcomeUnknownError ?
-        { reason: error.details.reason }
+        { reason: error.details.reason, conflict: error.details.conflict }
       : {}),
     };
   }
@@ -342,14 +345,44 @@ function rolledBack(engineCode: string): Outcome {
 function outcomeUnknown(
   reason: TransactionOutcomeUnknownError["details"]["reason"],
   engineCode?: string,
+  // Only an attempt that failed by itself can be reported as a conflict: one
+  // the callback ended through the handle may have saved its writes.
+  conflict = reason === "native-handle-released" && engineCode === "40001",
 ): Outcome {
   return {
     kind: "rejected",
     errorName: TransactionOutcomeUnknownError.name,
     engineCode,
     reason,
+    conflict,
   };
 }
+
+/** What another transaction leaves a callback to reject with. */
+const FOREIGN_FAILURES: Readonly<
+  Record<string, (backend: AdapterBackend<unknown>) => Promise<unknown>>
+> = {
+  "the rollback of": (backend) =>
+    failureOf(
+      backend.transaction((target) =>
+        target
+          .execute(asCompiledRowsSql(sql.raw(POSTGRES_CONFLICT_SQL)))
+          .catch(() => "caught"),
+      ),
+    ),
+  "the request for a fresh": () =>
+    Promise.resolve(transactionReplayRequired("batch", "a row came back")),
+  "a statement refused (25P02) by": async (backend) => {
+    let refusal: unknown;
+    await failureOf(
+      backend.transactionWithNative(async (_target, native) => {
+        await failureOf(runNative(native, MISSING_RELATION_SQL));
+        refusal = await failureOf(runNative(native, "SELECT 1"));
+      }),
+    );
+    return refusal;
+  },
+};
 
 /**
  * Whether the backend decides its commit from a session marker — on the
@@ -702,6 +735,29 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       );
     });
 
+    it("does not blame a recovered conflict for the failure that ended the transaction", async () => {
+      const store = await context.createStore(outcomeGraph);
+      const marked = usesSessionMarker(store.backend);
+
+      const outcome = await outcomeOf(
+        store.transaction(async (tx) => {
+          await failInsideNativeSavepoint(
+            nativeHandleOf(tx),
+            marked,
+            marked ? POSTGRES_CONFLICT_SQL : MISSING_RELATION_SQL,
+          );
+          await failureOf(runNative(nativeHandleOf(tx), MISSING_RELATION_SQL));
+        }),
+      );
+
+      // The conflict is the first engine error, so it stays the cause.
+      expect(outcome).toEqual(
+        marked ?
+          outcomeUnknown("native-handle-released", "40001", false)
+        : { kind: "committed", value: undefined },
+      );
+    });
+
     it("retries a serialization failure, caught or not, when the native handle was never read", async () => {
       const store = await context.createStore(outcomeGraph);
       // SQLite has no statement that raises a serialization failure inside a
@@ -939,13 +995,15 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       );
 
       expect(attempts).toBe(1);
+      // The conflict ended the attempt, so `details.conflict` reports it even
+      // though the recovered failure came first and is the cause.
       expect(outcome).toEqual(
         marked ?
-          outcomeUnknown("native-handle-released", "42P01")
+          outcomeUnknown("native-handle-released", "42P01", true)
         : { kind: "committed", value: 1 },
       );
-      // The conflict is in the attempt's evidence, yet the outcome is never
-      // classified as one: the handle was read.
+      // The error itself is never classified as a conflict, which would make it
+      // one to retry automatically: the handle was read.
       expect(isSerializationFailure(rejection)).toBe(false);
     });
 
@@ -1365,6 +1423,121 @@ export function registerTransactionCommitOutcomeIntegrationTests(
         "written with the handle read",
       );
     });
+
+    it.runIf(context.serverLaneConcurrency)(
+      "reports its own rollback when the aborted transaction refuses the driver's savepoint",
+      async () => {
+        const store = await context.createStore(outcomeGraph);
+
+        const outcome = await outcomeOf(
+          store.transaction(async (tx) => {
+            const native = nativeHandleOf(tx) as NativeStatementRunner;
+            await failureOf(runNative(native, POSTGRES_CONFLICT_SQL));
+            // postgres-js sends this savepoint itself, out of the observer's
+            // sight; an application's own error carries the refusal.
+            await native
+              .transaction?.(() => Promise.resolve("unreached"))
+              .catch((error: unknown) => {
+                throw new Error("the step failed", { cause: error });
+              });
+          }),
+        );
+
+        expect(outcome).toEqual(
+          outcomeUnknown("native-handle-released", "40001"),
+        );
+      },
+    );
+
+    // Two connections: what the other transaction reported is about that one.
+    it.runIf(context.serverLaneConcurrency).each([
+      { foreign: "the rollback of", readsHandle: true, engineCode: "40001" },
+      {
+        foreign: "the request for a fresh",
+        readsHandle: true,
+        engineCode: undefined,
+      },
+      { foreign: "the rollback of", readsHandle: false },
+      { foreign: "the request for a fresh", readsHandle: false },
+    ])(
+      "runs a callback that rejects with $foreign another transaction once if it read the handle (read: $readsHandle)",
+      async ({ foreign, readsHandle, engineCode }) => {
+        const store = await context.createStore(outcomeGraph);
+        const other = await context.createSerializedBackend();
+        let attempts = 0;
+        try {
+          const outcome = await outcomeOf(
+            store.transaction(
+              async (tx) => {
+                attempts += 1;
+                if (readsHandle) nativeHandleOf(tx);
+                await tx.nodes.OutcomeNote.create(
+                  { body: `attempt ${attempts}` },
+                  { id: "outcome-foreign-report" },
+                );
+                if (attempts === 1) {
+                  throw await requireDefined(FOREIGN_FAILURES[foreign])(
+                    other.backend,
+                  );
+                }
+                return attempts;
+              },
+              { retry: { attempts: 2 } },
+            ),
+          );
+
+          expect({ attempts, outcome }).toEqual(
+            readsHandle ?
+              {
+                attempts: 1,
+                outcome: outcomeUnknown(
+                  "native-handle-released",
+                  engineCode,
+                  true,
+                ),
+              }
+            : { attempts: 2, outcome: { kind: "committed", value: 2 } },
+          );
+        } finally {
+          await other.close();
+        }
+      },
+    );
+
+    it
+      .runIf(context.serverLaneConcurrency)
+      .each([
+        { rejects: "the callback, handle unread" },
+        { rejects: "the callback, handle read" },
+        { rejects: "a nested transaction of the handle" },
+      ])(
+      "passes on a statement refused (25P02) by another transaction as the callback's own error (rejects: $rejects)",
+      async ({ rejects }) => {
+        const store = await context.createStore(outcomeGraph);
+        const other = await context.createSerializedBackend();
+        try {
+          const refusal = await requireDefined(
+            FOREIGN_FAILURES["a statement refused (25P02) by"],
+          )(other.backend);
+          expect(engineCodeOf(refusal)).toBe("25P02");
+          const reject = () => Promise.reject(refusal as Error);
+
+          const rejection = await failureOf(
+            store.transaction((tx) => {
+              if (rejects === "the callback, handle unread") return reject();
+              const native = nativeHandleOf(tx) as NativeStatementRunner;
+              if (rejects === "the callback, handle read") return reject();
+              // The savepoint opens, so the refusal is not this transaction's.
+              return requireDefined(native.transaction?.(reject));
+            }),
+          );
+
+          expect(rejection).toBe(refusal);
+        } finally {
+          await other.close();
+        }
+      },
+    );
 
     it("reports an unknown outcome after a caught failure on PostgreSQL when the handle is read only afterwards", async () => {
       const store = await context.createStore(outcomeGraph);

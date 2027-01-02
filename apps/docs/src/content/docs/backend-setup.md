@@ -2312,6 +2312,13 @@ it opened, whose callback returned normally, committed:
   outcome. This evidence cannot tell TypeGraph's transaction from one the
   callback opened in its place through `tx.sql`.
 
+Pass `createPostgresBackend` the Drizzle database itself, not a `Proxy` or other
+wrapper that supplies its own `transaction`. On a node-postgres or Neon pool,
+`transactionWithNative()` sends the marker in the same message as `BEGIN`; with
+such a wrapper it goes separately, one more round trip per transaction, and
+nothing reports it. Put instrumentation on the pool or its clients, or in
+Drizzle's `logger`.
+
 Transaction control (`COMMIT`, `COMMIT AND CHAIN`, `ROLLBACK`, `BEGIN`) sent
 through any member that forwards caller-supplied SQL text, inside a transaction
 TypeGraph opened, is unsupported: it can end or replace the transaction in ways

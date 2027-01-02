@@ -136,7 +136,7 @@ describe("commit-outcome evidence across package instances", () => {
     expect(outcome).toMatchObject({
       name: "TransactionOutcomeUnknownError",
       code: "TRANSACTION_OUTCOME_UNKNOWN",
-      details: { reason: "transaction-ended" },
+      details: { reason: "transaction-ended", conflict: false },
     });
     expect(
       await store.nodes.InstanceNote.getById("instance-before" as never),
@@ -167,7 +167,7 @@ describe("commit-outcome evidence across package instances", () => {
     expect(attempts).toBe(1);
     expect(outcome).toMatchObject({
       name: "TransactionOutcomeUnknownError",
-      details: { reason: "native-handle-released" },
+      details: { reason: "native-handle-released", conflict: true },
       cause: { code: "40001" },
     });
   });

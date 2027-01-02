@@ -36,6 +36,7 @@ import {
   isSqliteMissingEdgeMatchIdentityColumnError,
   isSqliteNotAuthorizedError,
   isSqliteStaleSnapshotError,
+  leavesStatementOutcomeOpen,
 } from "../src/utils/sql-errors";
 
 /**
@@ -1043,4 +1044,28 @@ describe("classifyIndexRowTooLarge", () => {
       expect(classifyIndexRowTooLarge(error)).toBeUndefined();
     }
   });
+});
+
+describe("leavesStatementOutcomeOpen", () => {
+  it.each([
+    ["a client-side timeout", undefined],
+    ["a socket closed by the peer", "ECONNRESET"],
+    ["a broken pipe, which has the shape of an SQLSTATE", "EPIPE"],
+    ["a server connection that a pooler lost", "08006"],
+    ["statement_completion_unknown", "40003"],
+  ])("is true for %s", (_, code) => {
+    const error = Object.assign(new Error("lost"), code && { code });
+    expect(leavesStatementOutcomeOpen(error)).toBe(true);
+    expect(
+      leavesStatementOutcomeOpen(new Error("wrapped", { cause: error })),
+    ).toBe(true);
+  });
+
+  it.each(["40001", "25P02", "23505", "57014"])(
+    "is false for SQLSTATE %s, the engine's own answer",
+    (code) => {
+      const error = Object.assign(new Error("refused"), { code });
+      expect(leavesStatementOutcomeOpen(error)).toBe(false);
+    },
+  );
 });

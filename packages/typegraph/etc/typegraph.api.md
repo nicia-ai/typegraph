@@ -9065,6 +9065,7 @@ export class TransactionOutcomeUnknownError extends TypeGraphError {
 // @public
 type TransactionOutcomeUnknownErrorDetails = Readonly<{
     reason: "transaction-ended" | "native-handle-released" | "commit-reply-unread";
+    conflict?: boolean;
 }>;
 
 // @public

@@ -337,7 +337,7 @@ describe("conflicts at owned PostgreSQL boundaries", () => {
           code: "40001",
         });
         const unknown = new TransactionOutcomeUnknownError(
-          { reason: "commit-reply-unread" },
+          { reason: "commit-reply-unread", conflict: false },
           { cause },
         );
         const getFault = installFault(local.client, {
@@ -491,7 +491,7 @@ describe("conflicts at owned PostgreSQL boundaries", () => {
     const { local, root } = await fixture();
     try {
       const unknown = new TransactionOutcomeUnknownError(
-        { reason: "commit-reply-unread" },
+        { reason: "commit-reply-unread", conflict: false },
         {
           cause: Object.assign(new Error("ambiguous conflict cause"), {
             code: "40001",
