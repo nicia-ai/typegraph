@@ -3005,9 +3005,9 @@ If you began the native transaction, roll it back before retrying the batch.
 Pass `retry: { attempts }` to have TypeGraph re-run the callback itself, up to
 `attempts` times total, whenever a conflict is detected. A conflict the callback
 catches still rolled the transaction back, so it is detected too: the attempt
-rejects with `TransactionRolledBackError`, and is retried the same way when any
-error the database reported during the attempt was a conflict (`details.conflict`
-is `true`), whichever error is its `cause`. A transaction whose outcome is
+rejects with `TransactionRolledBackError`, and is retried the same way when the
+conflict ended it (`details.conflict` is `true`). A conflict that the callback
+recovered from, by rolling back to a savepoint, does not count. A transaction whose outcome is
 unknown (`TransactionOutcomeUnknownError`) is never retried, and on PostgreSQL
 that includes every transaction whose callback read `tx.sql` and then did not
 commit (see below):
@@ -3055,19 +3055,33 @@ the conflict as its `cause`: the very error the callback threw, or, when the
 callback caught it, the first error the database reported. A transaction whose
 `tx.sql` was never read keeps retrying as before.
 
-If your callback never ends the transaction through `tx.sql`, a conflict means
-nothing was saved, and you can retry it yourself:
+`details.conflict` is `true` when a conflict ended the attempt. A conflict that
+the callback recovered from, by rolling back to a savepoint, does not count.
+Neither does one followed by a statement whose reply never arrived, such as a
+client-side timeout or a lost connection: that statement may have been the
+rollback to a savepoint, or the `COMMIT`. When several statements fail, the last
+failure decides, other than a refusal because the transaction was already aborted:
+several statements sent as one text get a single reply, which does not show that
+the first of them recovered the transaction. `false` therefore does not rule a
+conflict out; check what was saved before running the work again. If your
+callback never ends the transaction through `tx.sql`, a conflict means nothing
+was saved, and you can retry it yourself. The same applies to
+`transactionWithNative()`. Code that catches only `TransactionConflictError`
+misses these conflicts, because that error is now the `cause`; check both:
 
 ```typescript
-import { TransactionOutcomeUnknownError } from "@nicia-ai/typegraph";
+import {
+  TransactionConflictError,
+  TransactionOutcomeUnknownError,
+} from "@nicia-ai/typegraph";
 
-/** The SQLSTATE of the first database error in `error`'s cause chain. */
-function sqlStateOf(error: unknown): string | undefined {
-  for (let link: unknown = error; link instanceof Error; link = link.cause) {
-    const code: unknown = Reflect.get(link, "code");
-    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
-  }
-  return undefined;
+/** Whether the transaction failed on a conflict, and so has to run again. */
+function isConflict(error: unknown): boolean {
+  return (
+    error instanceof TransactionConflictError ||
+    (error instanceof TransactionOutcomeUnknownError &&
+      error.details.conflict === true)
+  );
 }
 
 async function transferWithRawSql(attempts: number): Promise<void> {
@@ -3080,12 +3094,7 @@ async function transferWithRawSql(attempts: number): Promise<void> {
       return;
     } catch (error) {
       // Safe only because this callback never sends COMMIT, ROLLBACK or BEGIN through tx.sql.
-      // 40001: serialization failure. 40P01: deadlock.
-      const conflict =
-        error instanceof TransactionOutcomeUnknownError &&
-        error.details.reason === "native-handle-released" &&
-        ["40001", "40P01"].includes(sqlStateOf(error.cause) ?? "");
-      if (!conflict || attempt === attempts) throw error;
+      if (!isConflict(error) || attempt === attempts) throw error;
     }
   }
 }

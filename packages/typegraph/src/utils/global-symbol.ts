@@ -28,6 +28,7 @@ type TypeGraphGlobalSymbolName =
   | "typegraph-recorded-read-source-v1"
   | "engine-recorded-read-source-v1"
   | "retryable-transaction-conflict-v1"
+  | "transaction-replay-request-v1"
   | "clear-table-drain-conflict-v1"
   | "engine-abort-refusal-v1"
   | "transaction-callback-end-v1"

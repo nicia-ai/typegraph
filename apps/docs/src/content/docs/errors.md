@@ -2797,11 +2797,13 @@ after a failed statement, so the same callback commits there and this error is
 never raised. A savepoint that rolls back past the failure before the callback
 returns leaves the transaction healthy, and it commits.
 
-`details.conflict` is `true` when any error the database reported during the
-transaction was a serialization failure or deadlock, whichever error is the
-`cause`, and the callback never read `tx.sql`. Such a transaction is safe to re-run: `retry: { attempts }` re-runs the
-callback, and an exhausted budget raises `TransactionConflictError` with this
-error as its `cause`.
+`details.conflict` is `true` when a serialization failure or deadlock ended the
+transaction and the callback never read `tx.sql`. A conflict that the callback
+recovered from, by rolling back to a savepoint, does not count, even though it
+can still be the `cause`, which is the first error the database reported. Such a
+transaction is safe to re-run: `retry: { attempts }` re-runs the callback, and
+an exhausted budget raises `TransactionConflictError` with this error as its
+`cause`.
 
 A transaction you open yourself and hand to TypeGraph (`store.withTransaction`,
 `withRecordedTransaction`) is committed by your code, so TypeGraph cannot check
@@ -2837,9 +2839,12 @@ it is, and is never retried either. `details.reason` says which:
   transaction that failed is the one it opened rather than one the callback
   began after committing TypeGraph's. `cause` is the failure: the conflict the
   callback threw, or the first error the database reported.
-- `"commit-reply-unread"`: the driver resolved the `COMMIT`, but TypeGraph
-  could not read the database's reply to it where that reply is always
-  readable, so it cannot tell whether the transaction committed or rolled back.
+- `"commit-reply-unread"`: TypeGraph sent the `COMMIT` and has no reply to it,
+  so it cannot tell whether the transaction committed or rolled back. Either the
+  driver resolved without a reply that TypeGraph can read, or the reply was lost
+  and the driver then rejected with another error, such as the failure of its own
+  `ROLLBACK`; `cause` is then the lost reply. A driver that rejects with the lost
+  reply itself has that error passed on.
 
 The outcome is unknown: a native `COMMIT` saved what the callback wrote before
 it, a native `ROLLBACK` discarded it, and statements sent after either ran
@@ -2848,10 +2853,14 @@ outside the transaction. The error is never retried under
 serialization failure or deadlock is its `cause`, because re-running the
 callback could repeat writes that were already committed. A transaction that
 reads `tx.sql` and then hits a conflict therefore rejects on its first attempt
-with this error, `details.reason` `"native-handle-released"` and the conflict
-(SQLSTATE `40001` or `40P01`) as its `cause`. If your callback never sends
-transaction control through `tx.sql`, nothing was saved and you can re-run it
-yourself; see
+with this error, `details.reason` `"native-handle-released"`,
+`details.conflict` `true`, and the conflict (SQLSTATE `40001` or `40P01`, or
+TypeGraph's own `TransactionConflictError`) as its `cause`. The `cause` can also
+be a conflict that the callback met in another transaction and rejected with, such
+as that one's `TransactionRolledBackError`. A handler that
+checks only `instanceof TransactionConflictError` does not see it. If your
+callback never sends transaction control through `tx.sql`, nothing was saved and
+you can re-run it yourself; see
 [Retrying by hand after reading `tx.sql`](/schemas-stores#retrying-by-hand-after-reading-txsql).
 Otherwise, check what was saved before running the work again.
 
@@ -3100,7 +3109,7 @@ try {
 | `READ_SET_CHANGED` | `ReadSetChangedError` | system | A scope declared to `tx.assertUnchangedSince()` changed after the anchor. `details.changes` lists each changed scope and its keys |
 | `READ_SET_UNVERIFIABLE` | `ReadSetUnverifiableError` | system | The lineage source could not prove the span since the anchor, so "unchanged" cannot be established |
 | `TRANSACTION_CONFLICT` | `TransactionConflictError` | system | Every available transaction attempt encountered a conflict. `details.attempts` gives the number tried and `cause` preserves the last failure |
-| `TRANSACTION_ROLLED_BACK` | `TransactionRolledBackError` | system | A PostgreSQL transaction TypeGraph opened, whose callback never read `tx.sql`, was rolled back although its callback returned, typically after a failed statement the callback caught. Nothing it wrote was saved; `cause` is the first error the database reported, and `details.conflict` says whether any of them was a serialization failure or deadlock |
+| `TRANSACTION_ROLLED_BACK` | `TransactionRolledBackError` | system | A PostgreSQL transaction TypeGraph opened, whose callback never read `tx.sql`, was rolled back although its callback returned, typically after a failed statement the callback caught. Nothing it wrote was saved; `cause` is the first error the database reported, and `details.conflict` says whether a serialization failure or deadlock ended the transaction |
 | `TRANSACTION_OUTCOME_UNKNOWN` | `TransactionOutcomeUnknownError` | system | A PostgreSQL transaction whose callback read `tx.sql` did not commit: it was ended by a statement TypeGraph did not issue (`details.reason` `"transaction-ended"`), or it was aborted or hit a conflict (`"native-handle-released"`, `cause` is the failure). TypeGraph cannot tell what was saved. Never retried automatically, even on a conflict |
 
 `recordedReadOwner()` on an external source without an owner raises `ConfigurationError`

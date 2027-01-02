@@ -1957,9 +1957,11 @@ export class TransactionConflictError extends TypeGraphError {
  */
 export type TransactionRolledBackErrorDetails = Readonly<{
   /**
-   * Whether any engine error the transaction observed was a serialization
-   * failure or a deadlock. Such a transaction is safe to re-run from the
-   * top, and `store.transaction(fn, { retry })` re-runs it. Always `false`
+   * Whether the failure that ended the transaction was a serialization failure
+   * or a deadlock. One it recovered from, by rolling back to a savepoint, does
+   * not count, nor does one followed by a statement whose reply was lost (a
+   * client-side timeout), which may have been that rollback. Such a transaction
+   * is safe to re-run from the top, and `store.transaction(fn, { retry })` re-runs it. Always `false`
    * for a transaction whose native handle (`tx.sql`) or another raw-SQL port
    * was handed out: such an attempt is never retried automatically.
    */
@@ -2043,13 +2045,34 @@ export type TransactionOutcomeUnknownErrorDetails = Readonly<{
    *   proves that the transaction that failed is the one TypeGraph opened.
    *   (Any other error the callback throws is rejected with as it is: it is
    *   never retried.)
-   * - `"commit-reply-unread"`: the driver resolved the `COMMIT`, but
-   *   TypeGraph could not read the database's reply to it where that reply
-   *   is always readable, so it cannot tell whether the database committed
-   *   or rolled back.
+   * - `"commit-reply-unread"`: TypeGraph sent the `COMMIT` and has no reply
+   *   to it, so it cannot tell whether the database committed or rolled back.
+   *   Either the driver resolved without a reply that TypeGraph can read, or
+   *   the reply was lost and the driver then rejected with another error, such
+   *   as the failure of its own `ROLLBACK`. `cause` is the lost reply in the
+   *   second case. A driver that rejects with the lost reply itself has that
+   *   error passed on.
    */
   reason:
     "transaction-ended" | "native-handle-released" | "commit-reply-unread";
+  /**
+   * Whether a conflict ended the attempt: a serialization failure, a
+   * deadlock, or a `TransactionConflictError` (which is then the `cause`, no
+   * longer the error the transaction rejects with). One that the callback
+   * recovered from, by rolling back to a savepoint, does not count, nor does
+   * one followed by a statement whose reply was lost (a client-side timeout, a
+   * closed connection): that statement may have been the rollback, or the
+   * `COMMIT`. Of several failures the last one decides, as several statements
+   * sent as one text get a single reply, which does not show that the first of
+   * them recovered the transaction. `false` therefore does not say that there was no conflict. Re-run
+   * the whole transaction when this is `true` and its callback sends no `COMMIT`,
+   * `ROLLBACK` or `BEGIN` through the native handle: nothing was saved.
+   * TypeGraph cannot check that second condition, so it never re-runs such a
+   * transaction itself. TypeGraph always sets it, to `false` unless `reason`
+   * is `"native-handle-released"`; it is optional so that code which builds
+   * these details itself keeps compiling.
+   */
+  conflict?: boolean;
 }>;
 
 /** The message of each {@link TransactionOutcomeUnknownErrorDetails.reason}. */
@@ -2084,7 +2107,8 @@ const TRANSACTION_OUTCOME_UNKNOWN_MESSAGES: Readonly<
  * This error is never retried automatically, `retry: { attempts }`
  * included, even when its `cause` is a serialization failure or a deadlock:
  * re-running the callback could repeat writes that were already committed.
- * A caller that knows its callback is safe to re-run retries it itself.
+ * A caller that knows its callback sends no transaction control re-runs it
+ * itself when `details.conflict` is `true`.
  * `details.reason` says what TypeGraph found; `cause` is the failure when
  * the attempt failed, or the first engine error it observed.
  */
@@ -2102,7 +2126,7 @@ export class TransactionOutcomeUnknownError extends TypeGraphError {
         details,
         category: "system",
         suggestion:
-          "Do not send COMMIT, ROLLBACK or BEGIN through tx.sql or any other raw-SQL port inside a TypeGraph transaction: it is unsupported; use savepoints for a partial rollback. A transaction that read tx.sql is never retried automatically: check what it wrote, or catch this error and re-run the transaction yourself when you know the callback is safe to repeat (the original failure is the cause).",
+          "Do not send COMMIT, ROLLBACK or BEGIN through tx.sql or any other raw-SQL port inside a TypeGraph transaction: it is unsupported; use savepoints for a partial rollback. A transaction that read tx.sql is never retried automatically: check what it wrote, or, when details.conflict is true and the callback sends no transaction control, re-run the transaction yourself (the original failure is the cause).",
         cause: options?.cause,
       },
     );
