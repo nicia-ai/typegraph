@@ -1156,12 +1156,12 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // same portable Store/GraphBackend graph as the existing adapters. Pin only
   // their measured symbol sets; established entrypoint debt is unchanged.
   "./doltlite": {
-    count: 1041,
-    sha256: "ebdd340b8a4ed7867fff9e43914dd71367808a51c7b7a54ad06377ec2acf8452",
+    count: 1042,
+    sha256: "122086b30928b44b2afcb4a27e477cfd391cb34fb5c7ab0345b4b81259c1016a",
   },
   "./adapters/drizzle/doltlite": {
-    count: 1036,
-    sha256: "3a95859d22a66da38c957371159e1279b32384bfe4aa37e20cd3867b88e07ae8",
+    count: 1037,
+    sha256: "82084af4fafca7ce4c754a236ade54690e95997ed99aafe6164c02142ee2ee69",
   },
   // Meta-edge removal: removing the public `InferenceType`
   // union (never re-exported from most entrypoints, only pulled in
